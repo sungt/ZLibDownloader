@@ -26,7 +26,9 @@ class GuiTest(TempEnvTestCase):
         self.patch(messagebox, "askyesno", lambda *a, **k: True)
         self.srv = self.install_server(FakeServer())
         import weread_dl.gui.queue_view as QV
+        import weread_dl.client as CL
         self.patch(QV, "WeReadClient", FakeClient)
+        self.patch(CL, "WeReadClient", FakeClient)        # 启动时的联网登录检查
         from weread_dl.gui.app import WeReadDownloaderApp
         self.root = tk.Tk()
         self.app = WeReadDownloaderApp(self.root)
@@ -114,6 +116,31 @@ class GuiTest(TempEnvTestCase):
         self.assertIn("[无阅读权限]", row["last_error"])
         self.assertIn("重新导出 Cookie", row["last_error"])
         self.assertIn("登录状态：未登录", self.app.log.get("1.0", "end"))
+
+    def test_startup_login_check_and_migration(self):
+        import weread_dl.cookies as CK
+        import weread_dl.storage as ST
+        from weread_dl.gui.app import WeReadDownloaderApp
+        from tests.test_cookies import write_cookie
+        # 启动时自动联网检查 → 状态行显示“已登录”
+        self.pump_until(lambda: "已登录" in self.app.cookie_status_var.get(), timeout=10)
+        # 设置里的 Cookie 位于程序文件夹 → 新开窗口时迁移到用户目录
+        prog = os.path.join(self.tmp, "program")
+        self.patch(ST, "_program_dir", lambda: prog)
+        self.patch(CK, "HERE", prog)
+        old = os.path.join(prog, CK.COOKIE_FILENAME)
+        write_cookie(old, 0, 0)
+        self.app.cookie_var.set(old)
+        self.app._save_settings()
+        root2 = tk.Toplevel(self.root)
+        try:
+            app2 = WeReadDownloaderApp(root2)
+            self.assertEqual(app2.cookie_var.get(), CK.user_cookie_path())
+            self.assertFalse(os.path.exists(old))
+            self.assertIn("移到用户目录", app2.log.get("1.0", "end"))
+        finally:
+            from weread_dl.logs import log
+            log.removeHandler(app2._log_handler)
 
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常

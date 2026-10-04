@@ -25,8 +25,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .assets import _load_note_icon, download_chapter_assets, download_remote_images, rewrite_image_sources
 from .client import WeReadClient
-from .config import DEFAULT_COOKIE, DEFAULT_OUT_ROOT
+from .config import DEFAULT_OUT_ROOT
 from .control import AnyEvent, JobControl, check_cancel, interruptible_sleep
+from .cookies import default_cookie_path, log_cookie_status
 from .cover import _image_dimensions, normalize_cover_url, select_cover_data
 from .epub import build_epub, choose_epub_output_path
 from .errors import EpubBuildError, LockedChapterError, ParseError, PermissionDeniedError, WeReadError
@@ -46,7 +47,7 @@ CSS_MAX_TRIES = 3
 class DownloadConfig:
     """一次单本下载的全部参数（与命令行选项一一对应）。"""
     book: str                                   # bookId / Reader 链接 / bookDetail 链接
-    cookie_file: Optional[str] = DEFAULT_COOKIE
+    cookie_file: Optional[str] = field(default_factory=lambda: default_cookie_path())
     cookie_string: Optional[str] = None
     out_root: str = DEFAULT_OUT_ROOT
     list_only: bool = False                     # 只列目录
@@ -114,6 +115,8 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     os.makedirs(outdir, exist_ok=True)
     ws = Workspace(os.path.join(outdir, ".resume-%s" % book_id))
     client = WeReadClient(config.cookie_file, config.cookie_string)
+    if config.cookie_file and not config.cookie_string:
+        log_cookie_status(config.cookie_file)
 
     if not config.no_renew:
         try:

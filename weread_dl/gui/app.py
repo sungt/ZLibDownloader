@@ -10,6 +10,7 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from ..config import APP_VERSION
+from ..cookies import default_cookie_path, migrate_cookie_file
 from ..logs import QueueLogHandler, log
 from ..sources.douban import DOUBAN_MATCH_PROFILES
 from ..storage import BooklistShortcutStore, DownloadHistory, PersistentDownloadQueue, SavedResultStore, _booklist_shortcuts_path, _download_history_path, _download_queue_path, _load_gui_settings, _program_dir, _save_gui_settings, _saved_results_dir
@@ -79,16 +80,18 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.last_epub = ""
 
         base = _program_dir()
-        default_cookie = os.path.join(base, "weread.qq.com_cookies.txt")
-        if not os.path.isfile(default_cookie):
-            alt = os.path.join(os.path.dirname(base), "weread.qq.com_cookies.txt")
-            if os.path.isfile(alt):
-                default_cookie = alt
         self.book_var = tk.StringVar()
         saved_cookie = str(self.saved_settings.get("cookie_file") or "").strip()
-        if saved_cookie:
-            default_cookie = saved_cookie
-        self.cookie_var = tk.StringVar(value=default_cookie)
+        cookie_path = saved_cookie if (saved_cookie and os.path.isfile(saved_cookie)) else default_cookie_path()
+        # v4.18：Cookie 若放在程序文件夹里，启动时自动移到用户目录，分享程序文件夹不再泄露登录凭据。
+        self._cookie_migration_note = ""
+        try:
+            cookie_path, self._cookie_migration_note = migrate_cookie_file(cookie_path)
+        except Exception as exc:
+            self._cookie_migration_note = "Cookie 迁移失败（继续使用原位置）：%s" % exc
+        self.cookie_var = tk.StringVar(value=cookie_path)
+        self.cookie_status_var = tk.StringVar(value="")
+        self._cookie_check_after = None
         self.out_var = tk.StringVar(value=str(self.saved_settings.get("output_dir") or os.path.join(base, "downloads")))
         self.limit_var = tk.StringVar(value=str(self.saved_settings.get("limit") or "0"))
         self.skip_var = tk.StringVar(value=str(self.saved_settings.get("skip") or "0"))
@@ -179,6 +182,14 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         except Exception as e:
             self._append_log("[queue] 旧版失败队列迁移跳过：%s\n" % e)
         self._refresh_download_queue_ui()
+
+        # v4.18：Cookie 迁移说明 + 状态行（离线立即显示，联网检查稍后在后台进行）。
+        if self._cookie_migration_note:
+            self._append_log("[cookie] %s\n" % self._cookie_migration_note)
+            self._save_settings()
+        self._refresh_cookie_status()
+        self.cookie_var.trace_add("write", lambda *_a: self._on_cookie_path_changed())
+        self.root.after(900, self._start_login_check)
 
         # v2.9：统一应用图标 + Windows 系统托盘。
         self.tray_icon = None
@@ -273,7 +284,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         titlebar.columnconfigure(0, weight=1)
         ttk.Label(titlebar, text="微信读书 EPUB 下载器",
                   font=("Microsoft YaHei UI", 19, "bold")).grid(row=0, column=0, sticky="w")
-        ttk.Label(titlebar, text="v%s · 架构重构版" % APP_VERSION,
+        ttk.Label(titlebar, text="v%s" % APP_VERSION,
                   font=("Microsoft YaHei UI", 10)).grid(row=0, column=1, sticky="e")
 
         # ---------- 来源 -------------------------------------------------
@@ -342,6 +353,11 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.clipboard_watch_btn.grid(row=1, column=0, columnspan=2, sticky="w", pady=(7, 0))
         ttk.Label(env, textvariable=self.clipboard_watch_status_var).grid(
             row=1, column=2, columnspan=6, sticky="w", pady=(7, 0))
+        # v4.18：Cookie 状态（账号尾号、登录令牌/续期令牌是否过期、联网检查结果）
+        self.cookie_status_label = ttk.Label(env, textvariable=self.cookie_status_var, wraplength=900)
+        self.cookie_status_label.grid(row=2, column=0, columnspan=7, sticky="w", pady=(7, 0))
+        self.login_check_btn = ttk.Button(env, text="检查登录", command=self._start_login_check)
+        self.login_check_btn.grid(row=2, column=7, sticky="e", pady=(7, 0))
 
         # ---------- 高级设置（默认折叠） ---------------------------------
         self.advanced_frame = ttk.LabelFrame(outer, text="高级下载设置", padding=8)

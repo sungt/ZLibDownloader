@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 setlocal
 cd /d "%~dp0"
 
@@ -9,19 +9,21 @@ if %errorlevel%==0 (
     set "PY=python"
 )
 
-echo [1/2] Installing/updating PyInstaller...
+echo [1/4] Running tests...
+%PY% run_tests.py
+if errorlevel 1 goto :testfail
+
+echo [2/4] Installing/updating PyInstaller...
 %PY% -m pip install -U pyinstaller
 if errorlevel 1 goto :fail
 
-echo [2/2] Building Windows EXE...
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed ^
-  --name "WeReadDownloader" ^
-  --icon "app_icon.ico" ^
-  --add-data "app_icon.ico;." ^
-  --add-data "app_icon.png;." ^
-  --add-data "note_icon.png;." ^
-  "WeReadDownloader_GUI.py"
+echo [3/4] Building Windows EXE from WeReadDownloader.spec (UPX disabled)...
+%PY% -m PyInstaller --noconfirm --clean WeReadDownloader.spec
 if errorlevel 1 goto :fail
+
+echo [4/4] Cleaning temporary build files...
+if exist build rmdir /s /q build
+for /d /r %%d in (__pycache__) do @if exist "%%d" rmdir /s /q "%%d"
 
 echo.
 echo Build complete:
@@ -29,6 +31,12 @@ echo   %CD%\dist\WeReadDownloader.exe
 echo.
 pause
 exit /b 0
+
+:testfail
+echo.
+echo Tests failed - build aborted. See the messages above.
+pause
+exit /b 1
 
 :fail
 echo.

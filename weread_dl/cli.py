@@ -60,7 +60,8 @@ import argparse
 import sys
 from typing import List, Optional
 
-from .config import APP_VERSION, DEFAULT_COOKIE, DEFAULT_OUT_ROOT
+from .config import APP_VERSION, DEFAULT_OUT_ROOT
+from .cookies import default_cookie_path
 from .downloader import MAX_WORKERS, DownloadConfig, download_book
 from .errors import WeReadError
 from .logs import setup_console_logging
@@ -75,8 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="数字 bookId / reader URL / bookDetail URL（省略时进入交互式输入）")
     ap.add_argument("-b", "--book-id", dest="book_opt",
                     help="同位置参数（等价写法，可选）")
-    ap.add_argument("--cookie-file", default=DEFAULT_COOKIE,
-                    help="Netscape cookie 文件（默认: %(default)s）")
+    ap.add_argument("--cookie-file", default=None,
+                    help="Netscape cookie 文件（默认：用户目录 %s；找不到时沿用程序目录里的旧文件）"
+                    % default_cookie_path().replace("%", "%%"))
     ap.add_argument("--cookie-string", help="直接给 Cookie 头字符串")
     ap.add_argument("--out-root", default=DEFAULT_OUT_ROOT,
                     help="输出根目录（默认: %(default)s）")
@@ -111,7 +113,7 @@ def config_from_argv(argv: List[str]) -> DownloadConfig:
         if not ref:
             ap.error("未提供书籍 ID 或 URL")
     return DownloadConfig(
-        book=ref, cookie_file=args.cookie_file, cookie_string=args.cookie_string,
+        book=ref, cookie_file=args.cookie_file or default_cookie_path(), cookie_string=args.cookie_string,
         out_root=args.out_root, list_only=args.list, limit=args.limit, skip=args.skip,
         sleep=args.sleep, chapter_sleep=args.chapter_sleep, fresh=args.fresh,
         no_renew=args.no_renew, keep_workspace=args.keep_workspace,

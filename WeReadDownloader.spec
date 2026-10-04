@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+# 打包配置（唯一来源）：build_exe.bat 直接使用本文件。入口 WeReadDownloader_GUI.py 会自动带入 weread_dl 包。
 
 
 a = Analysis(
@@ -26,7 +27,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,          # v4.18：关闭 UPX 压缩，减少杀毒软件误报
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

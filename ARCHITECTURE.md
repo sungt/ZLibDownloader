@@ -1,4 +1,4 @@
-# 微信读书 EPUB 下载器：代码结构说明（v4.17 起）
+# 微信读书 EPUB 下载器：代码结构说明（v4.17 起，当前 v4.18）
 
 > 给以后改代码的人（以及帮你写代码的 AI）看：先读这一页，再按“改什么 → 去哪个文件”定位。
 
@@ -35,6 +35,7 @@ weread_dl/
   sources/web.py      外部网页请求
   ── 本地数据 ──
   storage.py        设置、下载队列、历史、已保存结果、书单快捷入口（%APPDATA%\WeReadDownloader）
+  cookies.py        Cookie 存放位置（用户目录）、旧位置迁移、离线状态、联网登录检查
   cache.py          搜索结果缓存（cache.sqlite3，3 天过期）
   inputs.py         批量链接/剪贴板/序号范围解析
   config.py / errors.py  常量、错误分类
@@ -68,7 +69,8 @@ GUI 按钮 → jobs._make_job_config() 生成 DownloadConfig（主线程读 Tk �
 3. **长时间操作要可停止**：循环里调用 `check_cancel()`；等待用 `interruptible_sleep()`。
 4. **网络请求**统一走 `WeReadClient.request()` / `_external_request()`，它们自带重试与限速（`netutil.HOST_MIN_INTERVAL`）。
 5. **缓存格式变了就升版本号**：`READABILITY_VERSION`、`DOUBAN_MATCH_VERSION`、`CATEGORY_RESULT_VERSION`、`cache._SCHEMA_VERSION`。
-6. **每次改完跑 `python run_tests.py`**。修 bug 时先补一个能复现它的测试（`tests/fakes.py` 有假服务端，可模拟缺 psvts、残缺响应、失败章节、并发等）。
+6. **Cookie 只放用户目录**（`cookies.user_cookie_path()`）；界面和日志里只显示账号 vid 末 3 位与过期时间，绝不输出 Cookie 值（`tests/test_cookies.py` 会检查）。
+7. **每次改完跑 `python run_tests.py`**。修 bug 时先补一个能复现它的测试（`tests/fakes.py` 有假服务端，可模拟缺 psvts、残缺响应、失败章节、并发等）。
 
 ## 并发章节（实验）
 

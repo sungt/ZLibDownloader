@@ -10,6 +10,7 @@ from ..inputs import _extract_clipboard_reader_refs, _parse_batch_book_refs, _wr
 from ..sources.category import _normalize_category_url
 from ..sources.douban import _normalize_douban_booklist_url
 from ..storage import _program_dir
+from ..cookies import LoginCheck, check_login_online, inspect_cookie_file, is_in_program_folder, migrate_cookie_file, user_cookie_path
 
 class InputMixin:
 
@@ -59,6 +60,16 @@ class InputMixin:
             title="选择 Netscape Cookie 文件",
             filetypes=[("Cookie 文本", "*.txt"), ("所有文件", "*.*")])
         if p:
+            # v4.18：选中的文件若在程序文件夹里，先移到用户目录（避免分享程序时泄露）。
+            if is_in_program_folder(p):
+                try:
+                    p, note = migrate_cookie_file(p)
+                except Exception as exc:
+                    note = "迁移失败，继续使用原位置：%s" % exc
+                if note:
+                    from tkinter import messagebox
+                    messagebox.showinfo("Cookie 已移到用户目录", note, parent=self.root)
+                    self._append_log("[cookie] %s\n" % note)
             self.cookie_var.set(p)
             self._save_settings()
 
@@ -94,7 +105,9 @@ class InputMixin:
             if not raw:
                 messagebox.showwarning("Cookie 为空", "请先粘贴 Cookie 字符串。", parent=win)
                 return
-            default = self.cookie_var.get() or os.path.join(_program_dir(), "weread.qq.com_cookies.txt")
+            # v4.18：默认保存到用户目录，而不是程序文件夹
+            current = self.cookie_var.get().strip()
+            default = current if (current and not is_in_program_folder(current)) else user_cookie_path()
             p = filedialog.asksaveasfilename(
                 parent=win, title="保存 Netscape Cookie 文件",
                 defaultextension=".txt",
@@ -334,3 +347,54 @@ class InputMixin:
         ttk.Button(tools, text="取消", command=self._close_batch_dialog).pack(side="right", padx=6)
         ttk.Button(tools, text="开始批量下载", command=start_batch).pack(side="right", padx=6)
         txt.focus_set()
+
+    # ── Cookie 状态与登录检查（v4.18）──
+    def _refresh_cookie_status(self, online: str = "", ok=None) -> None:
+        path = self.cookie_var.get().strip()
+        text = inspect_cookie_file(path).summary()
+        if path and is_in_program_folder(path):
+            text += " · ⚠ 位于程序文件夹，分享程序时会一起带走"
+        if online:
+            text = "%s · %s" % (online, text)
+        self.cookie_status_var.set("Cookie：" + text)
+        colour = {True: "#1a7f37", False: "#c62828"}.get(ok, "")
+        try:
+            self.cookie_status_label.configure(foreground=colour)
+        except Exception:
+            pass
+
+    def _on_cookie_path_changed(self) -> None:
+        """路径变化（浏览/粘贴/手输）：立即刷新离线状态，停顿 1.2 秒后再联网检查。"""
+        self._refresh_cookie_status()
+        if self._cookie_check_after is not None:
+            try:
+                self.root.after_cancel(self._cookie_check_after)
+            except Exception:
+                pass
+        self._cookie_check_after = self.root.after(1200, self._start_login_check)
+
+    def _start_login_check(self) -> None:
+        self._cookie_check_after = None
+        path = self.cookie_var.get().strip()
+        if not path or not os.path.isfile(path):
+            self._refresh_cookie_status()
+            return
+        if self._start_aux_thread("login", self._worker_login_check, args=(path,)):
+            self._refresh_cookie_status("正在联网检查登录…")
+
+    def _worker_login_check(self, path: str) -> None:
+        try:
+            result = check_login_online(path)
+        except Exception as exc:
+            result = LoginCheck(None, "检查失败：%s" % str(exc)[:80])
+        self.queue.put(("login_status", {"path": path, "result": result}))
+
+    def _evt_login_status(self, payload) -> None:
+        self._finish_aux_thread("login")
+        if str(payload.get("path") or "") != self.cookie_var.get().strip():
+            return      # 检查期间换了 Cookie，结果已过时
+        res = payload["result"]
+        mark = {True: "✓", False: "✗"}.get(res.logged_in, "?")
+        self._refresh_cookie_status("%s %s" % (mark, res.detail), res.logged_in)
+        self._append_log("[cookie] 登录检查：%s\n" % res.detail)
+

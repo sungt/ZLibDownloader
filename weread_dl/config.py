@@ -10,7 +10,7 @@ ROOT = "https://weread.qq.com"
 # 拆包后 HERE 仍指“程序根目录”（入口脚本所在目录；PyInstaller 下为 _MEIPASS），
 # 与单文件时代一致：note_icon.png 等资源、默认 Cookie/输出目录都相对它定位。
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_COOKIE = os.path.join(os.path.dirname(HERE), "weread.qq.com_cookies.txt")
+# Cookie 默认位置见 cookies.default_cookie_path()（v4.18 起存放在用户配置目录）。
 DEFAULT_OUT_ROOT = os.path.join(os.path.dirname(HERE), "downloads")
 
 UA = (
@@ -20,7 +20,7 @@ UA = (
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024        # 单张远程图片上限 64 MiB
 MAX_TAR_ENTRY_BYTES = 512 * 1024 * 1024   # 资源包单项上限 512 MiB
-APP_VERSION = "4.17.1"
+APP_VERSION = "4.18"
 
 # v3.6：统一网络重试策略。请求级重试只处理瞬时网络/限流/服务端故障；
 # 章节“正文不完整”仍由章节层自己的完整性重试负责，避免把两类问题混在一起。
