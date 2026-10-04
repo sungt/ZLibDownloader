@@ -1,0 +1,18 @@
+# 登录凭据——绝不能进版本库
+weread.qq.com_cookies.txt
+*cookies*.txt
+
+# 构建产物
+build/
+dist/
+__pycache__/
+*.pyc
+
+# 下载产物与断点工作区
+downloads/
+*.epub
+.resume-*/
+
+# 本地备份/待删除
+_backup/
+_to_delete/

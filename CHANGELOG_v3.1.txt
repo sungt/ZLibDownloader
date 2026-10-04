@@ -1,0 +1,9 @@
+WeReadDownloader GUI v3.1
+
+界面优化：
+1. “剪贴板自动探测”复选框及状态文字移入“下载选项”区域。
+2. 删除动作栏中的“打开文件夹”按钮；顶部输出目录一行仍保留“打开目录”。
+3. 加强 Windows 窗口图标设置：同时使用 iconphoto、iconbitmap 与 WM_SETICON，
+   确保标题栏左上角、Alt+Tab、任务栏、EXE 与托盘尽量统一使用 app_icon.ico。
+
+下载、批量、断点续传、书架与剪贴板自动探测逻辑保持 v3.0 不变。

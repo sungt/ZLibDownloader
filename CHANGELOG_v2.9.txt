@@ -1,0 +1,9 @@
+WeReadDownloader GUI v2.9 — 统一应用图标
+
+1. 使用用户提供的学士帽图作为默认应用图标。
+2. 窗口标题栏、Alt-Tab、Windows 任务栏统一显示该图标。
+3. 设置稳定 AppUserModelID，减少任务栏显示 Python/Tk 默认图标的情况。
+4. 新增 Windows 原生系统托盘图标（无第三方运行依赖）。
+5. 托盘左键/双击恢复主窗口；右键菜单支持“显示主窗口 / 退出”。
+6. 关闭程序时自动删除托盘图标。
+7. build_exe.bat 已加入 --icon app_icon.ico，并把 ICO/PNG 一并打包。

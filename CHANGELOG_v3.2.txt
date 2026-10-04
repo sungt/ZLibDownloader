@@ -1,0 +1,8 @@
+WeReadDownloader GUI v3.2 — Windows 标题栏图标强制修正版
+
+1. 修正 v3.1 在部分 Windows 10/11 + Tk 组合中标题栏左上角仍显示通用图标的问题。
+2. 不再直接把 Tk winfo_id() 当作标题栏 HWND；通过 GetAncestor(..., GA_ROOT) 获取真正顶层窗口句柄。
+3. 同时写入 WM_SETICON（ICON_BIG/ICON_SMALL）与窗口类 GCLP_HICON/GCLP_HICONSM。
+4. 图标在 after_idle / 80ms / 350ms / 1200ms 及窗口 Map 事件后重复校正，防止主题初始化覆盖。
+5. Tk iconphoto 改为从 PNG 字节内存载入，规避中文路径/特殊路径导致资源读取失败。
+6. 保留 app_icon.ico / app_icon.png，EXE、任务栏、Alt+Tab、托盘与标题栏继续统一使用学士帽图标。
