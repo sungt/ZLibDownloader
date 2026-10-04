@@ -1,0 +1,503 @@
+# -*- coding: utf-8 -*-
+"""GUI：统一下载队列表格、下载详情面板、历史记录、后台书名解析。"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import Any, Dict, Iterable, List, Optional
+
+from ..client import WeReadClient
+from ..config import ROOT
+from ..control import _clear_gui_thread_control, _set_gui_thread_control
+from ..inputs import _parse_batch_book_refs
+from ..protocol import parse_book_ref, weread_e
+from ..reader import extract_initial_state
+from ..sources.category import _normalize_category_url
+from ..sources.douban import _normalize_douban_booklist_url
+from ..sources.search import _decode_json_string_fragment
+from .platform import _apply_window_icon
+
+class QueueViewMixin:
+
+    def _schedule_queue_title_resolution(self, book_ids: Iterable[str]) -> None:
+        """新加入队列但尚无书名时，后台解析 Reader 元数据；不阻断正在下载的任务。"""
+        todo = []
+        for raw in book_ids:
+            bid = str(parse_book_ref(str(raw)) or str(raw)).strip()
+            if not bid.isdigit():
+                continue
+            row = self.download_tasks.get(bid) or {}
+            if str(row.get("title") or "").strip():
+                continue
+            todo.append(bid)
+        if not todo:
+            return
+        with self.title_resolve_lock:
+            self.title_resolve_pending.update(todo)
+        if not self._aux_running("titles"):
+            cookie = str(self.cookie_var.get() or "").strip()
+            self._start_aux_thread("titles", self._worker_resolve_queue_titles, args=(cookie,))
+
+    def _worker_resolve_queue_titles(self, cookie: str = "") -> None:
+        _set_gui_thread_control(None, None, None)
+        try:
+            cookie = str(cookie or "").strip()
+            client = WeReadClient(cookie if cookie and os.path.isfile(cookie) else None, None)
+            while True:
+                with self.title_resolve_lock:
+                    if not self.title_resolve_pending:
+                        break
+                    bid = sorted(self.title_resolve_pending)[0]
+                    self.title_resolve_pending.discard(bid)
+                title = ""
+                try:
+                    reader_url = ROOT + "/web/reader/" + weread_e(bid)
+                    page = client.get_text(reader_url, referer=ROOT + "/")
+                    try:
+                        state = extract_initial_state(page)
+                        reader = state.get("reader", {}) if isinstance(state, dict) else {}
+                        info = reader.get("bookInfo", {}) if isinstance(reader, dict) else {}
+                        if isinstance(info, dict) and str(info.get("bookId") or "") == bid:
+                            title = str(info.get("title") or "").strip()
+                    except Exception:
+                        pass
+                    if not title:
+                        # 页面结构变化时，从 bookInfo 附近做一次保守兜底。
+                        m = re.search(r'"bookId"\s*:\s*"?%s"?.{0,1500}?"title"\s*:\s*"((?:\\.|[^"\\])*)"' % re.escape(bid), page, re.S)
+                        if m:
+                            title = _decode_json_string_fragment(m.group(1)).strip()
+                except Exception as exc:
+                    self.queue.put(("log", "[queue] 后台读取书名失败 bookId=%s：%s\n" % (bid, str(exc)[:120])))
+                if title:
+                    self.queue.put(("queue_title", {"book_id": bid, "title": title}))
+                time.sleep(0.05)
+        finally:
+            _clear_gui_thread_control()
+            self.queue.put(("title_resolver_done", None))
+
+    def _toggle_download_detail(self) -> None:
+        self.download_detail_visible = not bool(self.download_detail_visible)
+        if self.download_detail_visible:
+            self.download_detail_frame.grid()
+            self.download_detail_toggle_btn.configure(text="下载详情 ◂")
+            self._refresh_download_detail_tree()
+        else:
+            self.download_detail_frame.grid_remove()
+            self.download_detail_toggle_btn.configure(text="下载详情 ▸")
+
+    def _reset_download_detail(self, book_id: str = "", title: str = "") -> None:
+        self.download_detail_rows.clear()
+        self.download_detail_total = 0
+        self.download_detail_book_id = str(book_id or "")
+        label = str(title or "").strip()
+        if label:
+            self.download_detail_summary_var.set("当前：《%s》" % label)
+        elif book_id:
+            self.download_detail_summary_var.set("当前：bookId %s" % book_id)
+        else:
+            self.download_detail_summary_var.set("尚未开始下载")
+        self._refresh_download_detail_tree()
+
+    def _update_download_detail_chapter(self, index: int, total: int, title: str, status: str) -> None:
+        try:
+            index = int(index)
+            total = int(total)
+        except Exception:
+            return
+        if index <= 0:
+            return
+        self.download_detail_total = max(self.download_detail_total, total)
+        self.download_detail_rows[index] = {
+            "index": index, "total": total, "title": str(title or "").strip(), "status": str(status or "待处理")
+        }
+        self.download_detail_summary_var.set(
+            "章节进度：%d/%d · %s" % (index, total, str(title or "")[:36]))
+        self._refresh_download_detail_tree(current_index=index)
+
+    def _refresh_download_detail_tree(self, current_index: Optional[int] = None) -> None:
+        tree = getattr(self, "download_detail_tree", None)
+        if tree is None:
+            return
+        filt = str(self.download_detail_filter_var.get() or "全部")
+        try:
+            tree.delete(*tree.get_children(""))
+        except Exception:
+            return
+        status_map = {
+            "当前": {"当前"},
+            "已完成": {"已完成", "断点跳过"},
+            "失败/跳过": {"失败", "已跳过"},
+        }
+        for idx in sorted(self.download_detail_rows):
+            row = self.download_detail_rows[idx]
+            st = str(row.get("status") or "")
+            if filt in status_map and st not in status_map[filt]:
+                continue
+            iid = "ch_%05d" % idx
+            tree.insert("", "end", iid=iid, values=(idx, st, row.get("title") or ""))
+        if current_index and self.download_detail_follow_var.get():
+            iid = "ch_%05d" % int(current_index)
+            try:
+                if tree.exists(iid):
+                    tree.selection_set(iid)
+                    tree.focus(iid)
+                    tree.see(iid)
+            except Exception:
+                pass
+
+    def _queue_context_right_click(self, event):
+        tree = self.download_queue_tree
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return "break"
+        selected = set(tree.selection())
+        if iid not in selected:
+            tree.selection_set(iid)
+        else:
+            tree.focus(iid)
+        count = len(tree.selection())
+        try:
+            self.queue_context_menu.entryconfigure(0, label="从队列剔除（%d 项）" % count)
+            self.queue_context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                self.queue_context_menu.grab_release()
+            except Exception:
+                pass
+        return "break"
+
+    def _exclude_selected_queue_tasks(self) -> None:
+        """下载进行中也可把待下载项剔除；当前运行项则请求跳过并在停止后删除。"""
+        from tkinter import messagebox
+        tree = getattr(self, "download_queue_tree", None)
+        if tree is None:
+            return
+        ids = [self.download_queue_item_map.get(iid, "") for iid in tree.selection()]
+        ids = [x for x in ids if x]
+        if not ids:
+            return
+        running, removable = [], []
+        active_bid = str(getattr(self, "active_download_book_id", "") or "")
+        for bid in ids:
+            status = str((self.download_tasks.get(bid) or {}).get("status") or "")
+            if status == "running" or bid == active_bid:
+                running.append(bid)
+            else:
+                removable.append(bid)
+        if removable and self._download_running():
+            self.batch_excluded_ids.update(removable)
+        removed = self.download_tasks.remove(removable) if removable else 0
+        if running:
+            if not self.batch_mode:
+                messagebox.showinfo("当前任务正在运行", "当前单本下载不能直接删除；可先点击停止。", parent=self.root)
+            else:
+                self.remove_after_skip_ids.update(running)
+                self.skip_event.set()
+                self._append_log("[queue] 已请求跳过并剔除当前下载项：%s\n" % "、".join(running))
+        if removed:
+            self._append_log("[queue] 已从正在运行的批次中剔除 %d 个尚未开始的任务。\n" % removed)
+        self._refresh_download_queue_ui()
+
+    def _add_input_to_queue(self) -> None:
+        """把主输入框中的单本/多本加入统一队列；分类页进入选书流程。"""
+        from tkinter import messagebox
+        raw = self.book_var.get().strip()
+        if not raw:
+            messagebox.showinfo("没有输入", "请先输入微信读书 bookId/Reader/榜单链接，或豆瓣图书书单链接。")
+            return
+        douban_url = _normalize_douban_booklist_url(raw)
+        if douban_url:
+            self._start_douban_fetch(douban_url)
+            return
+        category_url = _normalize_category_url(raw)
+        if category_url:
+            self._start_category_fetch(category_url)
+            return
+        refs, invalid = _parse_batch_book_refs(raw)
+        if not refs:
+            messagebox.showwarning("无法识别", "没有解析到有效的微信读书 bookId / Reader 链接。")
+            return
+        added = self._enqueue_download_refs(refs, source="单本输入")
+        if added:
+            self._append_log("[queue] 已从输入框加入 %d 本。\n" % len(added))
+            self.status_var.set("已加入队列 %d 本" % len(added))
+        else:
+            self.status_var.set("这些书已在队列中")
+        if invalid:
+            self._append_log("[queue] 已忽略 %d 条无法识别的输入。\n" % len(invalid))
+
+    def _open_history_window(self) -> None:
+        """显示持久化下载历史，可将历史项目重新加入队列。"""
+        tk, ttk = self.tk, self.ttk
+        from tkinter import messagebox
+        win = tk.Toplevel(self.root)
+        win.title("下载历史 - WeReadDownloader")
+        win.geometry("1050x620")
+        win.minsize(820, 480)
+        win.transient(self.root)
+        _apply_window_icon(win)
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(
+            frm, columns=("time", "status", "title", "bookid", "source", "detail"),
+            show="headings", selectmode="extended")
+        for key, label, width in (
+            ("time", "时间", 145), ("status", "结果", 90), ("title", "书名", 280),
+            ("bookid", "bookId", 130), ("source", "来源", 150), ("detail", "详情", 230)):
+            tree.heading(key, text=label)
+            tree.column(key, width=width, minwidth=80, stretch=(key in ("title", "detail")))
+        sb = ttk.Scrollbar(frm, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+
+        iid_map: Dict[str, Dict[str, Any]] = {}
+        def refresh():
+            for iid in tree.get_children(""):
+                tree.delete(iid)
+            iid_map.clear()
+            rows = list(reversed(self.download_history.items))
+            for i, row in enumerate(rows):
+                iid = "hist_%05d" % i
+                iid_map[iid] = row
+                ts = int(row.get("time") or 0)
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+                status = self._queue_status_text(str(row.get("status") or ""))
+                detail = str(row.get("error") or "")
+                if not detail and row.get("code") not in (None, 0):
+                    detail = "code=%s" % row.get("code")
+                tree.insert("", "end", iid=iid, values=(
+                    when, status, str(row.get("title") or "（未知书名）"),
+                    str(row.get("book_id") or ""), str(row.get("source") or ""), detail))
+
+        def requeue_selected():
+            sel = list(tree.selection())
+            if not sel:
+                messagebox.showinfo("未选择", "请先选择要重新加入下载队列的历史项目。", parent=win)
+                return
+            refs = []
+            title_map = {}
+            for iid in sel:
+                row = iid_map.get(iid) or {}
+                bid = str(row.get("book_id") or "")
+                if bid:
+                    refs.append(bid)
+                    title_map[bid] = str(row.get("title") or "")
+            self._enqueue_download_refs(
+                refs, source="历史记录重新加入", title_map=title_map,
+                reactivate_completed=True)
+            self._append_log("[history] 已从历史记录重新加入 %d 本。\n" % len(refs))
+            messagebox.showinfo("已加入", "已重新加入下载队列：%d 本。" % len(refs), parent=win)
+
+        def clear_history():
+            if not messagebox.askyesno("清空历史", "确认清空全部下载历史吗？\n不会删除 EPUB 或下载队列。", parent=win):
+                return
+            self.download_history.clear()
+            refresh()
+
+        tools = ttk.Frame(frm)
+        tools.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(tools, text="历史记录最多保留最近 %d 条" % self.download_history.max_items).pack(side="left")
+        ttk.Button(tools, text="关闭", command=win.destroy).pack(side="right")
+        ttk.Button(tools, text="清空历史", command=clear_history).pack(side="right", padx=6)
+        ttk.Button(tools, text="重新加入队列", command=requeue_selected).pack(side="right")
+        refresh()
+
+    # ---------------------------------------------------- 统一持久化下载队列 v3.7
+    @staticmethod
+    def _queue_status_text(status: str) -> str:
+        return {
+            "queued": "⏳ 待下载",
+            "running": "⬇ 下载中",
+            "completed": "✓ 已完成",
+            "failed": "✗ 失败",
+            "stopped": "⏸ 已停止",
+        }.get(str(status), str(status))
+
+    def _refresh_download_queue_ui(self) -> None:
+        """刷新队列表格与所有依赖队列数量的按钮/状态。"""
+        self.batch_pending_refs = self.download_tasks.refs(("queued",))
+        tree = getattr(self, "download_queue_tree", None)
+        if tree is not None:
+            try:
+                for iid in tree.get_children(""):
+                    tree.delete(iid)
+                self.download_queue_item_map.clear()
+                for idx, row in enumerate(self.download_tasks.items, 1):
+                    iid = "dq_%04d" % idx
+                    bid = str(row.get("book_id") or "")
+                    self.download_queue_item_map[iid] = bid
+                    title = str(row.get("title") or "")
+                    if not title:
+                        title = "（尚未读取书名）"
+                    detail = str(row.get("last_error") or "")
+                    if not detail and row.get("last_code") not in (None, 0):
+                        detail = "code=%s" % row.get("last_code")
+                    tree.insert("", "end", iid=iid, values=(
+                        self._queue_status_text(str(row.get("status") or "")),
+                        title, bid, str(row.get("source") or ""), detail,
+                    ))
+            except Exception:
+                pass
+        counts = self.download_tasks.counts()
+        status_text = "下载队列：待下载 %d｜下载中 %d｜失败/停止 %d｜已完成 %d｜总计 %d" % (
+            counts.get("queued", 0), counts.get("running", 0),
+            counts.get("failed", 0) + counts.get("stopped", 0),
+            counts.get("completed", 0), counts.get("total", 0))
+        try:
+            self.download_queue_status_var.set(status_text)
+        except Exception:
+            pass
+        self._update_batch_button_text()
+        if self.clipboard_watch_var.get():
+            queued = counts.get("queued", 0)
+            self.clipboard_watch_status_var.set(
+                "剪贴板：监听中" if not queued else "剪贴板：队列待下载 %d 本" % queued)
+
+    def _enqueue_download_refs(self, refs: List[str], source: str,
+                               title_map: Optional[Dict[str, str]] = None,
+                               reactivate_completed: bool = False) -> List[str]:
+        """所有入口统一调用：加入持久队列并去重。"""
+        clean: List[str] = []
+        seen = set()
+        for ref in refs:
+            raw = str(ref or "").strip()
+            if not raw:
+                continue
+            bid = parse_book_ref(raw) or raw
+            if not str(bid).isdigit() or str(bid) in seen:
+                continue
+            clean.append(str(bid))
+            seen.add(str(bid))
+        before = set(self.download_tasks.refs(("queued",)))
+        # 用户显式勾选“全部重下”时，允许把已完成项目重新激活；
+        # 否则剪贴板重复复制/重复加入不会让已完成书再次下载。
+        reactivate_completed = bool(reactivate_completed or self.fresh_var.get())
+        self.download_tasks.add_many(
+            clean, title_map=title_map or {}, source=source,
+            reactivate_completed=reactivate_completed)
+        after = set(self.download_tasks.refs(("queued",)))
+        newly_ready = [x for x in clean if x in after and x not in before]
+        self._refresh_download_queue_ui()
+        # v4.16：即使正文正在下载，新入队任务也后台解析书名，不再长期显示“尚未读取书名”。
+        self._schedule_queue_title_resolution(clean)
+        return newly_ready
+
+    def _start_persistent_queue(self, source: str = "统一下载队列") -> None:
+        """运行持久化队列中所有 queued 项。"""
+        from tkinter import messagebox
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo("正在运行", "请等待当前任务结束，或先点击‘停止’。")
+            return
+        refs = self.download_tasks.refs(("queued",))
+        if not refs:
+            messagebox.showinfo("队列为空", "当前没有处于“待下载”状态的任务。")
+            return
+        title_map = {
+            str(row.get("book_id")): str(row.get("title") or "")
+            for row in self.download_tasks.items if row.get("book_id") in refs
+        }
+        self._start_batch(refs, source=source, title_map=title_map, queue_managed=True)
+
+    def _copy_selected_queue_titles(self) -> None:
+        tree = getattr(self, "download_queue_tree", None)
+        if tree is None:
+            return
+        titles = []
+        for iid in tree.selection():
+            bid = self.download_queue_item_map.get(iid, "")
+            row = self.download_tasks.get(bid) or {}
+            title = str(row.get("title") or bid).strip()
+            if title:
+                titles.append(title)
+        if not titles:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("\n".join(titles))
+            self.root.update_idletasks()
+        except Exception:
+            pass
+
+    def _remove_selected_queue_tasks(self) -> None:
+        self._exclude_selected_queue_tasks()
+
+
+    def _clear_completed_queue_tasks(self) -> None:
+        n = self.download_tasks.clear_completed()
+        self._refresh_download_queue_ui()
+        if n:
+            self._append_log("[queue] 已从任务队列清理 %d 个已完成项目。\n" % n)
+
+    def _select_all_queue_tasks(self, _event=None):
+        tree = getattr(self, "download_queue_tree", None)
+        if tree is not None:
+            tree.selection_set(tree.get_children(""))
+            tree.focus(tree.get_children("")[0] if tree.get_children("") else "")
+        return "break"
+
+    def _clear_all_queue_tasks(self) -> None:
+        from tkinter import messagebox
+        if not self.download_tasks.items:
+            return
+        if not messagebox.askyesno("清空下载队列", "确认清空下载队列中的全部任务吗？\n不会删除已经生成的 EPUB、历史记录或保存结果。"):
+            return
+        removed, running_kept = self.download_tasks.clear_all()
+        self._refresh_download_queue_ui()
+        self._append_log("[queue] 已一键清空 %d 个任务。\n" % removed)
+        if running_kept:
+            messagebox.showinfo("当前下载保留", "已清空其它任务；当前正在下载的 %d 个任务被保留。" % running_kept)
+
+    # ── 事件处理器（由 app._poll_queue 分发）──
+    def _evt_task_status(self, payload) -> None:
+        book_id = str((payload or {}).get("book") or "").strip()
+        status = str((payload or {}).get("status") or "").strip()
+        if book_id and status:
+            try:
+                self.download_tasks.mark(
+                    book_id, status,
+                    code=(payload or {}).get("code"),
+                    error=str((payload or {}).get("error") or ""))
+                if status in ("completed", "failed", "stopped"):
+                    row = self.download_tasks.get(book_id) or {}
+                    self.download_history.add(
+                        book_id=book_id,
+                        title=str(row.get("title") or self.batch_book_titles.get(book_id, "")),
+                        source=str(row.get("source") or ""),
+                        status=status,
+                        code=(payload or {}).get("code"),
+                        error=str((payload or {}).get("error") or ""))
+            except Exception as e:
+                self._append_log("[queue] 更新任务状态失败：%s\n" % e)
+            if status == "stopped" and book_id in self.remove_after_skip_ids:
+                try:
+                    self.download_tasks.remove([book_id])
+                    self.remove_after_skip_ids.discard(book_id)
+                    self.removed_during_batch_ids.add(book_id)
+                    self._append_log("[queue] 当前书已跳过并从队列剔除：%s\n" % book_id)
+                except Exception as exc:
+                    self._append_log("[queue] 跳过后剔除失败：%s\n" % exc)
+            self._refresh_download_queue_ui()
+
+    def _evt_queue_title(self, payload) -> None:
+        bid = str((payload or {}).get("book_id") or "")
+        title = str((payload or {}).get("title") or "").strip()
+        if bid and title:
+            try:
+                self.download_tasks.update_title(bid, title)
+                self.batch_book_titles[bid] = title
+                self._refresh_download_queue_ui()
+            except Exception as exc:
+                self._append_log("[queue] 更新后台书名失败：%s\n" % exc)
+
+    def _evt_title_resolver_done(self, payload) -> None:
+        self._finish_aux_thread("titles")
+        with self.title_resolve_lock:
+            has_more_titles = bool(self.title_resolve_pending)
+        if has_more_titles:
+            cookie = str(self.cookie_var.get() or "").strip()
+            self._start_aux_thread("titles", self._worker_resolve_queue_titles, args=(cookie,))

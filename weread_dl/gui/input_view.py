@@ -1,0 +1,336 @@
+# -*- coding: utf-8 -*-
+"""GUI：书籍链接输入、Cookie 粘贴、剪贴板监听、批量输入窗口。"""
+
+from __future__ import annotations
+
+import os
+from typing import List
+
+from ..inputs import _extract_clipboard_reader_refs, _parse_batch_book_refs, _write_netscape_cookie_file
+from ..sources.category import _normalize_category_url
+from ..sources.douban import _normalize_douban_booklist_url
+from ..storage import _program_dir
+
+class InputMixin:
+
+
+    def _paste_book_link_overwrite(self) -> None:
+        """从剪贴板粘贴书籍链接/ID，并无条件覆盖输入框旧内容。"""
+        try:
+            value = self.root.clipboard_get().strip()
+        except Exception:
+            value = ""
+        if not value:
+            return
+        self.book_var.set(value)
+        try:
+            self.book_entry.icursor("end")
+            self.book_entry.selection_clear()
+            self.book_entry.focus_set()
+        except Exception:
+            pass
+
+    def _paste_book_link_overwrite_event(self, _event=None):
+        self._paste_book_link_overwrite()
+        return "break"
+
+    def _select_all_book_link(self) -> None:
+        try:
+            self.book_entry.focus_set()
+            self.book_entry.selection_range(0, "end")
+            self.book_entry.icursor("end")
+        except Exception:
+            pass
+
+    def _show_book_entry_menu(self, event) -> str:
+        try:
+            self.book_entry.focus_set()
+            self.book_entry_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                self.book_entry_menu.grab_release()
+            except Exception:
+                pass
+        return "break"
+
+    def _browse_cookie(self) -> None:
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(
+            title="选择 Netscape Cookie 文件",
+            filetypes=[("Cookie 文本", "*.txt"), ("所有文件", "*.*")])
+        if p:
+            self.cookie_var.set(p)
+            self._save_settings()
+
+    def _browse_out(self) -> None:
+        from tkinter import filedialog
+        p = filedialog.askdirectory(title="选择 EPUB 输出目录", initialdir=self.out_var.get() or _program_dir())
+        if p:
+            self.out_var.set(p)
+            self._save_settings()
+
+    def _paste_cookie_dialog(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        from tkinter import messagebox, filedialog
+        win = tk.Toplevel(self.root)
+        win.title("粘贴浏览器 Cookie")
+        win.geometry("860x430")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="粘贴形如  wr_gid=...; wr_skey=...  的 Cookie 字符串：").pack(anchor="w")
+        txt = tk.Text(frm, wrap="word", height=12, font=("Microsoft YaHei UI", 12))
+        txt.pack(fill="both", expand=True, pady=8)
+        try:
+            clip = self.root.clipboard_get()
+            if "=" in clip:
+                txt.insert("1.0", clip)
+        except Exception:
+            pass
+
+        def save_cookie():
+            raw = txt.get("1.0", "end").strip()
+            if not raw:
+                messagebox.showwarning("Cookie 为空", "请先粘贴 Cookie 字符串。", parent=win)
+                return
+            default = self.cookie_var.get() or os.path.join(_program_dir(), "weread.qq.com_cookies.txt")
+            p = filedialog.asksaveasfilename(
+                parent=win, title="保存 Netscape Cookie 文件",
+                defaultextension=".txt",
+                initialdir=os.path.dirname(default),
+                initialfile=os.path.basename(default),
+                filetypes=[("Cookie 文本", "*.txt"), ("所有文件", "*.*")])
+            if not p:
+                return
+            try:
+                n = _write_netscape_cookie_file(raw, p)
+            except Exception as e:
+                messagebox.showerror("转换失败", str(e), parent=win)
+                return
+            self.cookie_var.set(p)
+            self._save_settings()
+            messagebox.showinfo("已保存", "已转换并保存 %d 个 Cookie。" % n, parent=win)
+            win.destroy()
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x")
+        ttk.Button(row, text="保存为 Netscape Cookie", command=save_cookie).pack(side="right")
+        ttk.Button(row, text="取消", command=win.destroy).pack(side="right", padx=8)
+
+    # ---------------------------------------------------- 剪贴板自动探测 v2.8
+    def _on_clipboard_watch_toggle(self) -> None:
+        """用户显式开关剪贴板监听；关闭时完全不读取剪贴板。"""
+        if self.clipboard_watch_var.get():
+            self._clipboard_last_text = None
+            self.clipboard_watch_status_var.set("剪贴板：监听中")
+            self._append_log("\n[clipboard] 已开启自动探测：复制微信读书 Reader 链接将加入待下载队列；点‘开始下载’或‘批量下载’即可执行。\n")
+            self._scan_clipboard_once()
+        else:
+            self.clipboard_watch_status_var.set("剪贴板：关闭")
+            self._append_log("\n[clipboard] 已关闭自动探测。\n")
+        self._save_settings()
+
+    def _poll_clipboard_watch(self) -> None:
+        """Tk 主线程周期轮询。只有开关开启时才访问系统剪贴板。"""
+        try:
+            if self.clipboard_watch_var.get():
+                self._scan_clipboard_once()
+        finally:
+            try:
+                self.root.after(650, self._poll_clipboard_watch)
+            except Exception:
+                pass
+
+    def _scan_clipboard_once(self) -> None:
+        try:
+            clip = self.root.clipboard_get()
+        except Exception:
+            return
+        if not isinstance(clip, str):
+            return
+        if clip == self._clipboard_last_text:
+            return
+        self._clipboard_last_text = clip
+        refs, _links = _extract_clipboard_reader_refs(clip)
+        if not refs:
+            return
+        added = self._add_pending_batch_refs(refs)
+        if not added:
+            return
+        self._sync_pending_refs_to_batch_dialog(added)
+        preview = "、".join(added[:5]) + ("……" if len(added) > 5 else "")
+        self._append_log("[clipboard] 自动加入待批量列表：%d 本（bookId：%s）\n" % (len(added), preview))
+        self.clipboard_watch_status_var.set("剪贴板：待下载 %d 本" % len(self.batch_pending_refs))
+
+    def _add_pending_batch_refs(self, refs: List[str]) -> List[str]:
+        """v3.7：剪贴板探测直接进入统一持久化队列。"""
+        return self._enqueue_download_refs(refs, source="剪贴板探测")
+
+    def _consume_pending_batch_refs(self, refs: List[str]) -> None:
+        """兼容旧调用：统一队列不在启动时删除任务，而是通过状态流转管理。"""
+        self._refresh_download_queue_ui()
+
+    def _update_batch_button_text(self) -> None:
+        # v4.4：批量按钮只负责“添加来源”，队列数量统一由队列状态栏显示。
+        if hasattr(self, "batch_btn"):
+            self.batch_btn.configure(text="批量添加…")
+
+    def _collect_ready_download_refs(self, include_input: bool = True) -> List[str]:
+        """返回统一队列中的待下载任务；可先把主输入框内容加入队列。"""
+        if include_input:
+            current = self.book_var.get().strip()
+            if current and not _normalize_category_url(current) and not _normalize_douban_booklist_url(current):
+                parsed, _invalid = _parse_batch_book_refs(current)
+                if parsed:
+                    self._enqueue_download_refs(parsed, source="单本输入")
+        return self.download_tasks.refs(("queued",))
+
+    def _batch_button_action(self) -> None:
+        """批量按钮：有分类页先选书；有队列则直接执行；否则打开手工批量输入。"""
+        douban_url = _normalize_douban_booklist_url(self.book_var.get())
+        if douban_url:
+            self._start_douban_fetch(douban_url)
+            return
+        category_url = _normalize_category_url(self.book_var.get())
+        if category_url:
+            self._start_category_fetch(category_url)
+            return
+        refs = self._collect_ready_download_refs(include_input=True)
+        if refs:
+            if self._download_running():
+                self._append_log("\n[queue] 当前正在下载；批量输入/探测到的 %d 本继续保留在统一队列，当前批次结束后自动续跑。\n" % len(refs))
+            else:
+                self._append_log("\n[queue] ‘批量下载’启动统一队列：%d 本。\n" % len(refs))
+                self._start_persistent_queue(source="批量按钮")
+            return
+        self._open_batch_dialog()
+
+    def _sync_pending_refs_to_batch_dialog(self, refs: List[str]) -> None:
+        txt = self._batch_dialog_text
+        win = self._batch_dialog_window
+        try:
+            if not txt or not win or not win.winfo_exists():
+                return
+            existing, _invalid = _parse_batch_book_refs(txt.get("1.0", "end"))
+            have = set(existing)
+            append = [x for x in refs if x not in have]
+            if not append:
+                return
+            current = txt.get("1.0", "end-1c")
+            if current and not current.endswith("\n"):
+                txt.insert("end", "\n")
+            txt.insert("end", "\n".join(append) + "\n")
+            txt.see("end")
+        except Exception:
+            pass
+
+    def _close_batch_dialog(self) -> None:
+        win = self._batch_dialog_window
+        self._batch_dialog_window = None
+        self._batch_dialog_text = None
+        try:
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- 批量下载
+    def _open_batch_dialog(self) -> None:
+        """打开批量输入窗口：每行一个 Reader/bookDetail 链接或 bookId。"""
+        from tkinter import messagebox
+        # 下载进行中也允许继续批量添加；新增项目先进入统一队列。
+        # 已经打开时直接置前，避免出现多个彼此不同步的批量窗口。
+        try:
+            if self._batch_dialog_window is not None and self._batch_dialog_window.winfo_exists():
+                self._batch_dialog_window.lift()
+                self._batch_dialog_window.focus_force()
+                return
+        except Exception:
+            self._batch_dialog_window = None
+            self._batch_dialog_text = None
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        self._batch_dialog_window = win
+        win.title("批量下载（待批量 %d 本）" % len(self.batch_pending_refs))
+        win.geometry("820x560")
+        win.minsize(680, 440)
+        win.transient(self.root)
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text="每行一个微信读书 bookId、Reader 链接或 bookDetail 链接；重复书籍会自动去重。",
+        ).pack(anchor="w")
+        ttk.Label(
+            frm,
+            text="批量任务顺序执行；单本失败会记录后继续下一本；开启剪贴板自动探测时，新 Reader 链接会实时追加到此列表。",
+        ).pack(anchor="w", pady=(2, 6))
+        txt = tk.Text(frm, wrap="none", height=18, font=("Consolas", 11), undo=True)
+        txt.pack(fill="both", expand=True)
+        self._batch_dialog_text = txt
+        win.protocol("WM_DELETE_WINDOW", self._close_batch_dialog)
+
+        # 自动探测到的待批量项目优先回填；上方当前输入也一并保留。
+        prefill: List[str] = list(self.batch_pending_refs)
+        current = self.book_var.get().strip()
+        if current:
+            cur_refs, _ = _parse_batch_book_refs(current)
+            cur_id = cur_refs[0] if cur_refs else ""
+            if not cur_id or cur_id not in set(prefill):
+                prefill.append(current)
+        if prefill:
+            txt.insert("1.0", "\n".join(prefill) + "\n")
+
+        count_var = tk.StringVar(value="0 本")
+        def refresh_count(_event=None):
+            refs, invalid = _parse_batch_book_refs(txt.get("1.0", "end"))
+            extra = "；%d 行无法识别" % len(invalid) if invalid else ""
+            count_var.set("有效 %d 本%s" % (len(refs), extra))
+        txt.bind("<<Modified>>", lambda e: (txt.edit_modified(False), refresh_count()))
+        txt.edit_modified(False)
+        refresh_count()
+
+        tools = ttk.Frame(frm)
+        tools.pack(fill="x", pady=(8, 0))
+        ttk.Label(tools, textvariable=count_var).pack(side="left")
+
+        def paste_overwrite():
+            try:
+                clip = self.root.clipboard_get()
+            except Exception:
+                clip = ""
+            if clip:
+                txt.delete("1.0", "end")
+                txt.insert("1.0", clip)
+                refresh_count()
+
+        def start_batch():
+            raw = txt.get("1.0", "end")
+            refs, invalid = _parse_batch_book_refs(raw)
+            if not refs:
+                messagebox.showwarning("没有有效书籍", "没有解析到有效的微信读书链接或 bookId。", parent=win)
+                return
+            if invalid:
+                preview = "\n".join("- " + x[:120] for x in invalid[:8])
+                if len(invalid) > 8:
+                    preview += "\n- ……另 %d 行" % (len(invalid) - 8)
+                ok = messagebox.askyesno(
+                    "存在无法识别的行",
+                    "以下内容将跳过：\n%s\n\n继续下载其余 %d 本吗？" % (preview, len(refs)),
+                    parent=win,
+                )
+                if not ok:
+                    return
+            self._enqueue_download_refs(refs, source="批量输入")
+            self._close_batch_dialog()
+            if self._download_running():
+                self._append_log("[batch] 正在下载中，本次新增 %d 本已追加到统一队列；当前批次结束后自动继续。\n" % len(refs))
+            else:
+                self._start_persistent_queue(source="批量输入")
+
+        ttk.Button(tools, text="从剪贴板覆盖", command=paste_overwrite).pack(side="right")
+        ttk.Button(tools, text="清空", command=lambda: (txt.delete("1.0", "end"), refresh_count())).pack(side="right", padx=6)
+        ttk.Button(tools, text="取消", command=self._close_batch_dialog).pack(side="right", padx=6)
+        ttk.Button(tools, text="开始批量下载", command=start_batch).pack(side="right", padx=6)
+        txt.focus_set()

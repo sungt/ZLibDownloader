@@ -1,0 +1,120 @@
+# -*- coding: utf-8 -*-
+"""GUI 集成测试：真实窗口 + 假服务端跑完整批量下载。无 Tk/无显示环境时自动跳过。"""
+import os
+import time
+import unittest
+
+from tests.fakes import FakeClient, FakeServer, TempEnvTestCase
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox
+    _root_probe = tk.Tk()
+    _root_probe.destroy()
+    HAVE_TK = True
+except Exception:   # 没有 tkinter 或没有显示器
+    HAVE_TK = False
+
+
+@unittest.skipUnless(HAVE_TK, "需要 tkinter 与图形显示环境")
+class GuiTest(TempEnvTestCase):
+    def setUp(self):
+        super().setUp()
+        self.dialogs = []
+        for name in ("showinfo", "showwarning", "showerror"):
+            self.patch(messagebox, name, lambda *a, _n=name, **k: self.dialogs.append((_n, a)))
+        self.patch(messagebox, "askyesno", lambda *a, **k: True)
+        self.srv = self.install_server(FakeServer())
+        import weread_dl.gui.queue_view as QV
+        self.patch(QV, "WeReadClient", FakeClient)
+        from weread_dl.gui.app import WeReadDownloaderApp
+        self.root = tk.Tk()
+        self.app = WeReadDownloaderApp(self.root)
+        self.app.cookie_var.set(self.cookie)
+        self.app.out_var.set(self.out)
+        self.app.sleep_var.set("0")
+        self.app.chapter_sleep_var.set("0")
+        self.app.no_renew_var.set(True)
+
+    def tearDown(self):
+        try:
+            from weread_dl.logs import log
+            log.removeHandler(self.app._log_handler)
+            for after_id in self.root.tk.call("after", "info"):
+                self.root.after_cancel(after_id)
+            self.root.destroy()
+        except Exception:
+            pass
+        super().tearDown()
+
+    def pump_until(self, cond, timeout=30.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            self.root.update()
+            if cond():
+                for _ in range(5):
+                    self.root.update(); time.sleep(0.02)
+                return True
+            time.sleep(0.02)
+        self.fail("等待超时")
+
+    def worker_done(self):
+        return not (self.app.worker and self.app.worker.is_alive()) and self.app.queue.empty()
+
+    def test_batch_download_through_gui(self):
+        # 一本正常 + 一本无效（chapterInfos 中没有该 bookId → 失败），批量不应中断
+        self.app._start_batch(["695233", "123"], source="测试批量")
+        self.pump_until(self.worker_done)
+        t = self.app.download_tasks
+        self.assertEqual(t.get("695233")["status"], "completed")
+        self.assertEqual(t.get("695233")["title"], "测试书")
+        self.assertEqual(t.get("123")["status"], "failed")
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "测试书.epub")))
+        self.assertTrue(self.app.last_epub.endswith("测试书.epub"))
+        rows = self.app.download_detail_rows
+        # 第二本书失败前已重置详情面板，因此检查日志与历史
+        log_text = self.app.log.get("1.0", "end")
+        self.assertIn("《测试书》", log_text)
+        self.assertIn("本书失败", log_text)
+        self.assertIn("批量统计", self.app.batch_stats_var.get())
+        self.assertEqual([d[0] for d in self.dialogs], ["showwarning"])   # 有失败 → 警告汇总
+        self.assertIsInstance(rows, dict)
+
+    def test_single_job_progress_and_detail(self):
+        self.app._start_single_job("695233", source="测试单本")
+        self.pump_until(self.worker_done)
+        self.assertEqual(self.app.status_var.get(), "下载完成")
+        self.assertEqual(self.app.progress_var.get(), 100)
+        statuses = [r["status"] for _, r in sorted(self.app.download_detail_rows.items())]
+        self.assertEqual(statuses, ["已完成"] * 5)
+        self.assertEqual(self.app.download_tasks.get("695233")["status"], "completed")
+
+    def test_stop_then_resume(self):
+        self.srv.request_delay = 0.05
+        self.app._start_single_job("695233", source="测试停止")
+        self.pump_until(lambda: any(r["status"] == "已完成" for r in self.app.download_detail_rows.values()))
+        self.app._stop_job()
+        self.pump_until(self.worker_done)
+        self.assertEqual(self.app.status_var.get(), "已停止，可断点续传")
+        self.assertEqual(self.app.download_tasks.get("695233")["status"], "stopped")
+        self.srv.request_delay = 0
+        self.app._start_single_job("695233", source="测试续传")
+        self.pump_until(self.worker_done)
+        statuses = [r["status"] for _, r in sorted(self.app.download_detail_rows.items())]
+        self.assertIn("断点跳过", statuses)
+        self.assertEqual(self.app.status_var.get(), "下载完成")
+
+    def test_event_pump_survives_handler_error(self):
+        self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
+        self.app.queue.put(("log", "之后的日志仍应显示\n"))
+        self.pump_until(lambda: "之后的日志仍应显示" in self.app.log.get("1.0", "end"), timeout=5)
+        self.assertIn("处理事件 dl_chapter 时出错", self.app.log.get("1.0", "end"))
+
+    def test_workers_setting_flows_into_config(self):
+        self.app.workers_var.set("2")
+        common = self.app._validate_common_inputs()
+        self.assertEqual(self.app._make_job_config("695233", common).workers, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
