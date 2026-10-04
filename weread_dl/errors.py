@@ -25,6 +25,17 @@ class PermissionDeniedError(WeReadError):
     category = "无阅读权限"
 
 
+class LockedChapterError(PermissionDeniedError):
+    """服务器只返回了试读片段（纯文本、约 200 字、以“...”结尾），说明当前会话无此章阅读权限。
+
+    重试不会改变结果：要么 Cookie 未登录（游客），要么账号未购买/会员卡不覆盖，要么书已下架。
+    """
+
+    def __init__(self, message: str, preview_chars: int = 0) -> None:
+        super().__init__(message)
+        self.preview_chars = preview_chars
+
+
 class ParseError(WeReadError):
     category = "页面/接口解析异常"
 

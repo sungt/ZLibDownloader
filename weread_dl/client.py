@@ -154,7 +154,13 @@ class WeReadClient:
     def renew(self, rq: str = "%2Fweb%2Fbook%2Fread") -> bool:
         """Cookie 续期。只有明确成功才持久化（失败不破坏当前凭据）"""
         result = self.post_json(ROOT + "/web/login/renewal", {"rq": rq, "ql": False})
-        ok = bool(result.get("succ"))
+        ok = bool(isinstance(result, dict) and result.get("succ"))
+        # 只记录诊断用字段（不含任何凭据），续期失败时日志能说明服务器给出的原因。
+        if isinstance(result, dict):
+            self.last_renew_result = {k: result.get(k) for k in ("succ", "errCode", "errcode", "errMsg", "errmsg")
+                                      if k in result}
+        else:
+            self.last_renew_result = {"raw": str(result)[:80]}
         if ok:
             self.persist_cookies()
         return ok

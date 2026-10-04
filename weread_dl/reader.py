@@ -6,11 +6,11 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import ROOT
-from .errors import ApiError, AuthError, ChapterError, ParseError
+from .errors import ApiError, AuthError, ChapterError, LockedChapterError, ParseError
 from .logs import log
 from .postprocess import sanitize_book_css
 from .protocol import decode_content_shards, make_content_params, reader_url_for, txt_to_xhtml
@@ -31,6 +31,18 @@ class ReaderState:
     psvts: str
     pclts: str
     token: str
+    # v4.17.1：登录状态与书籍权限信息（用于诊断“只能拿到试读片段”）
+    logged_in: Optional[bool] = None          # None = 页面没有 user 信息，无法判断
+    book_flags: Dict[str, Any] = field(default_factory=dict)
+
+
+_ANY_TAG_RE = re.compile(r"<[A-Za-z!?/]")
+
+
+def is_preview_payload(decoded: str) -> bool:
+    """EPUB 书的正常章节解码后一定是 XHTML；完全不含标签的非空文本就是试读片段。"""
+    text = (decoded or "").strip()
+    return bool(text) and not _ANY_TAG_RE.search(text)
 
 
 def extract_initial_state(reader_html: str) -> Dict[str, Any]:
@@ -52,6 +64,13 @@ def read_reader_state(reader_html: str) -> ReaderState:
     psvts = reader.get("psvts") or ""
     if not psvts:
         raise AuthError("缺少 reader.psvts（可能需要重新登录或账号无阅读权限）")
+    user = state.get("user")
+    logged_in: Optional[bool] = None
+    if isinstance(user, dict) and ("skey" in user or "name" in user):
+        # 游客访问时 user.skey / user.name 为空字符串；已登录时有值。
+        logged_in = bool(user.get("skey") or user.get("name"))
+    flags = {k: book_info.get(k) for k in ("paid", "free", "soldout", "maxFreeChapter", "payType", "price")
+             if k in book_info}
     return ReaderState(
         book_id=book_id,
         book_title=book_info.get("title") or book_id,
@@ -60,6 +79,8 @@ def read_reader_state(reader_html: str) -> ReaderState:
         psvts=psvts,
         pclts=reader.get("pclts") or "",
         token=reader.get("token") or "",
+        logged_in=logged_in,
+        book_flags=flags,
     )
 
 
@@ -235,6 +256,10 @@ def fetch_chapter_xhtml(client: WeReadClient, book_id: str, chapter: Chapter,
     e1 = post("/web/book/chapter/e_1")
     e3 = post("/web/book/chapter/e_3")
     xhtml = decode_content_shards(e0, e1, e3)
+    if is_preview_payload(xhtml):
+        # 无权限时服务器不报错，而是返回约 200 字的纯文本试读片段（无任何标签，以“...”结尾）。
+        raise LockedChapterError(
+            "服务器只返回了 %d 字试读片段（无此章阅读权限）" % len(xhtml.strip()), len(xhtml.strip()))
 
     css = ""
     if want_css:

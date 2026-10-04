@@ -350,6 +350,7 @@ class JobsMixin:
                 self._post_log("[batch %d/%d] 开始：%s\n" % (idx, len(jobs), book))
                 code = 1
                 skipped_current = False
+                error_text = ""
                 try:
                     code = download_book(config, reporter).code
                 except SkipCurrentBook:
@@ -360,6 +361,7 @@ class JobsMixin:
                     raise
                 except WeReadError as exc:
                     self._post_log("\n[batch] 本书失败 [%s]：%s\n" % (exc.category, str(exc)))
+                    error_text = "[%s] %s" % (exc.category, str(exc))
                     code = 1
                 except Exception:
                     self._post_log("\n[batch] 本书发生内部异常：\n" + traceback.format_exc() + "\n")
@@ -379,7 +381,8 @@ class JobsMixin:
                     failed.append((book, code))
                     self.queue.put(("task_status", {
                         "book": book, "status": "failed", "code": code,
-                        "error": "下载失败（code=%s）" % code,
+                        "error": error_text or ("部分章节失败，可重试续传（code=2）" if code == 2
+                                                else "下载失败（code=%s）" % code),
                     }))
                     self._post_log("[batch %d/%d] ✗ 本书失败（code=%s），已保留在统一队列，继续下一本\n" % (idx, len(jobs), code))
                 self.queue.put(("batch_book_done", {
@@ -587,6 +590,7 @@ class JobsMixin:
         import traceback
         code = 1
         cancelled = False
+        error_text = ""
         try:
             code = download_book(config, _GuiReporter(self.queue), self._job_control()).code
         except (KeyboardInterrupt, SkipCurrentBook):
@@ -595,12 +599,14 @@ class JobsMixin:
             code = 130
         except WeReadError as exc:
             self._post_log("\n[错误][%s] %s\n" % (exc.category, str(exc)))
+            error_text = "[%s] %s" % (exc.category, str(exc))
             code = 1
         except Exception:
             self._post_log("\n[错误][程序内部错误]\n" + traceback.format_exc() + "\n")
             code = 1
         finally:
-            self.queue.put(("done", {"code": code, "cancelled": cancelled, "list_only": list_only}))
+            self.queue.put(("done", {"code": code, "cancelled": cancelled, "list_only": list_only,
+                                     "error": error_text}))
 
     def _stop_job(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -682,13 +688,15 @@ class JobsMixin:
             for book, code in items:
                 try:
                     stop_code = int(code or 0) in (125, 130)
+                    # 失败原因以工作线程记录的具体原因为准（如“[无阅读权限] …”），不要被通用文字覆盖。
+                    known = str((self.download_tasks.get(str(book)) or {}).get("last_error") or "")
                     self.download_tasks.mark(
                         str(book),
                         "stopped" if stop_code else "failed",
                         code=code,
                         error=("用户跳过当前书籍" if int(code or 0) == 125 else
                                "用户停止任务" if int(code or 0) == 130 else
-                               "下载失败（code=%s）" % code))
+                               known or "下载失败（code=%s）" % code))
                 except Exception:
                     pass
             self._refresh_download_queue_ui()
@@ -785,7 +793,7 @@ class JobsMixin:
                 else:
                     self.download_tasks.mark(
                         self.current_book_id, "failed", code=result.get("code"),
-                        error="下载失败（code=%s）" % result.get("code"))
+                        error=str(result.get("error") or "") or "下载失败（code=%s）" % result.get("code"))
                 self._refresh_download_queue_ui()
             except Exception:
                 pass
@@ -819,6 +827,10 @@ class JobsMixin:
         elif result.get("code") == 2:
             self.status_var.set("部分章节失败，可重试续传")
             self.current_book_var.set("当前书籍部分章节失败，可重试续传")
+        elif "[无阅读权限]" in str(result.get("error") or ""):
+            reason = str(result.get("error")).split("原因：", 1)[-1]
+            self.status_var.set("无阅读权限，详见日志")
+            self.current_book_var.set("无法下载完整内容：" + reason[:80])
         else:
             self.status_var.set("运行失败，请查看日志")
             self.current_book_var.set("当前书籍下载失败，请查看日志")

@@ -29,7 +29,7 @@ from .config import DEFAULT_COOKIE, DEFAULT_OUT_ROOT
 from .control import AnyEvent, JobControl, check_cancel, interruptible_sleep
 from .cover import _image_dimensions, normalize_cover_url, select_cover_data
 from .epub import build_epub, choose_epub_output_path
-from .errors import EpubBuildError, ParseError, WeReadError
+from .errors import EpubBuildError, LockedChapterError, ParseError, PermissionDeniedError, WeReadError
 from .events import CH_CACHED, CH_DONE, CH_FAILED, CH_START, BookMeta, ChapterEvent, DownloadReporter, EpubBuilt
 from .logs import log
 from .postprocess import body_fragment_count, chapter_body_quality, convert_numeric_footnotes, dedup_tag_attributes, extract_body, fix_undefined_entities, replace_reader_builtin_images
@@ -72,6 +72,8 @@ class DownloadResult:
     downloaded: int = 0                         # 本次新下载章数
     cached: int = 0                             # 断点命中章数
     failed_chapters: List[Tuple[int, str, str]] = field(default_factory=list)  # (序号, 标题, 原因)
+    locked_chapters: List[Tuple[int, str]] = field(default_factory=list)       # 无阅读权限（只给试读片段）
+    logged_in: Optional[bool] = None
     chapters: List[Chapter] = field(default_factory=list)
 
 
@@ -88,6 +90,8 @@ class _Ctx:
         self.css_tries = 0
         self.content_format = ["auto"]
         self.lock = threading.Lock()          # css / 计数
+        self.locked = False                   # 已发现无权限章节：其余未下章节不再请求
+        self.lock_renew_tried = False         # 遇到试读片段时只续期重试一次
         self.asset_lock = threading.Lock()    # 图片落盘与 src_map
 
 
@@ -116,7 +120,7 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
             if client.renew():
                 log.info("  [cookie] 续期成功")
             else:
-                log.info("  [cookie] 续期返回非成功，继续使用现有 cookie")
+                log.info("  [cookie] 续期返回非成功（%s），继续使用现有 cookie" % _renew_detail(client))
         except Exception as e:
             log.info("  [cookie] 续期失败（继续使用现有 cookie）: %s" % str(e)[:120])
 
@@ -126,6 +130,7 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     state = open_reader_state(client, first_reader_url)
     book_id = book_id or state.book_id
     log.info("  《%s》 %s (bookId=%s)" % (state.book_title, state.author, book_id))
+    _log_access_preflight(state)
 
     # ── 目录 ──
     record, chapters = fetch_catalog(client, book_id, first_reader_url)
@@ -140,7 +145,8 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     log.info("  共 %d 章 / 约 %s 字" % (len(chapters), format(total_words, ",")))
     reporter.book_meta(BookMeta(book_id=book_id, title=title, author=author,
                                 chapter_count=len(chapters), word_count=total_words))
-    result = DownloadResult(code=0, book_id=book_id, title=title, author=author, chapters=chapters)
+    result = DownloadResult(code=0, book_id=book_id, title=title, author=author, chapters=chapters,
+                            logged_in=state.logged_in)
 
     if config.list_only:
         for i, c in enumerate(chapters, 1):
@@ -175,34 +181,54 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
         else:
             todo.append((gi, chapter))
 
-    def run_one(gi: int, chapter: Chapter) -> None:
+    def run_one(gi: int, chapter: Chapter) -> bool:
+        """处理一章；返回是否真的发出了网络请求（用于决定是否需要章节间隔）。"""
+        if ctx.locked:
+            # 已确认当前会话无权限：后续章节同样只会返回试读片段，不再请求。
+            with ctx.lock:
+                result.locked_chapters.append((gi, chapter.title))
+            reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_FAILED, "无阅读权限（未请求）"))
+            return False
         label = _label(gi, len(chapters), chapter)
         log.info("  → %s" % label)
         reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_START))
         try:
             detail = _download_chapter(ctx, gi, chapter)
+        except LockedChapterError as e:
+            with ctx.lock:
+                ctx.locked = True
+                result.locked_chapters.append((gi, chapter.title))
+            log.info("  ✗ %s — %s；其余未下载章节不再请求" % (label, e))
+            reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_FAILED, str(e)))
+            return True
         except Exception as e:
             reason = str(e)[:160]
             with ctx.lock:
                 result.failed_chapters.append((gi, chapter.title, reason))
             log.info("  ✗ %s — %s" % (label, reason))
             reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_FAILED, reason))
-            return
+            return True
         with ctx.lock:
             result.downloaded += 1
         log.info("  ✓ %s（%s）" % (label, detail))
         reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_DONE, detail))
+        return True
 
     workers = max(1, min(MAX_WORKERS, int(config.workers or 1)))
     if workers == 1 or len(todo) <= 1:
         for seq, (gi, chapter) in enumerate(todo, 1):
             check_cancel()
-            run_one(gi, chapter)
-            if config.chapter_sleep and seq < len(todo):
+            requested = run_one(gi, chapter)
+            if requested and config.chapter_sleep and seq < len(todo):
                 interruptible_sleep(config.chapter_sleep)
     else:
         log.info("  [并发] %d 个章节线程（实验功能）" % workers)
         _run_parallel(todo, run_one, workers, config.chapter_sleep)
+
+    # ── 无阅读权限：明确说明原因（已下载的可读章节保留在断点工作区）──
+    if result.locked_chapters:
+        result.locked_chapters.sort()
+        raise PermissionDeniedError(_locked_message(state, result, len(chapters)))
 
     # ── 有失败章不打包残缺 EPUB ──
     if result.failed_chapters:
@@ -281,6 +307,45 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     return result
 
 
+def _renew_detail(client: WeReadClient) -> str:
+    info = getattr(client, "last_renew_result", None) or {}
+    code = info.get("errCode", info.get("errcode"))
+    msg = info.get("errMsg") or info.get("errmsg") or ""
+    if code is None and not msg:
+        return "服务器未说明原因"
+    return "errCode=%s%s" % (code, (" " + str(msg)[:60]) if msg else "")
+
+
+def _log_access_preflight(state) -> None:
+    """打开 Reader 后立刻说明登录状态与本书权限，失败时用户一眼能看出原因。"""
+    if state.logged_in is True:
+        log.info("  [cookie] 登录状态：已登录")
+    elif state.logged_in is False:
+        log.info("  [cookie] ⚠ 登录状态：未登录（游客）——Cookie 已失效且续期未成功。"
+                 "免费书可正常下载；付费/会员书只能拿到试读章节。请重新导出 Cookie。")
+    flags = state.book_flags or {}
+    if flags.get("soldout") == 1 and not flags.get("paid"):
+        log.info("  [book] ⚠ 本书已下架：未曾购买过的账号无法阅读试读以外的章节")
+    elif flags.get("free") == 0 and not flags.get("paid") and flags.get("maxFreeChapter"):
+        log.info("  [book] 本书为付费书（账号未单独购买），可免费试读前 %s 章；"
+                 "其余章节需要购买或能覆盖本书的会员卡" % flags.get("maxFreeChapter"))
+
+
+def _locked_message(state, result: "DownloadResult", total: int) -> str:
+    first_gi = result.locked_chapters[0][0]
+    n_locked = len(result.locked_chapters)
+    have = result.downloaded + result.cached
+    head = "第 %d 章起共 %d 章只返回试读片段（已保存可读的 %d 章，可断点续传）。" % (first_gi, n_locked, have)
+    flags = state.book_flags or {}
+    if state.logged_in is False:
+        return head + ("原因：当前 Cookie 未登录（游客身份），自动续期也未成功。"
+                       "请在浏览器登录 weread.qq.com 后重新导出 Cookie，或在程序里“粘贴 Cookie”更新，然后重试。")
+    if flags.get("soldout") == 1 and not flags.get("paid"):
+        return head + "原因：本书已下架，未曾购买过的账号无法再阅读，重试无效。"
+    return head + ("原因：当前账号没有这本书的阅读权限——需要购买，或需要能覆盖本书的会员卡"
+                   "（付费会员卡/体验卡）。可在微信读书网页或 App 中打开对应章节确认能否读全文。")
+
+
 def _label(gi: int, total: int, chapter: Chapter) -> str:
     return "[%d/%d] %s" % (gi, total, chapter.title[:40])
 
@@ -317,6 +382,21 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
             ok, visible_chars, expected_words, last_reason = chapter_body_quality(chapter, body)
             if not ok:
                 raise FetchError(last_reason)
+        except LockedChapterError:
+            # 试读片段：重试不会变。唯一可能有用的是续期 Cookie（游客 → 已登录），只试一次。
+            with ctx.lock:
+                if ctx.lock_renew_tried or ctx.locked:
+                    raise
+                ctx.lock_renew_tried = True
+            log.info("    ⚠ 只拿到试读片段，续期 Cookie 后重试一次")
+            try:
+                if client.renew():
+                    log.info("    ↻ Cookie 已续期")
+                else:
+                    log.info("    ↻ Cookie 续期未成功（%s）" % _renew_detail(client))
+            except Exception as renew_exc:
+                log.info("    ↻ Cookie 续期失败：%s" % str(renew_exc)[:100])
+            continue
         except Exception as attempt_exc:
             last_reason = str(attempt_exc)[:240]
             if attempt >= MAX_CHAPTER_ATTEMPTS:

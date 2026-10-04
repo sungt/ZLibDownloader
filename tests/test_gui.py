@@ -104,6 +104,17 @@ class GuiTest(TempEnvTestCase):
         self.assertIn("断点跳过", statuses)
         self.assertEqual(self.app.status_var.get(), "下载完成")
 
+    def test_permission_reason_reaches_queue(self):
+        self.srv.locked_from = 3
+        self.srv.logged_in = False
+        self.app._start_batch(["695233"], source="测试无权限")
+        self.pump_until(self.worker_done)
+        row = self.app.download_tasks.get("695233")
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("[无阅读权限]", row["last_error"])
+        self.assertIn("重新导出 Cookie", row["last_error"])
+        self.assertIn("登录状态：未登录", self.app.log.get("1.0", "end"))
+
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
         self.app.queue.put(("log", "之后的日志仍应显示\n"))

@@ -79,6 +79,18 @@ class FakeServer:
         self.lock = threading.Lock()
         self._uid_by_e = {protocol.weread_e(str(c.uid)): c for c in self.chapters}
         self._served_short = set()
+        # —— 权限模型（v4.17.1）——
+        self.logged_in = True             # Reader 页 user.skey 是否有值
+        self.member = True                # 账号是否有能覆盖本书的权限（购买/会员卡）
+        self.locked_from = None           # 第几章（1 起）开始需要权限；None = 全书免费
+        self.renew_logs_in = False        # 续期是否能把游客恢复为已登录
+        self.book_flags = {}              # 写进 bookInfo 的 paid/free/soldout/maxFreeChapter
+        self._pos = {c.uid: i for i, c in enumerate(self.chapters, 1)}
+
+    def accessible(self, ch) -> bool:
+        if self.locked_from is None or self._pos[ch.uid] < self.locked_from:
+            return True
+        return self.logged_in and self.member
 
     def _count(self, key: str) -> int:
         with self.lock:
@@ -88,10 +100,13 @@ class FakeServer:
     # —— 供 FakeClient 调用 ——
     def reader_html(self) -> str:
         n = self._count("reader")
-        reader = {"bookInfo": {"bookId": self.book_id, "title": self.title, "author": self.author, "cover": ""}}
+        info = {"bookId": self.book_id, "title": self.title, "author": self.author, "cover": ""}
+        info.update(self.book_flags)
+        reader = {"bookInfo": info}
         if not (self.missing_psvts == "always" or (self.missing_psvts == "once" and n == 1)):
             reader["psvts"] = "PSVTS"
-        return "<script>window.__INITIAL_STATE__=%s;(function(){})</script>" % json.dumps({"reader": reader})
+        user = {"skey": "SKEY" if self.logged_in else "", "name": "读者" if self.logged_in else "", "avatar": "", "gender": 0}
+        return "<script>window.__INITIAL_STATE__=%s;(function(){})</script>" % json.dumps({"user": user, "reader": reader})
 
     def chapter_infos(self) -> dict:
         self._count("chapterInfos")
@@ -116,6 +131,10 @@ class FakeServer:
             ch = self._uid_by_e[params["c"]]
             if ch.uid in self.fail_uids:
                 return b"{}"
+            if not self.accessible(ch):
+                # 真实服务端行为：不报错，只返回约 200 字纯文本试读片段
+                preview = (ch.title + "\n" + "无权限时服务器返回的试读文字。" * 12)[:190] + "..."
+                return make_shards(preview, 3)[{"e_0": 0, "e_1": 1, "e_3": 2}[endpoint]].encode()
             body = ch.body
             if ch.uid in self.short_once_uids and ch.uid not in self._served_short:
                 if endpoint == "e_3":
@@ -138,7 +157,11 @@ class FakeClient:
 
     def renew(self, *a, **k) -> bool:
         self.srv._count("renew")
-        return True
+        if self.srv.renew_logs_in:
+            self.srv.logged_in = True
+            return True
+        self.last_renew_result = {"succ": 0, "errCode": -2012, "errMsg": "登录超时"} if not self.srv.logged_in else {"succ": 1}
+        return self.srv.logged_in
 
     def persist_cookies(self) -> None:
         pass
