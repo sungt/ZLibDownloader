@@ -568,9 +568,12 @@ class GuiTest(TempEnvTestCase):
     # ── v4.19 输出格式 ──
     def test_output_format_options_flow_into_config_and_persist(self):
         from weread_dl.storage import _load_gui_settings
-        self.assertEqual(self.app.output_preset_var.get(), "多看")
-        self.assertEqual(list(self.app.output_preset_combo.cget("values")), ["多看", "Kindle", "通用 EPUB3", "原样存档"])
-        self.app.output_preset_var.set("Kindle")
+        self.assertEqual(self.app.output_preset_var.get(), "duokan")
+        self.assertEqual(list(self.app.preset_check_vars), ["duokan", "kindle", "epub3", "archive"])
+        self.assertTrue(self.app.preset_check_vars["duokan"].get())
+        self.app.output_preset_var.set("kindle")
+        self.assertFalse(self.app.preset_check_vars["duokan"].get())
+        self.assertTrue(self.app.preset_check_vars["kindle"].get())
         self.assertIn("Kindle", self.app.preset_hint_var.get())
         self.app.sigil_var.set(True)
         self.app.epubcheck_var.set(True)
@@ -583,7 +586,7 @@ class GuiTest(TempEnvTestCase):
                          ("kindle", True, True))
 
     def test_kindle_preset_download_through_gui(self):
-        self.app.output_preset_var.set("Kindle")
+        self.app.output_preset_var.set("kindle")
         self.app._start_batch(["695233"], source="测试")
         self.pump_until(self.worker_done)
         self.assertEqual(self.app.download_tasks.get("695233")["status"], "completed")
@@ -702,16 +705,31 @@ class GuiTest(TempEnvTestCase):
 
 
     # ── v4.21.1 ──
-    def test_multi_preset_toggle_and_download(self):
+    def test_global_multi_preset_checkboxes(self):
+        v = self.app.preset_check_vars
+        v["kindle"].set(True); self.app._on_preset_check("kindle")
+        self.assertEqual(self.app.output_preset_var.get(), "duokan,kindle")
+        self.assertIn("2 个 EPUB", self.app.preset_hint_var.get())
+        cfg = self.app._make_job_config("695233", self.app._validate_common_inputs())
+        self.assertEqual(cfg.preset, "duokan,kindle")
+        # 不能一种都不选
+        v["duokan"].set(False); self.app._on_preset_check("duokan")
+        v["kindle"].set(False); self.app._on_preset_check("kindle")
+        self.assertEqual(self.app.output_preset_var.get(), "kindle")
+        self.assertTrue(v["kindle"].get())
+        from weread_dl.storage import _load_gui_settings
+        self.assertEqual(_load_gui_settings()["output_preset"], "kindle")
+
+    def test_queue_preset_dialog_multi_select_and_download(self):
         self.app._enqueue_download_refs(["695233"], source="测试")
         tree = self.app.download_queue_tree
         tree.selection_set("dq_695233")
-        self.app._queue_menu_anchor = "695233"
-        self.app._build_queue_context_menu()
-        self.app._preset_menu_vars["duokan"].set(True)
-        self.app._toggle_queue_preset("duokan")
-        self.app._preset_menu_vars["kindle"].set(True)
-        self.app._toggle_queue_preset("kindle")
+        self.app._open_queue_preset_dialog()
+        mode, vars_ = self.app._queue_preset_dialog_state
+        mode.set("custom")
+        for k in ("duokan", "kindle"):
+            vars_[k].set(True)
+        self.app._queue_preset_dialog_ok()
         self.assertEqual(self.app.download_tasks.get("695233")["preset"], "duokan,kindle")
         self.assertEqual(tree.item("dq_695233", "values")[3], "多看+Kindle")
         self.app._start_persistent_queue()
@@ -719,11 +737,12 @@ class GuiTest(TempEnvTestCase):
         names = sorted(f for f in os.listdir(self.out) if f.endswith(".epub"))
         self.assertEqual(names, ["测试书 [Kindle].epub", "测试书.epub"])
         self.assertEqual(self.srv.calls["e_0"], 5)               # 只下载一次
-        # 全部取消 → 跟随全局
-        self.app._build_queue_context_menu()
-        for v in self.app._preset_menu_vars.values():
-            v.set(False)
-        self.app._toggle_queue_preset("kindle")
+        # 改回“跟随全局”
+        tree.selection_set("dq_695233")
+        self.app._open_queue_preset_dialog()
+        mode, _v = self.app._queue_preset_dialog_state
+        mode.set("global")
+        self.app._queue_preset_dialog_ok()
         self.assertEqual(self.app.download_tasks.get("695233")["preset"], "")
 
     def test_category_window_marks_downloaded(self):

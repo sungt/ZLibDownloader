@@ -517,6 +517,11 @@ class QueueViewMixin:
         bid = self.download_queue_item_map.get(iid, "")
         if not bid:
             return None
+        # v4.21.2：双击“预设”列 → 设置这本（或所选几本）的输出格式
+        if event is not None and tree.identify_column(event.x) == "#4":
+            sel = self._selected_queue_book_ids()
+            self._open_queue_preset_dialog(sel if bid in sel else [bid])
+            return "break"
         row = self.download_tasks.get(bid) or {}
         if row.get("status") == "completed":
             path = self._find_task_epub(bid)
@@ -757,37 +762,85 @@ class QueueViewMixin:
                 state="disabled" if running else "normal")
         if n:
             # v4.21：单本输出预设（覆盖“下载环境”里的全局预设）
-            # v4.21.1：可以复选多种格式——下载一次，同时打包出多个 EPUB
-            from ..presets import parse_presets, preset_choices
-            sub = self.tk.Menu(menu, tearoff=0)
+            # v4.21.2：在一个小窗口里一次性勾选多种格式（以前的子菜单每点一次就关闭）
+            from ..presets import presets_label
             current = str(row.get("preset") or "")
-            chosen = parse_presets(current) if current else []
-            sub.add_command(label=("● " if not current else "   ") + "跟随全局设置",
-                            command=lambda: self._set_queue_preset(""))
-            sub.add_separator()
-            self._preset_menu_vars = {}
-            for key, label in preset_choices():
-                var = self.tk.BooleanVar(value=key in chosen)
-                self._preset_menu_vars[key] = var
-                sub.add_checkbutton(label=label, variable=var,
-                                    command=lambda k=key: self._toggle_queue_preset(k))
-            sub.add_separator()
-            sub.add_command(label="（可同时勾选多种格式，一次下载生成多个 EPUB）", state="disabled")
             menu.add_separator()
-            menu.add_cascade(label="输出预设（%s）" % ("%d 本" % n if n > 1 else "本书"), menu=sub)
+            menu.add_command(label="输出格式…（%s：%s）" % ("%d 本" % n if n > 1 else "本书",
+                                                      presets_label(current) if current else "跟随全局"),
+                             command=self._open_queue_preset_dialog)
         menu.add_separator()
         menu.add_command(label="导出队列为文本…", command=self._export_queue)
         menu.add_command(label="从文本导入到队列…", command=self._open_batch_dialog)
 
-    def _toggle_queue_preset(self, key: str) -> None:
-        """勾选/取消某种格式；全部取消时回到“跟随全局设置”。"""
-        from ..presets import preset_choices
-        vars_ = getattr(self, "_preset_menu_vars", {}) or {}
-        keys = [k for k, _label in preset_choices() if k in vars_ and vars_[k].get()]
-        self._set_queue_preset(",".join(keys))
+    def _open_queue_preset_dialog(self, book_ids=None) -> None:
+        """给所选的书指定输出格式：可同时勾选多种（v4.21.2）。"""
+        from ..presets import parse_presets, preset_choices, presets_label
+        tk, ttk = self.tk, self.ttk
+        ids = list(book_ids or self._selected_queue_book_ids())
+        if not ids:
+            return
+        first = self.download_tasks.get(ids[0]) or {}
+        current = str(first.get("preset") or "")
+        win = tk.Toplevel(self.root)
+        win.title("输出格式 - %s" % (("%d 本书" % len(ids)) if len(ids) > 1 else (first.get("title") or ids[0])))
+        win.transient(self.root)
+        win.resizable(False, False)
+        self._queue_preset_dialog = win
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        mode = tk.StringVar(value="custom" if current else "global")
+        global_label = presets_label(self.output_preset_var.get()) or "多看"
+        chosen = parse_presets(current or self.output_preset_var.get())
+        vars_ = {k: tk.BooleanVar(value=k in chosen) for k, _l in preset_choices()}
+        boxes = []
+        self._queue_preset_dialog_state = (mode, vars_)
 
-    def _set_queue_preset(self, preset: str) -> None:
-        ids = self._selected_queue_book_ids()
+        def sync_state(*_a):
+            state = "normal" if mode.get() == "custom" else "disabled"
+            for b in boxes:
+                b.configure(state=state)
+        ttk.Radiobutton(frm, text="跟随全局设置（当前：%s）" % global_label, value="global",
+                        variable=mode, command=sync_state).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Radiobutton(frm, text="单独指定（可多选，下载一次生成多个 EPUB）：", value="custom",
+                        variable=mode, command=sync_state).grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 4))
+        for i, (key, label) in enumerate(preset_choices()):
+            b = ttk.Checkbutton(frm, text=label, variable=vars_[key])
+            b.grid(row=2, column=i, sticky="w", padx=(24 if i == 0 else 10, 0))
+            boxes.append(b)
+        sync_state()
+        msg = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=msg, foreground="#b00020").grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+        def ok(_e=None):
+            if mode.get() == "global":
+                value = ""
+            else:
+                keys = [k for k, _l in preset_choices() if vars_[k].get()]
+                if not keys:
+                    msg.set("至少勾选一种格式，或选“跟随全局设置”。")
+                    return
+                value = ",".join(keys)
+            win.destroy()
+            self._set_queue_preset(value, ids)
+        self._queue_preset_dialog_ok = ok
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=4, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="确定", command=ok).pack(side="right", padx=(0, 6))
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        try:
+            win.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 3
+            win.geometry("+%d+%d" % (max(0, x), max(0, y)))
+            win.grab_set()
+        except Exception:
+            pass
+
+    def _set_queue_preset(self, preset: str, book_ids=None) -> None:
+        ids = list(book_ids or self._selected_queue_book_ids())
         if not ids:
             return
         changed = self.download_tasks.set_preset(ids, preset)

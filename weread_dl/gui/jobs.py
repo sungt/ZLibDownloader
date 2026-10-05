@@ -17,7 +17,7 @@ from ..downloader import DownloadConfig, download_book
 from ..errors import RateLimitError, WeReadError
 from ..events import CH_CACHED, CH_DONE, CH_FAILED, CH_START, DownloadReporter
 from ..inputs import _parse_batch_book_refs
-from ..presets import normalize_preset
+from ..presets import join_presets, normalize_preset, parse_presets
 from ..protocol import parse_book_ref, weread_e
 from ..reader import extract_initial_state, fetch_catalog, readable_chapters
 from ..sources.category import _normalize_category_url
@@ -249,7 +249,7 @@ class JobsMixin:
             keep_workspace=bool(self.keep_workspace_var.get()),
             dump_meta=bool(self.dump_meta_var.get()),
             workers=self._workers_setting(),
-            preset=normalize_preset(self.output_preset_var.get()),
+            preset=join_presets(parse_presets(self.output_preset_var.get())),
             sigil=bool(self.sigil_var.get()),
             epubcheck=bool(self.epubcheck_var.get()),
             epubcheck_path=self.epubcheck_path_var.get().strip(),

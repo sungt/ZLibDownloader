@@ -102,10 +102,36 @@ class InputMixin:
             self.epubcheck_path_var.set(p)
             self._save_settings()
 
+    def _on_preset_check(self, key: str) -> None:
+        """勾选/取消某种输出格式（v4.21.2）。至少保留一种：全部取消时回到“多看”。"""
+        from ..presets import preset_choices
+        keys = [k for k, _l in preset_choices() if self.preset_check_vars[k].get()]
+        if not keys:                         # 不能一种都不选：刚取消的那个重新勾上
+            self.preset_check_vars[key].set(True)
+            keys = [key]
+        self.output_preset_var.set(",".join(keys))
+        self._save_settings()
+
+    def _sync_preset_checks(self) -> None:
+        """变量 → 复选框（设置读入、外部修改时）。"""
+        from ..presets import parse_presets
+        keys = parse_presets(self.output_preset_var.get())
+        for k, var in getattr(self, "preset_check_vars", {}).items():
+            if var.get() != (k in keys):
+                var.set(k in keys)
+        self._update_preset_hint()
+
     def _update_preset_hint(self) -> None:
-        """输出预设旁的一句说明（v4.19）。"""
-        from ..presets import PRESET_ARCHIVE, PRESET_EPUB3, PRESET_KINDLE, normalize_preset
-        key = normalize_preset(self.output_preset_var.get())
+        """输出格式旁的一句说明（v4.19；v4.21.2 支持多选）。"""
+        from ..presets import PRESET_ARCHIVE, PRESET_EPUB3, PRESET_KINDLE, parse_presets
+        keys = parse_presets(self.output_preset_var.get())
+        if len(keys) > 1:
+            try:
+                self.preset_hint_var.set("每本书下载一次，生成 %d 个 EPUB" % len(keys))
+            except Exception:
+                pass
+            return
+        key = keys[0]
         hint = {
             PRESET_KINDLE: "文字角标 + aside 弹注，文件名加 [Kindle]",
             PRESET_EPUB3: "aside 脚注 + 无障碍角色，适合 Apple Books / Readest",
