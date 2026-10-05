@@ -9,6 +9,10 @@ if %errorlevel%==0 (
     set "PY=python"
 )
 
+rem Stop early if the old EXE is still running (Windows cannot overwrite a running EXE).
+tasklist /FI "IMAGENAME eq WeReadDownloader.exe" 2>nul | find /I "WeReadDownloader.exe" >nul
+if %errorlevel%==0 goto :running
+
 echo [1/4] Running tests...
 %PY% run_tests.py
 if errorlevel 1 goto :testfail
@@ -32,6 +36,13 @@ echo.
 pause
 exit /b 0
 
+:running
+echo.
+echo WeReadDownloader.exe is still running, so dist\WeReadDownloader.exe cannot be replaced.
+echo Please close the program (also check the system tray icon), then run build_exe.bat again.
+pause
+exit /b 1
+
 :testfail
 echo.
 echo Tests failed - build aborted. See the messages above.
@@ -41,5 +52,7 @@ exit /b 1
 :fail
 echo.
 echo Build failed. Please review the messages above.
+echo If it says "PermissionError ... dist\WeReadDownloader.exe": the old EXE is in use
+echo (still running, or being scanned by antivirus). Close it and try again.
 pause
 exit /b 1
