@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +22,14 @@ from ..reader import extract_initial_state, fetch_catalog, readable_chapters
 from ..sources.category import _normalize_category_url
 from ..sources.douban import _normalize_douban_booklist_url
 from .platform import _apply_window_icon
+
+def _norm_book_id(ref: str) -> str:
+    raw = str(ref or "").strip()
+    try:
+        return str(parse_book_ref(raw) or raw)
+    except Exception:
+        return raw
+
 
 class _GuiReporter(DownloadReporter):
     """把下载进度事件投递到 GUI 事件队列（工作线程调用，主线程消费）。"""
@@ -267,7 +277,6 @@ class JobsMixin:
 
     def _start_batch(self, refs: List[str], source: str = "批量输入", force_resume: bool = False,
                      title_map: Optional[Dict[str, str]] = None, queue_managed: bool = False) -> None:
-        import threading
         from tkinter import messagebox
         if self.worker and self.worker.is_alive():
             return
@@ -306,54 +315,95 @@ class JobsMixin:
         self._append_log("[batch] %s：共 %d 本，按顺序下载。\n" % (source, len(refs)))
         # 所有 Tk 变量都在主线程读取并固化为参数，后台线程不直接访问 Tk。
         # 普通新批次遵从“全部重下”；失败续传批次强制保留断点。
-        jobs = [(book, self._make_job_config(book, common, False, force_resume=force_resume)) for book in refs]
+        # v4.18.6：待下载清单可在运行中调整（插队），由 _batch_lock 保护。
+        self._batch_template = self._make_job_config("", common, False, force_resume=force_resume)
+        if not hasattr(self, "_batch_lock"):
+            self._batch_lock = threading.RLock()
+        with self._batch_lock:
+            self._batch_pending = [(book, dataclasses.replace(self._batch_template, book=book)) for book in refs]
+            self._jump_interrupt_book = ""
+        self._batch_current_config = None
         self.worker = threading.Thread(
             target=self._worker_run_batch,
-            args=(jobs, common),
+            args=(common,),
             daemon=True,
         )
         self.worker.start()
 
-    def _worker_run_batch(self, jobs: List[Tuple[str, DownloadConfig]], common) -> None:
+    def _worker_run_batch(self, common) -> None:
+        """批量/队列下载线程。
+
+        v4.18.6：不再在开始时固定顺序，而是每次从 self._batch_pending 取下一本（主线程可在运行中
+        调整它来“插队”）。被插队打断的书以 SkipCurrentBook 结束，回到待下载并保留断点。
+        """
         import traceback
         _set_gui_thread_control(self.cancel_event, self.pause_event, self.skip_event)
         reporter = _GuiReporter(self.queue)
+        lock = self._batch_lock
         success = 0
         failed: List[Tuple[str, int]] = []
         excluded = 0
+        finished = 0                     # 已处理完（成功/失败/跳过/剔除）的书数
+        done_ok = set()                  # 本批已成功的书（插队重排可能让同一本再次出现）
         cancelled = False
-        last_completed_idx = 0
+        current: Optional[Tuple[str, DownloadConfig]] = None
         current_book_started = False
+
+        def total() -> int:
+            with lock:
+                return finished + len(self._batch_pending) + (1 if current else 0)
+
         try:
-            for idx, (book, config) in enumerate(jobs, 1):
+            while True:
+                with lock:
+                    if not self._batch_pending:
+                        break
+                    book, config = self._batch_pending.pop(0)
+                bid = _norm_book_id(book)
+                if bid in done_ok:
+                    continue
                 # v4.16：批次运行期间允许从队列剔除尚未开始的书。
-                # 工作线程在真正开始前再次核对持久队列/排除集合，避免快照中的旧任务继续下载。
                 row = self.download_tasks.get(book)
                 if book in self.batch_excluded_ids or row is None:
                     excluded += 1
+                    finished += 1
                     self.batch_excluded_ids.discard(book)
                     self.queue.put(("batch_book_excluded", {
-                        "current": idx, "total": len(jobs), "book": book, "excluded": excluded,
+                        "current": finished, "total": total(), "book": book, "excluded": excluded,
                     }))
-                    self._post_log("[batch %d/%d] ⊘ 已从队列剔除，跳过：%s\n" % (idx, len(jobs), book))
-                    last_completed_idx = idx
+                    self._post_log("[batch %d/%d] ⊘ 已从队列剔除，跳过：%s\n" % (finished, total(), book))
                     continue
-                # 若上一书恰好在用户点击“跳过”前已经自行结束，不能误跳过下一本。
+                # 若上一书恰好在用户点击“跳过/插队”前已经自行结束，不能误跳过下一本。
                 if self.skip_event.is_set():
                     self.skip_event.clear()
                 _check_gui_cancel()
+                current = (book, config)
+                self._batch_current_config = config
                 self.active_download_book_id = book
                 current_book_started = True
+                idx, tot = finished + 1, total()
                 self.queue.put(("task_status", {"book": book, "status": "running"}))
-                self.queue.put(("batch_book_start", {"current": idx, "total": len(jobs), "book": book}))
+                self.queue.put(("batch_book_start", {"current": idx, "total": tot, "book": book}))
                 self._post_log("\n" + "=" * 72 + "\n")
-                self._post_log("[batch %d/%d] 开始：%s\n" % (idx, len(jobs), book))
+                self._post_log("[batch %d/%d] 开始：%s\n" % (idx, tot, book))
                 code = 1
                 skipped_current = False
                 error_text = ""
                 try:
                     code = download_book(config, reporter).code
                 except SkipCurrentBook:
+                    with lock:
+                        yielded = (self._jump_interrupt_book == bid)
+                        if yielded:
+                            self._jump_interrupt_book = ""
+                    if yielded:
+                        # 让路给插队的书：回到待下载（已重新排在插队书之后），断点保留。
+                        self.queue.put(("task_status", {"book": book, "status": "queued"}))
+                        self._post_log("\n[batch] ⇄ 已暂停当前书，让插队的书先下载；稍后从断点继续：%s\n" % book)
+                        current = None
+                        current_book_started = False
+                        self.active_download_book_id = ""
+                        continue
                     skipped_current = True
                     code = 125
                     self._post_log("\n[batch] 用户跳过当前书；已保留 .resume，继续下一本。\n")
@@ -366,17 +416,24 @@ class JobsMixin:
                 except Exception:
                     self._post_log("\n[batch] 本书发生内部异常：\n" + traceback.format_exc() + "\n")
                     code = 1
+                with lock:
+                    if self._jump_interrupt_book == bid:      # 插队请求到达前本书已结束
+                        self._jump_interrupt_book = ""
+                finished += 1
+                current = None
+                tot = total()
                 if code == 0:
                     success += 1
+                    done_ok.add(bid)
                     self.queue.put(("task_status", {"book": book, "status": "completed", "code": 0}))
-                    self._post_log("[batch %d/%d] ✓ 本书完成\n" % (idx, len(jobs)))
+                    self._post_log("[batch %d/%d] ✓ 本书完成\n" % (finished, tot))
                 elif skipped_current:
                     failed.append((book, code))
                     self.queue.put(("task_status", {
                         "book": book, "status": "stopped", "code": code,
                         "error": "用户跳过当前书籍",
                     }))
-                    self._post_log("[batch %d/%d] ↷ 已跳过当前书，继续下一本\n" % (idx, len(jobs)))
+                    self._post_log("[batch %d/%d] ↷ 已跳过当前书，继续下一本\n" % (finished, tot))
                 else:
                     failed.append((book, code))
                     self.queue.put(("task_status", {
@@ -384,49 +441,44 @@ class JobsMixin:
                         "error": error_text or ("部分章节失败，可重试续传（code=2）" if code == 2
                                                 else "下载失败（code=%s）" % code),
                     }))
-                    self._post_log("[batch %d/%d] ✗ 本书失败（code=%s），已保留在统一队列，继续下一本\n" % (idx, len(jobs), code))
+                    self._post_log("[batch %d/%d] ✗ 本书失败（code=%s），已保留在统一队列，继续下一本\n" % (finished, tot, code))
                 self.queue.put(("batch_book_done", {
-                    "current": idx, "total": len(jobs), "book": book,
+                    "current": finished, "total": tot, "book": book,
                     "code": code, "success": success, "failed": len(failed),
                 }))
-                last_completed_idx = idx
                 current_book_started = False
                 self.active_download_book_id = ""
-                if idx < len(jobs):
+                with lock:
+                    more = bool(self._batch_pending)
+                if more:
                     wait_s = max(1.0, float(common[5] or 0.0))
                     deadline = time.time() + wait_s
                     while time.time() < deadline:
                         if self.skip_event.is_set():
-                            self.skip_event.clear()
+                            with lock:
+                                jump_pending = bool(self._jump_interrupt_book)
+                            if not jump_pending:
+                                self.skip_event.clear()
                         _check_gui_cancel()
                         time.sleep(min(0.2, max(0.0, deadline - time.time())))
         except KeyboardInterrupt:
             cancelled = True
-            # 当前书可能已写入一部分 checkpoint；当前书 + 尚未开始的书都应进入续传队列。
-            # last_completed_idx 是已经完整跑完（成功或失败）的书数。若在某本书内部停止，
-            # 它尚未计入 completed，因此 jobs[last_completed_idx:] 正好从当前书开始；
-            # 若在两本书之间停止，则从下一本开始，不重复已经完成的书。
-            start = max(0, last_completed_idx)
-            already_failed = {b for b, _ in failed}
-            for offset, (book, _args) in enumerate(jobs[start:]):
-                # 用户在下载期间已经从队列剔除的未来任务不能因“停止全部”被重新加回来。
-                if book in self.batch_excluded_ids or self.download_tasks.get(book) is None:
-                    continue
-                # 若确实在某本书内部中断，只有第一本属于“停止中的任务”；
-                # 尚未开始的任务不是失败，不放进 failed_items，继续保持 queued。
-                is_interrupted_book = bool(current_book_started and offset == 0)
-                if is_interrupted_book and book not in already_failed:
+            # 正在下载的书保留断点并标为“已停止”；尚未开始的书本来就是 queued，保持不变。
+            if current_book_started and current is not None:
+                book = current[0]
+                if self.download_tasks.get(book) is not None and book not in self.batch_excluded_ids:
                     failed.append((book, 130))
-                    already_failed.add(book)
-                status = "stopped" if is_interrupted_book else "queued"
-                self.queue.put(("task_status", {
-                    "book": book, "status": status,
-                    "code": 130 if is_interrupted_book else None,
-                    "error": "用户停止任务" if is_interrupted_book else "",
-                }))
+                    self.queue.put(("task_status", {
+                        "book": book, "status": "stopped", "code": 130, "error": "用户停止任务",
+                    }))
             self._post_log("\n  ⏸ 批量任务已停止；正在下载的书保留断点，尚未开始的任务继续保留为待下载。\n")
         finally:
             self.active_download_book_id = ""
+            self._batch_current_config = None
+            with lock:
+                remaining = len(self._batch_pending)
+                self._batch_pending = []
+                self._jump_interrupt_book = ""
             _clear_gui_thread_control()
             final_code = 130 if cancelled else (0 if not failed else 2)
             self.queue.put(("done", {
@@ -434,13 +486,72 @@ class JobsMixin:
                 "cancelled": cancelled,
                 "list_only": False,
                 "batch": True,
-                "total": len(jobs),
+                "total": finished + remaining + (1 if cancelled and current_book_started else 0),
                 "success": success,
                 "failed": len(failed),
                 "excluded": excluded,
                 "failed_items": failed,
                 "out_root": common[1],
             }))
+
+    # ── 插队（v4.18.6）──
+    def _batch_running(self) -> bool:
+        return bool(self.worker and self.worker.is_alive() and self.batch_mode)
+
+    def _queue_jump(self, book_id: str, interrupt: bool) -> None:
+        """让某本书插队。
+
+        interrupt=True：立即下载——当前书暂停（保留断点）并排在它后面，之后从断点继续；
+        interrupt=False：设为下一本——当前书下完后先下这本。
+        未在运行时：移到队首；interrupt=True 时立即开始队列。
+        """
+        bid = _norm_book_id(book_id)
+        row = self.download_tasks.get(bid)
+        if row is None:
+            return
+        if row.get("status") in ("failed", "stopped", "completed"):
+            self.download_tasks.mark(bid, "queued")
+        self.download_tasks.move_to_front(bid)
+        title = str(row.get("title") or bid)
+        if not self._batch_running():
+            self._refresh_download_queue_ui()
+            if interrupt and not (self.worker and self.worker.is_alive()):
+                self._append_log("[queue] 立即下载：《%s》排到队首并开始队列。\n" % title)
+                self._start_persistent_queue(source="插队下载")
+            else:
+                self._append_log("[queue] 《%s》已移到队首。\n" % title)
+            return
+        cur = self.active_download_book_id
+        cur_id = _norm_book_id(cur) if cur else ""
+        with self._batch_lock:
+            pending = self._batch_pending
+            entry = None
+            for i, (b, _c) in enumerate(pending):
+                if _norm_book_id(b) == bid:
+                    entry = pending.pop(i)
+                    break
+            if entry is None:      # 运行中新加入、不在本批的书
+                entry = (bid, dataclasses.replace(self._batch_template, book=bid))
+                self.batch_total += 1
+            pending.insert(0, entry)
+            do_interrupt = bool(interrupt and cur_id and cur_id != bid)
+            if do_interrupt:
+                base = self._batch_current_config or self._batch_template
+                # 被打断的书稍后续传：强制不“全部重下”，保留断点
+                pending.insert(1, (cur, dataclasses.replace(base, book=cur, fresh=False)))
+                self._jump_interrupt_book = cur_id
+        self._refresh_download_queue_ui()
+        if do_interrupt:
+            # 若处于暂停，先放行，使跳过信号能在检查点生效
+            self.pause_event.clear()
+            self.paused = False
+            if hasattr(self, "pause_btn"):
+                self.pause_btn.configure(text="暂停")
+            self.skip_event.set()
+            self.status_var.set("插队：正在暂停当前书…")
+            self._append_log("[queue] 插队：暂停当前书（保留断点），先下载《%s》；之后继续当前书。\n" % title)
+        else:
+            self._append_log("[queue] 《%s》设为下一本下载。\n" % title)
 
     def _validate_inputs(self):
         from tkinter import messagebox
@@ -456,7 +567,6 @@ class JobsMixin:
     def _start_single_job(self, book: str, list_only: bool = False, source: str = "单本输入",
                           common=None, track_retry: bool = False) -> None:
         """启动一个确定 bookId/链接的单本任务；供普通输入和智能队列共同调用。"""
-        import threading
         if self.worker and self.worker.is_alive():
             return
         if common is None:

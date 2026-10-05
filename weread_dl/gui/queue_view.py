@@ -569,7 +569,27 @@ class QueueViewMixin:
                          state="normal" if n else "disabled")
         anchor = getattr(self, "_queue_menu_anchor", "") or (ids[0] if ids else "")
         row = self.download_tasks.get(anchor) or {}
-        if row.get("status") == "completed":
+        status = row.get("status")
+        # v4.18.6：暂停/继续当前下载、插队
+        running = bool(self.worker and self.worker.is_alive())
+        is_current = running and bool(anchor) and anchor == str(self.current_book_id or "")
+        if status == "running" or is_current:
+            menu.add_separator()
+            menu.add_command(label="继续当前下载" if self.paused else "暂停当前下载",
+                             command=self._pause_resume_job)
+        elif status in ("queued", "failed", "stopped") and anchor:
+            menu.add_separator()
+            if self._batch_running():
+                menu.add_command(label="插队：立即下载此书（当前书暂停，之后从断点继续）",
+                                 command=lambda b=anchor: self._queue_jump(b, True))
+                menu.add_command(label="设为下一本下载",
+                                 command=lambda b=anchor: self._queue_jump(b, False))
+            elif running:
+                menu.add_command(label="移到队首", command=lambda b=anchor: self._queue_jump(b, False))
+            else:
+                menu.add_command(label="立即开始下载此书", command=lambda b=anchor: self._queue_jump(b, True))
+                menu.add_command(label="移到队首", command=lambda b=anchor: self._queue_jump(b, False))
+        if status == "completed":
             menu.add_command(label="打开所在目录（选中 EPUB）",
                              command=lambda bid=anchor: self._open_queue_task_folder(bid))
 

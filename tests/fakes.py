@@ -98,7 +98,7 @@ class FakeServer:
             return self.calls[key]
 
     # —— 供 FakeClient 调用 ——
-    def reader_html(self) -> str:
+    def reader_html(self, url: str = "") -> str:
         n = self._count("reader")
         info = {"bookId": self.book_id, "title": self.title, "author": self.author, "cover": ""}
         info.update(self.book_flags)
@@ -110,7 +110,7 @@ class FakeServer:
         user = {"skey": "", "name": "", "avatar": "", "gender": 0}
         return "<script>window.__INITIAL_STATE__=%s;(function(){})</script>" % json.dumps({"user": user, "reader": reader})
 
-    def chapter_infos(self) -> dict:
+    def chapter_infos(self, data=None) -> dict:
         self._count("chapterInfos")
         return {"data": [{"bookId": self.book_id, "book": {"title": self.title, "author": self.author},
                           "updated": [{"chapterUid": c.uid, "title": c.title, "level": c.level,
@@ -150,6 +150,45 @@ class FakeServer:
                 self._inflight -= 1
 
 
+class MultiBookServer:
+    """多本书的假服务端：按 URL/参数里的书号路由到各自的 FakeServer（用于队列、插队测试）。
+
+    记录每本书开始下载的顺序（.started）以检验队列调度。
+    """
+
+    def __init__(self, *servers: "FakeServer") -> None:
+        self.servers = {s.book_id: s for s in servers}
+        self._by_enc = {protocol.weread_e(s.book_id): s for s in servers}
+        self.logged_in = True
+        self.renew_logs_in = False
+        self.started: List[str] = []
+        self.lock = threading.Lock()
+
+    def _count(self, key: str) -> int:
+        return 0
+
+    def _by_url(self, url: str) -> "FakeServer":
+        for enc, srv in self._by_enc.items():
+            if "/web/reader/" + enc in url:
+                return srv
+        return next(iter(self.servers.values()))
+
+    def reader_html(self, url: str = "") -> str:
+        return self._by_url(url).reader_html(url)
+
+    def chapter_infos(self, data=None) -> dict:
+        bid = str((data or {}).get("bookIds", [""])[0])
+        with self.lock:
+            self.started.append(bid)
+        srv = self.servers.get(bid)
+        if srv is None:
+            return {"data": []}
+        return srv.chapter_infos(data)
+
+    def shard(self, endpoint: str, params: dict) -> bytes:
+        return self._by_enc[params["b"]].shard(endpoint, params)
+
+
 class FakeClient:
     """替换 WeReadClient：接口一致，数据来自 FakeServer。"""
     server: FakeServer = None  # 由 install() 设置
@@ -170,11 +209,11 @@ class FakeClient:
         pass
 
     def get_text(self, url, *, referer="") -> str:
-        return self.srv.reader_html()
+        return self.srv.reader_html(url)
 
     def post_json(self, url, data, *, referer="") -> dict:
         if url.endswith("/chapterInfos"):
-            return self.srv.chapter_infos()
+            return self.srv.chapter_infos(data)
         if url.endswith("/renewal"):
             return {"succ": 1}
         raise AssertionError("unexpected post_json %s" % url)

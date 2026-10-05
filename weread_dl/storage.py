@@ -503,6 +503,16 @@ class PersistentDownloadQueue:
             self.save()
         return refs
 
+    def move_to_front(self, book_id: str) -> bool:
+        """v4.18.6：把任务移到队列最前（插队/设为下一本时调整显示与下次运行的顺序）。"""
+        row = self.get(book_id)
+        if row is None:
+            return False
+        self.items.remove(row)
+        self.items.insert(0, row)
+        self.save()
+        return True
+
     def remove(self, book_ids: Iterable[str]) -> int:
         ids = {self._book_id(x) for x in book_ids}
         before = len(self.items)

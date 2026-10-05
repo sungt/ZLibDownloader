@@ -64,6 +64,12 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         # self.worker 只代表“正文下载”线程；豆瓣匹配、分类抓取、书架读取、书名解析
         # 分别进入 aux_workers，从而允许下载期间继续操作其它功能。
         self.worker = None
+        # v4.18.6：批量下载的待下载清单（运行中可插队调整），由 _batch_lock 保护
+        self._batch_lock = threading.RLock()
+        self._batch_pending: List[Any] = []
+        self._batch_template = None
+        self._batch_current_config = None
+        self._jump_interrupt_book = ""
         self.aux_workers: Dict[str, Any] = {}
         self.aux_lock = threading.RLock()
         threading_mod = __import__("threading")

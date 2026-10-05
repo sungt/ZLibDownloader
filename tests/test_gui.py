@@ -292,6 +292,90 @@ class GuiTest(TempEnvTestCase):
         from weread_dl.storage import _load_gui_settings
         self.assertEqual(_load_gui_settings()["download_detail_width"], app.DETAIL_MIN_WIDTH)
 
+    # ── 插队（v4.18.6）──
+    A, B, C = "695233", "29855984", "30153131"
+
+    def install_multi(self, delay_a=0.03):
+        from tests.fakes import FakeServer, MultiBookServer, default_chapters
+        sa = FakeServer(book_id=self.A, title="甲书", chapters=default_chapters(8))
+        sa.request_delay = delay_a
+        sb = FakeServer(book_id=self.B, title="乙书", chapters=default_chapters(3))
+        sc = FakeServer(book_id=self.C, title="丙书", chapters=default_chapters(3))
+        multi = MultiBookServer(sa, sb, sc)
+        FakeClient.server = multi
+        return multi, sa
+
+    def chapters_done(self):
+        return sum(1 for r in self.app.download_detail_rows.values() if r["status"] == "已完成")
+
+    def test_jump_now_interrupts_and_resumes(self):
+        multi, sa = self.install_multi()
+        self.app._start_batch([self.A, self.B, self.C], source="测试插队")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 2)
+        self.app._queue_jump(self.C, True)
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.C, self.A, self.B])
+        for bid in (self.A, self.B, self.C):
+            self.assertEqual(self.app.download_tasks.get(bid)["status"], "completed", bid)
+        log = self.app.log.get("1.0", "end")
+        self.assertIn("让插队的书先下载", log)
+        self.assertIn("checkpoint 命中", log)              # 甲书从断点继续
+        self.assertEqual([d[0] for d in self.dialogs], ["showinfo"])   # 全部成功，无失败汇总
+        self.assertIn("成功 3", self.app.batch_stats_var.get())
+
+    def test_set_next_does_not_interrupt(self):
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B, self.C], source="测试下一本")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app._queue_jump(self.C, False)
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.C, self.B])
+
+    def test_jump_book_added_during_run(self):
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B], source="测试")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app._enqueue_download_refs([self.C], source="剪贴板探测")   # 运行中新加入
+        self.app._queue_jump(self.C, True)
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started[:4], [self.A, self.C, self.A, self.B])
+        self.assertEqual(self.app.download_tasks.get(self.C)["status"], "completed")
+
+    def test_start_now_when_idle(self):
+        multi, _ = self.install_multi(delay_a=0)
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        self.app._queue_jump(self.C, True)                 # 未在下载：排到队首并开始
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.C, self.A, self.B])
+        self.assertEqual(self.app.download_tasks.items[0]["book_id"], self.C)
+
+    def test_queue_menu_running_and_queued_items(self):
+        self.install_multi()
+        self.app._start_batch([self.A, self.B], source="测试")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app._refresh_download_queue_ui()
+        self.select_queue(self.A)
+        self.assertIn("暂停当前下载", self.menu_labels())
+        self.app._pause_resume_job()
+        self.select_queue(self.A)
+        self.assertIn("继续当前下载", self.menu_labels())
+        self.app._pause_resume_job()
+        self.select_queue(self.B)
+        labels = self.menu_labels()
+        self.assertIn("插队：立即下载此书（当前书暂停，之后从断点继续）", labels)
+        self.assertIn("设为下一本下载", labels)
+        self.app._stop_job()
+        self.pump_until(self.worker_done, timeout=30)
+
+    def test_jump_while_paused(self):
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B, self.C], source="测试")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app._pause_resume_job()                        # 先暂停
+        self.app._queue_jump(self.C, True)                  # 暂停中插队：应自动放行
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.C, self.A, self.B])
+
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
         self.app.queue.put(("log", "之后的日志仍应显示\n"))
