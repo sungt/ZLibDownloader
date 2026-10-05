@@ -133,7 +133,10 @@ class DoubanMixin:
                 "empty_books": empty_books, "mode": opt.get("mode"),
             }))
             try:
-                result = _match_one_douban_book(client, book, opt)
+                if book.get("manual"):
+                    result = dict(book)        # 人工决定过：不再自动匹配
+                else:
+                    result = _match_one_douban_book(client, book, opt)
                 consecutive_search_errors = 0
             except (AuthError, PermissionDeniedError):
                 raise
@@ -195,10 +198,28 @@ class DoubanMixin:
             "match_algorithm_version": DOUBAN_MATCH_VERSION,
         }
 
+    def _downloaded_book_ids(self) -> set:
+        """已经下载完成过的 bookId（下载队列里“已完成”的 + 下载历史里成功的）。"""
+        ids = set(str(r.get("book_id")) for r in self.download_tasks.items if r.get("status") == "completed")
+        try:
+            for h in self.download_history.items:
+                if str(h.get("status") or "") in ("completed", "成功", "success") or h.get("code") in (0, "0"):
+                    ids.add(str(h.get("book_id") or ""))
+        except Exception:
+            pass
+        ids.discard("")
+        return ids
+
     @staticmethod
     def _douban_base_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         keys = ("rank", "douban_id", "douban_url", "title", "author", "publisher", "isbn")
-        return [{k: row.get(k, "") for k in keys} for row in rows]
+        out = []
+        for row in rows:
+            if row.get("manual"):
+                out.append(dict(row))          # v4.21：人工确认/否决过的结果原样保留，重新匹配不覆盖
+            else:
+                out.append({k: row.get(k, "") for k in keys})
+        return out
 
     def _start_douban_rematch(self, source_url: str, page_title: str,
                               rows: List[Dict[str, Any]], match_options: Dict[str, Any],
@@ -550,7 +571,10 @@ class DoubanMixin:
         vsb=ttk.Scrollbar(tree_box,orient="vertical",command=tree.yview); hsb=ttk.Scrollbar(tree_box,orient="horizontal",command=tree.xview)
         tree.configure(yscrollcommand=vsb.set,xscrollcommand=hsb.set); tree.grid(row=0,column=0,sticky="nsew"); vsb.grid(row=0,column=1,sticky="ns"); hsb.grid(row=1,column=0,sticky="ew")
 
-        selected = {i for i,r in enumerate(results,1) if r.get("match_status") == "matched" and r.get("weread_book_id")}
+        downloaded = self._downloaded_book_ids()
+        # v4.21：已下载过的书默认不勾选，并在“匹配状态”里标出
+        selected = {i for i,r in enumerate(results,1) if r.get("match_status") == "matched" and r.get("weread_book_id")
+                    and str(r.get("weread_book_id")) not in downloaded}
         visible_indices: List[int] = []
         filter_var = tk.StringVar(value="全部")
         status_var = tk.StringVar()
@@ -558,15 +582,18 @@ class DoubanMixin:
 
         def row_values(idx: int):
             r=results[idx-1]
-            return ("☑" if idx in selected else "☐", idx, r.get("match_label",""), r.get("readability_label","") or "—",
+            label=r.get("match_label","")
+            if str(r.get("weread_book_id") or "") in downloaded: label=label+"·已下载"
+            return ("☑" if idx in selected else "☐", idx, label, r.get("readability_label","") or "—",
                     r.get("title",""), r.get("author",""), r.get("weread_title",""), r.get("weread_author",""), r.get("weread_book_id",""),
                     "%.1f" % float(r.get("match_score") or 0.0))
 
         def update_status():
             counts={k:sum(1 for r in results if r.get("match_status")==k) for k in ("matched","review","not_found","search_error")}
             empty_n=sum(1 for r in results if str(r.get("readability") or "")=="empty" or "空书" in str(r.get("match_label") or ""))
-            status_var.set("共 %d｜已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜搜索异常 %d｜已勾选 %d" %
-                           (len(results),counts["matched"],counts["review"],counts["not_found"],empty_n,counts["search_error"],len(selected)))
+            done_n=sum(1 for r in results if str(r.get("weread_book_id") or "") in downloaded)
+            status_var.set("共 %d｜已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜搜索异常 %d｜已下载过 %d｜已勾选 %d" %
+                           (len(results),counts["matched"],counts["review"],counts["not_found"],empty_n,counts["search_error"],done_n,len(selected)))
 
         def refresh_tree(*_args):
             tree.delete(*tree.get_children("")); visible_indices.clear()
@@ -627,9 +654,20 @@ class DoubanMixin:
                 r["weread_url"]=str(c.get("web_url") or (ROOT+"/web/reader/"+weread_e(str(c.get("book_id") or "")) if str(c.get("book_id") or "").isdigit() else ""))
                 r["readability"]=str(c.get("readability") or "unknown"); r["readability_label"]=str(c.get("readability_label") or "未确认"); r["readability_note"]=str(c.get("readability_note") or "")
                 r["match_note"]="用户人工选择微信读书候选"
+                r["manual"]=True
                 if r["weread_book_id"]: selected.add(idx)
                 refresh_tree(); cw.destroy()
-            btn=ttk.Frame(cf); btn.grid(row=2,column=0,sticky="e",pady=(8,0)); ttk.Button(btn,text="取消",command=cw.destroy).pack(side="right"); ttk.Button(btn,text="使用此候选",command=confirm).pack(side="right",padx=(0,6)); ct.bind("<Double-1>",lambda _e:confirm())
+            def reject():
+                # v4.21：人工否决——都不是这本书。记下来，重新匹配时不会再自动配上
+                r["match_status"]="not_found"; r["match_label"]="人工否决"; r["match_score"]=0.0
+                r["weread_book_id"]=""; r["weread_title"]=""; r["weread_author"]=""; r["weread_url"]=""
+                r["match_note"]="用户确认微信读书候选都不是这本书"; r["manual"]=True
+                selected.discard(idx)
+                refresh_tree(); cw.destroy()
+            btn=ttk.Frame(cf); btn.grid(row=2,column=0,sticky="ew",pady=(8,0))
+            ttk.Label(btn,text="人工决定会被记住：重新匹配时不会覆盖。",foreground="#777").pack(side="left")
+            ttk.Button(btn,text="取消",command=cw.destroy).pack(side="right"); ttk.Button(btn,text="使用此候选",command=confirm).pack(side="right",padx=(0,6))
+            ttk.Button(btn,text="都不是这本",command=reject).pack(side="right",padx=(0,6)); ct.bind("<Double-1>",lambda _e:confirm())
 
         def on_double(_event):
             iid=tree.focus()

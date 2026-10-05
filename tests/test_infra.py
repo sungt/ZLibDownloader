@@ -206,3 +206,27 @@ class StorageRobustnessTest(unittest.TestCase):
         self.assertNotIn('"fresh": bool(self.fresh_var.get())', src)
         self.assertTrue(re.search(r"self\.fresh_var = tk\.BooleanVar\(value=False\)", src))
 
+
+
+class PauseAckTest(unittest.TestCase):
+    def test_pause_acknowledged_while_blocked(self):
+        import threading
+        import time
+        from weread_dl.control import JobControl, check_cancel, pause_acknowledged
+        cancel, pause, skip = threading.Event(), threading.Event(), threading.Event()
+        pause.set()
+        ctl = JobControl(cancel, pause, skip)
+
+        def work():
+            with ctl.bound():
+                check_cancel()
+        t = threading.Thread(target=work)
+        t.start()
+        deadline = time.time() + 3
+        while not pause_acknowledged() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(pause_acknowledged())
+        pause.clear()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(pause_acknowledged())

@@ -111,8 +111,19 @@ class JobsMixin:
             self.pause_event.set()
             self.paused = True
             self.pause_btn.configure(text="继续")
-            self.status_var.set("正在暂停…")
+            self.status_var.set("正在暂停…（等当前请求结束）")
             self._append_log("[control] 已请求暂停；当前网络请求结束后在安全检查点暂停。\n")
+            self.root.after(300, self._check_pause_ack)
+
+    def _check_pause_ack(self) -> None:
+        """后台线程真正停在检查点后，状态改为“已暂停”（v4.21；以前一直显示“正在暂停…”）。"""
+        from ..control import pause_acknowledged
+        if not self.paused or not (self.worker and self.worker.is_alive()):
+            return
+        if pause_acknowledged():
+            self.status_var.set("已暂停 · 点“继续”恢复下载")
+            return
+        self.root.after(300, self._check_pause_ack)
 
     def _skip_current_job(self) -> None:
         """只跳过当前书，保留其断点并继续队列下一本。"""
@@ -244,6 +255,14 @@ class JobsMixin:
             epubcheck_path=self.epubcheck_path_var.get().strip(),
         )
 
+    def _book_config(self, base, book_id: str, **overrides):
+        """批量下载中某本书的配置：在模板上换 bookId，并套用这本书单独指定的输出预设（v4.21）。"""
+        row = self.download_tasks.get(str(book_id)) or {}
+        preset = str(row.get("preset") or "")
+        if preset:
+            overrides["preset"] = preset
+        return dataclasses.replace(base, book=book_id, **overrides)
+
     def _workers_setting(self) -> int:
         try:
             return max(1, min(3, int(self.workers_var.get() or 1)))
@@ -314,6 +333,7 @@ class JobsMixin:
         self.batch_excluded = 0
         self.batch_book_titles = dict(title_map or {})
         self.current_book_id = ""
+        self._batch_started_at = time.time()
         self.progress_var.set(0)
         self.status_var.set("批量 0/%d" % self.batch_total)
         self.current_book_var.set("当前下载：等待开始（共 %d 本）" % self.batch_total)
@@ -328,7 +348,7 @@ class JobsMixin:
         if not hasattr(self, "_batch_lock"):
             self._batch_lock = threading.RLock()
         with self._batch_lock:
-            self._batch_pending = [(book, dataclasses.replace(self._batch_template, book=book)) for book in refs]
+            self._batch_pending = [(book, self._book_config(self._batch_template, book)) for book in refs]
             self._jump_interrupt_book = ""
         self._batch_current_config = None
         self.worker = threading.Thread(
@@ -536,9 +556,9 @@ class JobsMixin:
                 if bid == interrupted:
                     # 被插队打断的书：排在插队书之后，从断点续传（不“全部重下”）
                     base = self._batch_current_config or self._batch_template
-                    pending.append((bid, dataclasses.replace(base, book=bid, fresh=False)))
+                    pending.append((bid, self._book_config(base, bid, fresh=False)))
                 elif row.get("status") == "queued" and bid != active:
-                    cfg = old.get(bid) or dataclasses.replace(self._batch_template, book=bid)
+                    cfg = old.get(bid) or self._book_config(self._batch_template, bid)
                     pending.append((bid, cfg))
             self._batch_pending = pending
 
@@ -609,6 +629,7 @@ class JobsMixin:
         cookie, out, limit, skip, sleep_s, chapter_sleep = common
         os.makedirs(out, exist_ok=True)
         config = self._make_job_config(book, common, list_only)
+        config = self._book_config(config, config.book)
 
         if not list_only:
             self._enqueue_download_refs([book], source=source or "单本输入")
@@ -814,8 +835,53 @@ class JobsMixin:
             except Exception:
                 pass
 
+    def _batch_eta_text(self, pending: int) -> str:
+        started = getattr(self, "_batch_started_at", 0) or 0
+        done = int(self.batch_current or 0)
+        if not started or done <= 0 or pending <= 0:
+            return ""
+        per_book = (time.time() - started) / done
+        left = int(per_book * pending)
+        if left < 60:
+            return "预计还需不到 1 分钟"
+        h, m = divmod(left // 60, 60)
+        return "预计还需 %s%d 分钟" % (("%d 小时 " % h) if h else "", m)
+
+    def _set_title_progress(self, prefix: str) -> None:
+        from ..config import APP_VERSION
+        try:
+            self.root.title("%s微信读书 EPUB 下载器 v%s" % (prefix, APP_VERSION))
+        except Exception:
+            pass
+
+    def _failure_breakdown(self, book_ids) -> str:
+        """失败原因按类别汇总（v4.21）：如“登录状态失效 2 本、无阅读权限 3 本”。"""
+        import re as _re
+        counts = {}
+        for bid in book_ids:
+            err = str((self.download_tasks.get(str(bid)) or {}).get("last_error") or "")
+            m = _re.match(r"^\[([^\]]{1,20})\]", err)
+            cat = m.group(1) if m else ("部分章节失败" if "code=2" in err or "部分章节" in err else "其它")
+            counts[cat] = counts.get(cat, 0) + 1
+        return "、".join("%s %d 本" % (k, v) for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    def _notify_batch_done(self, title: str, text: str) -> None:
+        """批量下载结束：托盘气泡 + 窗口不在前台时闪烁任务栏（v4.21）。"""
+        tray = getattr(self, "tray_icon", None)
+        if tray is not None:
+            try:
+                tray.notify(title, text)
+            except Exception:
+                pass
+        try:
+            from .platform import flash_taskbar
+            flash_taskbar(self.root)
+        except Exception:
+            pass
+
     def _job_done(self, result) -> None:
         self._set_running_controls(False)
+        self._set_title_progress("")
         is_batch = bool(result.get("batch"))
         if is_batch:
             total = int(result.get("total") or self.batch_total or 0)
@@ -895,6 +961,14 @@ class JobsMixin:
                     state_name = "跳过" if int(code or 0) == 125 else ("停止" if int(code or 0) == 130 else "失败")
                     self._append_log("  • %s，%s，code=%s\n" % (name, state_name, code))
 
+            failed_real_ids = [str(book) for book, code in items if int(code or 0) not in (125, 130)]
+            breakdown = self._failure_breakdown(failed_real_ids) if failed_real_ids else ""
+            if breakdown:
+                self._append_log("[batch] 失败原因：%s\n" % breakdown)
+            if not result.get("cancelled"):
+                self._notify_batch_done(
+                    "批量下载完成", "成功 %d 本，失败 %d 本%s" % (
+                        success, real_failed, ("（%s）" % breakdown) if breakdown else ""))
             if not result.get("cancelled") and not queued_remaining:
                 try:
                     from tkinter import messagebox
@@ -912,6 +986,8 @@ class JobsMixin:
                         if len(items) > 12:
                             rows.append("• ……另 %d 本" % (len(items) - 12))
                         summary += "\n\n异常/跳过列表：\n" + "\n".join(rows)
+                        if breakdown:
+                            summary += "\n\n失败原因：" + breakdown
                         summary += "\n\n可点击‘重试失败’从断点继续。"
                         messagebox.showwarning("批量下载统计", summary, parent=self.root)
                     else:
@@ -1051,6 +1127,11 @@ class JobsMixin:
             self.batch_total, self.batch_success, self.batch_failed, self.batch_excluded, pending))
         self.status_var.set("批量 %d/%d · 成功%d 异常/跳过%d" % (
             self.batch_current, self.batch_total, self.batch_success, self.batch_failed))
+        # v4.21：窗口标题显示进度（最小化时任务栏上也能看到），并估算剩余时间
+        eta = self._batch_eta_text(pending)
+        if eta:
+            self.batch_stats_var.set(self.batch_stats_var.get() + "｜" + eta)
+        self._set_title_progress("[%d/%d] " % (self.batch_current, self.batch_total))
         self.current_book_id = ""
 
     def _evt_catalog_result(self, payload) -> None:

@@ -154,7 +154,50 @@ class QueueViewMixin:
         }
         self.download_detail_summary_var.set(
             "章节进度：%d/%d · %s" % (index, total, str(title or "")[:36]))
-        self._refresh_download_detail_tree(current_index=index)
+        # v4.21：只更新这一行（以前每个章节事件都整表重建，几百章的书界面会卡顿）；面板隐藏时不动表格
+        if not getattr(self, "download_detail_visible", False):
+            self._detail_tree_dirty = True
+            return
+        if getattr(self, "_detail_tree_dirty", False):
+            self._detail_tree_dirty = False
+            self._refresh_download_detail_tree(current_index=index)
+            return
+        self._update_detail_row(index)
+
+    _DETAIL_FILTERS = {
+        "当前": {"当前"},
+        "已完成": {"已完成", "断点跳过"},
+        "失败/跳过": {"失败", "已跳过"},
+    }
+
+    def _update_detail_row(self, index: int) -> None:
+        import bisect
+        tree = getattr(self, "download_detail_tree", None)
+        if tree is None:
+            return
+        row = self.download_detail_rows.get(index) or {}
+        st = str(row.get("status") or "")
+        filt = str(self.download_detail_filter_var.get() or "全部")
+        iid = "ch_%05d" % index
+        visible = not (filt in self._DETAIL_FILTERS and st not in self._DETAIL_FILTERS[filt])
+        try:
+            if not visible:
+                if tree.exists(iid):
+                    tree.delete(iid)
+                return
+            values = (index, st, row.get("title") or "")
+            if tree.exists(iid):
+                tree.item(iid, values=values)
+            else:
+                existing = [int(c[3:]) for c in tree.get_children("")]
+                pos = bisect.bisect_left(existing, index)
+                tree.insert("", pos if pos < len(existing) else "end", iid=iid, values=values)
+            if self.download_detail_follow_var.get():
+                tree.selection_set(iid)
+                tree.focus(iid)
+                tree.see(iid)
+        except Exception:
+            pass
 
     def _refresh_download_detail_tree(self, current_index: Optional[int] = None) -> None:
         tree = getattr(self, "download_detail_tree", None)
@@ -397,6 +440,91 @@ class QueueViewMixin:
             "stopped": "⏸ 已停止",
         }.get(str(status), str(status))
 
+    # ── v4.21：增量刷新 + 筛选 ──
+    _QUEUE_FILTERS = {
+        "待下载": ("queued",), "下载中": ("running",), "失败/停止": ("failed", "stopped"), "已完成": ("completed",),
+    }
+
+    def _queue_filter_active(self) -> bool:
+        try:
+            return (self.queue_filter_var.get() not in ("", "全部")) or bool(self.queue_search_var.get().strip())
+        except Exception:
+            return False
+
+    def _clear_queue_filter(self) -> None:
+        self.queue_filter_var.set("全部")
+        self.queue_search_var.set("")
+        self._refresh_download_queue_ui()
+
+    def _queue_row_values(self, row) -> tuple:
+        from ..presets import preset_label
+        title = str(row.get("title") or "") or "（尚未读取书名）"
+        detail = str(row.get("last_error") or "")
+        if not detail and row.get("last_code") not in (None, 0):
+            detail = "code=%s" % row.get("last_code")
+        preset = str(row.get("preset") or "")
+        return (self._queue_status_text(str(row.get("status") or "")), title,
+                str(row.get("book_id") or ""), preset_label(preset) if preset else "",
+                str(row.get("source") or ""), detail)
+
+    def _rebuild_queue_rows(self, tree) -> None:
+        """只增删改变化的行（以前每次都整表重建，队列大时明显卡顿）。iid 固定为 dq_<bookId>。"""
+        statuses = None
+        text = ""
+        try:
+            statuses = self._QUEUE_FILTERS.get(self.queue_filter_var.get())
+            text = self.queue_search_var.get().strip().lower()
+        except Exception:
+            pass
+        rows = []
+        for row in self.download_tasks.items:
+            bid = str(row.get("book_id") or "")
+            if not bid:
+                continue
+            if statuses and str(row.get("status") or "") not in statuses:
+                continue
+            if text and text not in str(row.get("title") or "").lower() and text not in bid:
+                continue
+            rows.append(row)
+        want = ["dq_%s" % str(r.get("book_id")) for r in rows]
+        want_set = set(want)
+        for iid in tree.get_children(""):
+            if iid not in want_set:
+                tree.delete(iid)
+        self.download_queue_item_map.clear()
+        for index, (iid, row) in enumerate(zip(want, rows)):
+            values = self._queue_row_values(row)
+            self.download_queue_item_map[iid] = str(row.get("book_id"))
+            if tree.exists(iid):
+                if tuple(str(v) for v in tree.item(iid, "values")) != values:
+                    tree.item(iid, values=values)
+            else:
+                tree.insert("", index, iid=iid, values=values)
+        if list(tree.get_children("")) != want:
+            for index, iid in enumerate(want):
+                tree.move(iid, "", index)
+        try:
+            total = len(self.download_tasks.items)
+            self.queue_filter_hint_var.set(
+                "显示 %d / %d 项（筛选中不能拖动排序）" % (len(rows), total) if self._queue_filter_active() else "")
+        except Exception:
+            pass
+
+    def _queue_double_click(self, event=None):
+        """双击已完成的书：在文件夹中定位 EPUB；其它状态：打开微信读书网页。"""
+        tree = self.download_queue_tree
+        iid = tree.identify_row(event.y) if event is not None else tree.focus()
+        bid = self.download_queue_item_map.get(iid, "")
+        if not bid:
+            return None
+        row = self.download_tasks.get(bid) or {}
+        if row.get("status") == "completed":
+            path = self._find_task_epub(bid)
+            if path:
+                reveal_in_file_manager(path)
+                return "break"
+        return None
+
     def _refresh_download_queue_ui(self) -> None:
         """刷新队列表格与所有依赖队列数量的按钮/状态。"""
         self.batch_pending_refs = self.download_tasks.refs(("queued",))
@@ -409,32 +537,7 @@ class QueueViewMixin:
             tree = None
         if tree is not None:
             try:
-                keep = {self.download_queue_item_map.get(i, "") for i in tree.selection()}
-                focus_bid = self.download_queue_item_map.get(tree.focus(), "")
-                for iid in tree.get_children(""):
-                    tree.delete(iid)
-                self.download_queue_item_map.clear()
-                for idx, row in enumerate(self.download_tasks.items, 1):
-                    iid = "dq_%04d" % idx
-                    bid = str(row.get("book_id") or "")
-                    self.download_queue_item_map[iid] = bid
-                    title = str(row.get("title") or "")
-                    if not title:
-                        title = "（尚未读取书名）"
-                    detail = str(row.get("last_error") or "")
-                    if not detail and row.get("last_code") not in (None, 0):
-                        detail = "code=%s" % row.get("last_code")
-                    tree.insert("", "end", iid=iid, values=(
-                        self._queue_status_text(str(row.get("status") or "")),
-                        title, bid, str(row.get("source") or ""), detail,
-                    ))
-                # 刷新后恢复原来的选中项
-                reselect = [i for i, b in self.download_queue_item_map.items() if b in keep]
-                if reselect:
-                    tree.selection_set(reselect)
-                for i, b in self.download_queue_item_map.items():
-                    if b and b == focus_bid:
-                        tree.focus(i)
+                self._rebuild_queue_rows(tree)
             except Exception:
                 pass
         counts = self.download_tasks.counts()
@@ -646,6 +749,73 @@ class QueueViewMixin:
         if status == "completed":
             menu.add_command(label="打开所在目录（选中 EPUB）",
                              command=lambda bid=anchor: self._open_queue_task_folder(bid))
+            # v4.21：换个预设重新打包。保留了 .resume 工作区时只重新打包，不重新下载
+            has_ws = self._queue_workspace_exists(anchor)
+            menu.add_command(
+                label="重新打包（工作区还在，不重下）" if has_ws else "重新下载并打包（未保留工作区）",
+                command=lambda bid=anchor: self._queue_repack(bid),
+                state="disabled" if running else "normal")
+        if n:
+            # v4.21：单本输出预设（覆盖“下载环境”里的全局预设）
+            from ..presets import preset_choices
+            sub = self.tk.Menu(menu, tearoff=0)
+            current = str(row.get("preset") or "")
+            sub.add_command(label=("● " if not current else "   ") + "跟随全局设置",
+                            command=lambda: self._set_queue_preset(""))
+            for key, label in preset_choices():
+                sub.add_command(label=("● " if current == key else "   ") + label,
+                                command=lambda k=key: self._set_queue_preset(k))
+            menu.add_separator()
+            menu.add_cascade(label="输出预设（%s）" % ("%d 本" % n if n > 1 else "本书"), menu=sub)
+        menu.add_separator()
+        menu.add_command(label="导出队列为文本…", command=self._export_queue)
+        menu.add_command(label="从文本导入到队列…", command=self._open_batch_dialog)
+
+    def _set_queue_preset(self, preset: str) -> None:
+        ids = self._selected_queue_book_ids()
+        if not ids:
+            return
+        changed = self.download_tasks.set_preset(ids, preset)
+        if changed:
+            from ..presets import preset_label
+            self._append_log("[queue] %d 本改用输出预设：%s\n" % (changed, preset_label(preset) if preset else "跟随全局"))
+            # 正在运行的批次：待下载清单里已生成的配置作废，按新预设重建
+            with self._batch_lock:
+                self._batch_pending = [(b, c) for b, c in self._batch_pending if b not in set(ids)]
+        self._refresh_download_queue_ui()
+
+    def _queue_workspace_exists(self, book_id: str) -> bool:
+        out_dir = self.out_var.get().strip()
+        return bool(out_dir and book_id and os.path.isdir(os.path.join(out_dir, ".resume-%s" % book_id)))
+
+    def _queue_repack(self, book_id: str) -> None:
+        self.download_tasks.mark(book_id, "queued")
+        self._append_log("[queue] 重新打包：%s（%s）\n" % (
+            book_id, "工作区还在，只重新打包" if self._queue_workspace_exists(book_id) else "需要重新下载"))
+        self._queue_jump(book_id, True)
+
+    def _export_queue(self) -> None:
+        """把队列导出为文本（每行：微信读书链接 + 制表符 + 书名 + 状态），可再用“批量添加”导入。"""
+        from tkinter import filedialog, messagebox
+        if not self.download_tasks.items:
+            messagebox.showinfo("队列为空", "下载队列里没有任务。", parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出下载队列", defaultextension=".txt",
+            initialfile="下载队列.txt", filetypes=[("文本文件", "*.txt")])
+        if not path:
+            return
+        lines = []
+        for row in self.download_tasks.items:
+            bid = str(row.get("book_id") or "")
+            url = weread_book_detail_url(bid, str(row.get("ref") or "")) or bid
+            lines.append("%s\t%s\t%s" % (url, str(row.get("title") or ""), self._queue_status_text(str(row.get("status") or ""))))
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="\r\n") as fp:
+                fp.write("\n".join(lines) + "\n")
+            self._append_log("[queue] 已导出 %d 项到 %s\n" % (len(lines), path))
+        except OSError as exc:
+            messagebox.showerror("导出失败", str(exc), parent=self.root)
 
     def _open_selected_queue_weread_pages(self) -> None:
         import webbrowser
@@ -707,6 +877,8 @@ class QueueViewMixin:
     def _queue_drag_start(self, event) -> None:
         tree = self.download_queue_tree
         self._queue_drag = None
+        if self._queue_filter_active():      # v4.21：筛选状态下只看到部分行，拖动排序会打乱隐藏的行
+            return None
         if event.state & 0x0005:            # 按着 Shift / Ctrl：普通多选，不拖动
             return
         if tree.identify_region(event.x, event.y) not in ("cell", "tree"):

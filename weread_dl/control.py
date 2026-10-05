@@ -95,13 +95,27 @@ def check_cancel() -> None:
     if skip_event is not None and skip_event.is_set():
         _try_clear(skip_event)
         raise SkipCurrentBook("用户跳过当前书籍")
-    while pause_event is not None and pause_event.is_set():
-        if cancel_event is not None and cancel_event.is_set():
-            raise KeyboardInterrupt("用户已停止任务")
-        if skip_event is not None and skip_event.is_set():
-            _try_clear(skip_event)
-            raise SkipCurrentBook("用户跳过当前书籍")
-        time.sleep(0.12)
+    if pause_event is None or not pause_event.is_set():
+        return
+    _PAUSE_ACK.set()
+    try:
+        while pause_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt("用户已停止任务")
+            if skip_event is not None and skip_event.is_set():
+                _try_clear(skip_event)
+                raise SkipCurrentBook("用户跳过当前书籍")
+            time.sleep(0.12)
+    finally:
+        _PAUSE_ACK.clear()
+
+
+# v4.21：后台线程真正停在暂停检查点时置位，界面据此显示“已暂停”
+_PAUSE_ACK = threading.Event()
+
+
+def pause_acknowledged() -> bool:
+    return _PAUSE_ACK.is_set()
 
 
 def interruptible_sleep(seconds: float) -> None:

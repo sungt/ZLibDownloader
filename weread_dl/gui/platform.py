@@ -210,6 +210,17 @@ class _WindowsTrayIcon:
         self._ready.wait(1.5)
         return bool(self.hwnd)
 
+    def notify(self, title: str, text: str) -> None:
+        """托盘气泡提示（v4.21）。在托盘线程里执行，这里只投递消息。"""
+        if os.name != "nt" or not self.hwnd:
+            return
+        self._balloon = (str(title)[:60], str(text)[:250])
+        try:
+            import ctypes
+            ctypes.windll.user32.PostMessageW(self.hwnd, 0x0400 + 39, 0, 0)
+        except Exception:
+            pass
+
     def stop(self) -> None:
         if os.name != "nt":
             return
@@ -253,6 +264,7 @@ class _WindowsTrayIcon:
         NIF_MESSAGE = 0x00000001
         NIF_ICON = 0x00000002
         NIF_TIP = 0x00000004
+        NIF_INFO = 0x00000010
         MF_STRING = 0x00000000
         MF_SEPARATOR = 0x00000800
         TPM_RIGHTBUTTON = 0x0002
@@ -312,6 +324,18 @@ class _WindowsTrayIcon:
         class_name = "WeReadDownloaderTrayWindow"
 
         def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_USER + 39:
+                balloon = getattr(self, "_balloon", None)
+                if balloon and nid is not None:
+                    try:
+                        nid.uFlags = NIF_INFO
+                        nid.szInfoTitle = balloon[0]
+                        nid.szInfo = balloon[1]
+                        nid.dwInfoFlags = 0x00000001          # NIIF_INFO
+                        shell32.Shell_NotifyIconW(0x00000001, ctypes.byref(nid))   # NIM_MODIFY
+                    except Exception:
+                        pass
+                return 0
             if msg == WM_TRAY:
                 event = int(lparam) & 0xFFFF
                 if event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
@@ -457,3 +481,83 @@ def fit_minsize(win, width: int, height: int) -> None:
         win.minsize(min(width, aw), min(height, ah))
     except Exception:
         pass
+
+
+def flash_taskbar(root) -> None:
+    """窗口不在前台时闪烁任务栏按钮，直到用户切回来（v4.21）。"""
+    if os.name != "nt":
+        return
+    try:
+        if root.focus_displayof() is not None:
+            return                          # 窗口已在前台，无需提醒
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("hwnd", wintypes.HWND), ("dwFlags", wintypes.DWORD),
+                        ("uCount", wintypes.UINT), ("dwTimeout", wintypes.DWORD)]
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x00000003 | 0x0000000C, 0, 0)  # ALL | TIMERNOFG
+        ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+    except Exception:
+        pass
+
+
+class Tooltip:
+    """鼠标悬停 0.6 秒显示的说明（v4.21）。"""
+
+    def __init__(self, widget, text: str, delay_ms: int = 600) -> None:
+        self.widget, self.text, self.delay = widget, text, delay_ms
+        self._after = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None) -> None:
+        self._cancel()
+        self._after = self.widget.after(self.delay, self._show)
+
+    def _cancel(self) -> None:
+        if self._after:
+            try:
+                self.widget.after_cancel(self._after)
+            except Exception:
+                pass
+            self._after = None
+
+    def _show(self) -> None:
+        import tkinter as tk
+        if self._tip is not None or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry("+%d+%d" % (x, y))
+            tk.Label(tip, text=self.text, justify="left", background="#ffffe8", relief="solid",
+                     borderwidth=1, wraplength=420, padx=6, pady=4).pack()
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event=None) -> None:
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
+def tooltip(widget, text: str):
+    try:
+        return Tooltip(widget, text)
+    except Exception:
+        return None
+

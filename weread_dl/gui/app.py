@@ -52,13 +52,6 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         # v3.1：标题设置/主题初始化后再次应用统一图标，防止 Windows/Tk 回退为默认图标。
         _apply_window_icon(self.root)
 
-        # Windows 高 DPI 尽量清晰。
-        if os.name == "nt":
-            try:
-                import ctypes
-                ctypes.windll.shcore.SetProcessDpiAwareness(1)
-            except Exception:
-                pass
 
         self.queue = __import__("queue").Queue()
         # 内核日志（logging "weread"）统一进入日志面板；进度不再从日志解析，而是走结构化事件。
@@ -226,6 +219,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                 self.tray_icon = None
 
         self.root.after(100, self._poll_queue)
+        self._install_tooltips()
         # v4.19.1：本地文件损坏/从备份恢复时，启动后明确告诉用户（不再静默清空）
         self.root.after(800, self._show_storage_notes)
         # v4.18.2：启动时若监听已开启，先记下剪贴板现状作为基准——启动前复制的内容不入队。
@@ -507,24 +501,45 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         qtree_box = ttk.Frame(self.queue_paned)
         self.queue_paned.add(qtree_box, weight=1)          # 详情面板默认隐藏，显示时插到左侧
         qtree_box.columnconfigure(0, weight=1)
-        qtree_box.rowconfigure(0, weight=1)
+        qtree_box.rowconfigure(1, weight=1)
+        # v4.21：按状态筛选 + 搜索书名/bookId
+        qfilter = ttk.Frame(qtree_box)
+        qfilter.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Label(qfilter, text="显示").pack(side="left")
+        self.queue_filter_var = tk.StringVar(value="全部")
+        self.queue_filter_combo = ttk.Combobox(
+            qfilter, textvariable=self.queue_filter_var, state="readonly", width=10,
+            values=("全部", "待下载", "下载中", "失败/停止", "已完成"))
+        self.queue_filter_combo.pack(side="left", padx=(4, 10))
+        self.queue_filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_download_queue_ui())
+        ttk.Label(qfilter, text="搜索").pack(side="left")
+        self.queue_search_var = tk.StringVar(value="")
+        qsearch = ttk.Entry(qfilter, textvariable=self.queue_search_var, width=26)
+        qsearch.pack(side="left", padx=(4, 6))
+        self.queue_search_var.trace_add("write", lambda *_a: self._refresh_download_queue_ui())
+        ttk.Button(qfilter, text="清除", command=self._clear_queue_filter).pack(side="left")
+        self.queue_filter_hint_var = tk.StringVar(value="")
+        ttk.Label(qfilter, textvariable=self.queue_filter_hint_var, foreground="#777").pack(side="left", padx=(10, 0))
         self.download_queue_tree = ttk.Treeview(
-            qtree_box, columns=("status", "title", "bookid", "source", "detail"),
+            qtree_box, columns=("status", "title", "bookid", "preset", "source", "detail"),
             show="headings", height=11, selectmode="extended")
         self.download_queue_tree.heading("status", text="状态")
         self.download_queue_tree.heading("title", text="书名")
         self.download_queue_tree.heading("bookid", text="bookId")
+        self.download_queue_tree.heading("preset", text="预设")
         self.download_queue_tree.heading("source", text="来源")
         self.download_queue_tree.heading("detail", text="状态详情")
         self.download_queue_tree.column("status", width=105, minwidth=90, stretch=False, anchor="center")
         self.download_queue_tree.column("title", width=500, minwidth=250, stretch=True)
-        self.download_queue_tree.column("bookid", width=140, minwidth=100, stretch=False)
+        self.download_queue_tree.column("bookid", width=130, minwidth=100, stretch=False)
+        self.download_queue_tree.column("preset", width=90, minwidth=70, stretch=False, anchor="center")
         self.download_queue_tree.column("source", width=160, minwidth=100, stretch=True)
         self.download_queue_tree.column("detail", width=210, minwidth=120, stretch=True)
         qsb = ttk.Scrollbar(qtree_box, orient="vertical", command=self.download_queue_tree.yview)
         self.download_queue_tree.configure(yscrollcommand=qsb.set)
-        self.download_queue_tree.grid(row=0, column=0, sticky="nsew")
-        qsb.grid(row=0, column=1, sticky="ns")
+        self.download_queue_tree.grid(row=1, column=0, sticky="nsew")
+        qsb.grid(row=1, column=1, sticky="ns")
+        self.download_queue_tree.bind("<Double-1>", self._queue_double_click)
 
         qtools = ttk.Frame(qframe)
         qtools.grid(row=1, column=0, sticky="ew", pady=(6, 0))
@@ -534,7 +549,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.queue_start_btn.pack(side="right")
         self.retry_batch_btn = ttk.Button(qtools, text="重试失败", command=self._retry_failed_batch)
         self.retry_batch_btn.pack(side="right", padx=6)
-        self.queue_remove_btn = ttk.Button(qtools, text="删除所选", command=self._remove_selected_queue_tasks)
+        self.queue_remove_btn = ttk.Button(qtools, text="剔除所选", command=self._remove_selected_queue_tasks)
         self.queue_remove_btn.pack(side="right")
         self.queue_clear_btn = ttk.Button(qtools, text="清理已完成", command=self._clear_completed_queue_tasks)
         self.queue_clear_btn.pack(side="right", padx=6)
@@ -571,7 +586,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.pause_btn.grid(row=0, column=3, padx=(0, 6))
         self.skip_btn = ttk.Button(control, text="跳过当前", command=self._skip_current_job, state="disabled")
         self.skip_btn.grid(row=0, column=4, padx=(0, 6))
-        self.stop_btn = ttk.Button(control, text="停止全部", command=self._stop_job, state="disabled")
+        self.stop_btn = ttk.Button(control, text="停止（保留断点）", command=self._stop_job, state="disabled")
         self.stop_btn.grid(row=0, column=5)
 
         # ---------- 详细日志（默认折叠） ---------------------------------
@@ -711,6 +726,60 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         except Exception:
             pass
 
+    # v4.21：悬停说明。按控件上的文字/绑定变量找到控件，不必改动各处的布局代码。
+    _TOOLTIPS_BY_TEXT = {
+        "开始下载": "把输入框里的书加入队列并立即开始下载",
+        "加入队列": "只加入下载队列，不立即开始",
+        "开始队列": "按表格顺序下载所有“待下载”的书",
+        "重试失败": "把失败/停止的书重新排进队列，从断点继续",
+        "剔除所选": "从队列移除所选（Delete 键同效；多项会先确认，Ctrl+Z 可撤销）",
+        "清理已完成": "把已完成的书从队列表格里移走（不删除 EPUB 文件）",
+        "停止（保留断点）": "停止全部下载；已下载的章节保留在 .resume 工作区，下次自动续传",
+        "跳过当前": "放弃当前这本（断点保留），继续下载下一本",
+        "Sigil 友好（Text/Images/Styles、封面页、剔除未用图片）":
+            "EPUB 内部用 Sigil 习惯的 Text/ Images/ Styles/ 目录，生成 SVG 封面页，并删除没被引用的图片",
+        "完成后用 epubcheck 校验": "每本打包后调用 EPUBCheck 检查（需要 Java 和 EPUBCheck，位置在高级设置里指定）",
+        "全部重下（忽略断点，仅本次有效）": "不使用已下载的章节，整本重新下载。只对本次运行有效，重启后自动取消",
+        "跳过 Cookie 续期": "下载前不刷新登录状态。一般不需要勾选",
+        "保留 .resume 工作区": "打包成功后保留断点工作区。之后可以换个输出预设“重新打包”而不用重下",
+        "导出 meta.json": "在输出目录额外写一份书籍信息与目录（meta.json）",
+        "检查登录": "联网确认当前 Cookie 是否已登录",
+    }
+
+    def _install_tooltips(self) -> None:
+        from .platform import tooltip
+        by_var = {
+            str(self.sleep_var): "同一章的几个正文分片之间的间隔（秒）。调小会更快，但更容易被限流",
+            str(self.chapter_sleep_var): "两章之间的间隔（秒）。调小会更快，但更容易被限流",
+            str(self.workers_var): "同时下载的章节数。1 最稳；2–3 更快但可能触发限流",
+            str(self.skip_var): "跳过目录里前 N 章（0 = 不跳过）",
+            str(self.limit_var): "只下载前 N 章（0 = 全部）",
+            str(self.output_preset_var): "多看：多看弹注；Kindle：文字角标 + 弹出注释；通用 EPUB3：Apple Books、Readest 等；"
+                                         "原样存档：保持微信读书原始标记。队列里右键可给单本书另选预设",
+            str(self.epubcheck_path_var): "epubcheck.jar 的位置；留空会自动在程序目录 epubcheck 文件夹和 Sigil 插件里找",
+        }
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                text = ""
+                var = ""
+                try:
+                    text = str(child.cget("text"))
+                except Exception:
+                    pass
+                try:
+                    var = str(child.cget("textvariable"))
+                except Exception:
+                    pass
+                tip = self._TOOLTIPS_BY_TEXT.get(text) or by_var.get(var)
+                if tip:
+                    tooltip(child, tip)
+                walk(child)
+        try:
+            walk(self.root)
+        except Exception:
+            pass
+
     def _show_storage_notes(self) -> None:
         notes = pop_storage_notes()
         if not notes:
@@ -772,6 +841,12 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
     def _finish_close(self) -> None:
         self._save_settings()
         try:
+            if getattr(self, "_log_fp", None) is not None:
+                self._log_fp.close()
+                self._log_fp = None
+        except Exception:
+            pass
+        try:
             log.removeHandler(self._log_handler)
         except Exception:
             pass
@@ -795,9 +870,50 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         except Exception:
             pass
 
+    LOG_MAX_LINES = 6000          # v4.21：日志框只保留最近这么多行，长时间挂机不再越来越占内存
+    LOG_KEEP_DAYS = 14
+
     def _append_log(self, s: str) -> None:
         self.log.insert("end", s)
         self.log.see("end")
+        self._log_appends = getattr(self, "_log_appends", 0) + 1
+        if self._log_appends % 200 == 0:
+            try:
+                lines = int(self.log.index("end-1c").split(".")[0])
+                if lines > self.LOG_MAX_LINES:
+                    self.log.delete("1.0", "%d.0" % (lines - self.LOG_MAX_LINES + 1))
+            except Exception:
+                pass
+        self._write_log_file(s)
+
+    def _write_log_file(self, s: str) -> None:
+        """同时写一份日志文件到用户目录 logs\（按天分文件，保留 14 天），程序崩溃后也能查。"""
+        if getattr(self, "_log_file_failed", False):
+            return
+        try:
+            day = time.strftime("%Y%m%d")
+            fp = getattr(self, "_log_fp", None)
+            if fp is None or getattr(self, "_log_day", "") != day:
+                if fp is not None:
+                    fp.close()
+                folder = os.path.join(os.path.dirname(_download_queue_path()), "logs")
+                os.makedirs(folder, exist_ok=True)
+                if not getattr(self, "_log_pruned", False):
+                    self._log_pruned = True
+                    cutoff = time.time() - self.LOG_KEEP_DAYS * 86400
+                    for name in os.listdir(folder):
+                        full = os.path.join(folder, name)
+                        if name.startswith("weread-") and os.path.getmtime(full) < cutoff:
+                            try:
+                                os.remove(full)
+                            except OSError:
+                                pass
+                self._log_fp = open(os.path.join(folder, "weread-%s.log" % day), "a", encoding="utf-8")
+                self._log_day = day
+            self._log_fp.write(s)
+            self._log_fp.flush()
+        except Exception:
+            self._log_file_failed = True
 
     def _clear_log(self) -> None:
         self.log.delete("1.0", "end")
@@ -845,7 +961,21 @@ def launch_gui() -> None:
     except Exception as e:
         raise RuntimeError("当前 Python 缺少 Tkinter，无法启动图形界面：%s" % e)
     _set_windows_app_identity()
+    # v4.21：高 DPI 感知必须在创建任何窗口之前设置（以前在窗口建好后才设，150% 缩放下界面发虚）
+    if os.name == "nt":
+        try:
+            import ctypes
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)     # 系统 DPI 感知
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
     root = tk.Tk()
+    try:
+        ui_scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
+    except Exception:
+        ui_scale = 1.0
     _apply_window_icon(root)
     try:
         # 使用 Windows 原生主题（可用时）。
@@ -886,7 +1016,7 @@ def launch_gui() -> None:
         style.configure("TRadiobutton", font=(ui_family, ui_size))
         style.configure("TSpinbox", font=(ui_family, ui_size), padding=2)
         style.configure("TLabelframe.Label", font=(ui_family, ui_size, "bold"))
-        style.configure("Treeview", font=(ui_family, ui_size), rowheight=30)
+        style.configure("Treeview", font=(ui_family, ui_size), rowheight=int(round(30 * ui_scale)))
         style.configure("Treeview.Heading", font=(ui_family, ui_size, "bold"))
         root.option_add("*Font", (ui_family, ui_size))
     except Exception:

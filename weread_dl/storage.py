@@ -428,6 +428,7 @@ class PersistentDownloadQueue:
                 "last_code": row.get("last_code"),
                 "last_error": str(row.get("last_error") or ""),
                 "epub_path": str(row.get("epub_path") or ""),   # v4.18.4：完成后的 EPUB 位置
+                "preset": str(row.get("preset") or ""),         # v4.21：单本输出预设（空 = 跟随全局）
             })
         self.items = normalized
         if changed:
@@ -604,6 +605,17 @@ class PersistentDownloadQueue:
         if removed:
             self.save()
         return removed
+
+    def set_preset(self, book_ids: Iterable[str], preset: str) -> int:
+        ids = {self._book_id(x) for x in book_ids}
+        n = 0
+        for row in self.items:
+            if row.get("book_id") in ids and str(row.get("preset") or "") != preset:
+                row["preset"] = preset
+                n += 1
+        if n:
+            self.save()
+        return n
 
     def snapshot(self, book_ids: Iterable[str]) -> List[Tuple[int, Dict[str, Any]]]:
         """记下这些任务当前的位置和内容（供“撤销剔除”）。"""

@@ -591,5 +591,115 @@ class GuiTest(TempEnvTestCase):
         self.assertEqual(self.app.download_tasks.get("695233").get("epub_path"), self.app.last_epub)
 
 
+    # ── v4.21 体验 ──
+    def test_queue_filter_and_search(self):
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        self.app.download_tasks.mark(self.B, "completed")
+        self.app._refresh_download_queue_ui()
+        tree = self.app.download_queue_tree
+        self.assertEqual(len(tree.get_children("")), 3)
+        self.app.queue_filter_var.set("已完成")
+        self.app._refresh_download_queue_ui()
+        self.assertEqual([self.app.download_queue_item_map[i] for i in tree.get_children("")], [self.B])
+        self.assertIn("显示 1 / 3", self.app.queue_filter_hint_var.get())
+        self.app._clear_queue_filter()
+        self.app.queue_search_var.set(self.C)
+        self.assertEqual([self.app.download_queue_item_map[i] for i in tree.get_children("")], [self.C])
+        self.app.queue_search_var.set("")
+        self.assertEqual(len(tree.get_children("")), 3)
+
+    def test_queue_refresh_is_incremental(self):
+        self.app._enqueue_download_refs([self.A, self.B], source="测试")
+        tree = self.app.download_queue_tree
+        iid_a = "dq_%s" % self.A
+        tree.selection_set(iid_a)
+        self.app._enqueue_download_refs([self.C], source="测试")
+        self.assertTrue(tree.exists(iid_a))
+        self.assertEqual(tree.selection(), (iid_a,))
+        self.assertEqual(list(tree.get_children("")), ["dq_%s" % b for b in (self.A, self.B, self.C)])
+
+    def test_per_book_preset_used_in_batch(self):
+        self.app._enqueue_download_refs(["695233"], source="测试")
+        self.app.download_queue_tree.selection_set("dq_695233")
+        self.app._set_queue_preset("kindle")
+        self.assertEqual(self.app.download_tasks.get("695233")["preset"], "kindle")
+        self.assertEqual(self.app.download_queue_tree.item("dq_695233", "values")[3], "Kindle")
+        self.app._start_persistent_queue()
+        self.pump_until(self.worker_done)
+        self.assertTrue(self.app.last_epub.endswith("测试书 [Kindle].epub"), self.app.last_epub)
+
+    def test_repack_completed_book_without_redownload(self):
+        self.app.keep_workspace_var.set(True)
+        self.app._start_batch(["695233"], source="测试")
+        self.pump_until(self.worker_done)
+        e0 = self.srv.calls["e_0"]
+        self.app.download_tasks.set_preset(["695233"], "epub3")
+        self.assertTrue(self.app._queue_workspace_exists("695233"))
+        self.app._queue_repack("695233")
+        self.pump_until(self.worker_done)
+        self.assertEqual(self.srv.calls["e_0"], e0)
+        self.assertTrue(self.app.last_epub.endswith("测试书 [EPUB3].epub"))
+
+    def test_export_queue(self):
+        from tkinter import filedialog
+        self.app._enqueue_download_refs([self.A, self.B], source="测试")
+        out = os.path.join(self.tmp, "q.txt")
+        self.patch(filedialog, "asksaveasfilename", lambda **k: out)
+        self.app._export_queue()
+        from weread_dl.inputs import _parse_batch_book_refs
+        with open(out, encoding="utf-8-sig") as fp:
+            refs, bad = _parse_batch_book_refs(fp.read())
+        self.assertEqual(refs, [self.A, self.B])
+
+    def test_title_progress_and_reset(self):
+        seen = []
+        orig = self.app._set_title_progress
+        self.app._set_title_progress = lambda p: (seen.append(p), orig(p))
+        self.app._start_batch(["695233"], source="测试")
+        self.pump_until(self.worker_done)
+        self.assertIn("[1/1] ", seen)
+        self.assertTrue(self.root.title().startswith("微信读书"))
+
+    def test_failure_breakdown(self):
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        self.app.download_tasks.mark(self.A, "failed", error="[登录状态失效] x")
+        self.app.download_tasks.mark(self.B, "failed", error="[登录状态失效] y")
+        self.app.download_tasks.mark(self.C, "failed", error="[无阅读权限] z")
+        self.assertEqual(self.app._failure_breakdown([self.A, self.B, self.C]), "登录状态失效 2 本、无阅读权限 1 本")
+
+    def test_log_is_capped_and_written_to_file(self):
+        for i in range(7000):
+            self.app._append_log("第 %d 行\n" % i)
+        lines = int(self.app.log.index("end-1c").split(".")[0])
+        self.assertLessEqual(lines, self.app.LOG_MAX_LINES + 200)
+        self.assertIn("第 6999 行", self.app.log.get("end-3l", "end"))
+        logdir = os.path.join(os.environ["APPDATA"], "WeReadDownloader", "logs")
+        self.assertTrue([f for f in os.listdir(logdir) if f.startswith("weread-")])
+
+    def test_detail_rows_updated_in_place(self):
+        self.app._toggle_download_detail()
+        self.app._reset_download_detail("1", "书")
+        for i in range(1, 6):
+            self.app._update_download_detail_chapter(i, 5, "第%d章" % i, "当前")
+        self.app._update_download_detail_chapter(3, 5, "第3章", "已完成")
+        tree = self.app.download_detail_tree
+        self.assertEqual(len(tree.get_children("")), 5)
+        self.assertEqual(tree.item("ch_00003", "values")[1], "已完成")
+
+    def test_douban_manual_decision_kept_on_rematch(self):
+        rows = [{"rank": 1, "title": "甲", "author": "a", "match_status": "matched", "manual": True,
+                 "weread_book_id": "1"},
+                {"rank": 2, "title": "乙", "author": "b", "match_status": "matched", "weread_book_id": "2"}]
+        base = self.app._douban_base_rows(rows)
+        self.assertEqual(base[0]["weread_book_id"], "1")
+        self.assertNotIn("weread_book_id", base[1])
+
+    def test_downloaded_ids(self):
+        self.app._enqueue_download_refs([self.A, self.B], source="测试")
+        self.app.download_tasks.mark(self.B, "completed")
+        self.assertIn(self.B, self.app._downloaded_book_ids())
+        self.assertNotIn(self.A, self.app._downloaded_book_ids())
+
+
 if __name__ == "__main__":
     unittest.main()
