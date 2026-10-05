@@ -199,7 +199,7 @@ class DoubanMixin:
         }
 
     def _downloaded_book_ids(self) -> set:
-        """已经下载完成过的 bookId（下载队列里“已完成”的 + 下载历史里成功的）。"""
+        """已经下载完成过的 bookId（已下载书库 + 下载队列里“已完成”的 + 下载历史里成功的）。"""
         ids = set(str(r.get("book_id")) for r in self.download_tasks.items if r.get("status") == "completed")
         try:
             for h in self.download_history.items:
@@ -207,6 +207,7 @@ class DoubanMixin:
                     ids.add(str(h.get("book_id") or ""))
         except Exception:
             pass
+        ids |= set(getattr(self, "downloaded_library_ids", set()) or set())   # v4.22：已下载书库
         ids.discard("")
         return ids
 

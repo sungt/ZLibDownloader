@@ -38,6 +38,7 @@ weread_dl/
   sources/web.py      外部网页请求
   ── 本地数据 ──
   storage.py        设置、下载队列、历史、已保存结果、书单快捷入口（%APPDATA%\WeReadDownloader）
+  library.py        已下载书库（downloaded_books.db，SQLite）：成功下载的书永久记录，重复下载时提示
   cookies.py        Cookie 存放位置（用户目录）、旧位置迁移、离线状态、联网登录检查
   cache.py          搜索结果缓存（cache.sqlite3，3 天过期）
   inputs.py         批量链接/剪贴板/序号范围解析

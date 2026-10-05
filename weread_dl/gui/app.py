@@ -21,6 +21,7 @@ from .category_view import CategoryMixin
 from .douban_view import DoubanMixin
 from .input_view import InputMixin
 from .jobs import JobsMixin
+from .library_view import LibraryMixin
 from .platform import fit_geometry, fit_minsize, APP_ICON_ICO, _WindowsTrayIcon, _apply_window_icon, _resource_path, _set_windows_app_identity
 from .queue_view import QueueViewMixin
 from .saved_results_view import SavedResultsMixin
@@ -29,7 +30,7 @@ from .shelf_view import ShelfMixin
 _STOP_POLLING = object()   # 处理器返回它表示停止事件泵（程序退出）
 
 
-class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMixin, BooklistNavMixin, DoubanMixin, CategoryMixin, JobsMixin):
+class WeReadDownloaderApp(QueueViewMixin, LibraryMixin, InputMixin, SavedResultsMixin, ShelfMixin, BooklistNavMixin, DoubanMixin, CategoryMixin, JobsMixin):
     def __init__(self, root) -> None:
         import tkinter as tk
         from tkinter import ttk
@@ -176,6 +177,19 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         # v3.7：统一、可持久化的下载任务队列。所有下载入口最终汇入这里。
         self.download_tasks = PersistentDownloadQueue(_download_queue_path())
         self.download_history = DownloadHistory(_download_history_path())
+        # v4.22：已下载书库（SQLite，永久保存每本下载成功的书；再次下载时提示）
+        self.downloaded_library = None
+        self.downloaded_library_ids: set = set()
+        library_note = ""
+        try:
+            from ..library import DownloadedLibrary
+            self.downloaded_library = DownloadedLibrary()
+            imported = self.downloaded_library.import_legacy(self.download_history.items, self.download_tasks.items)
+            self.downloaded_library_ids = self.downloaded_library.ids()
+            if imported:
+                library_note = "[书库] 已从旧版下载历史/队列导入 %d 本已下载的书。\n" % imported
+        except Exception as exc:
+            library_note = "[书库] 已下载书库无法打开（不影响下载，但不会提示重复下载）：%s\n" % exc
         self.saved_results = SavedResultStore(_saved_results_dir())
         self.booklist_shortcuts = BooklistShortcutStore(_booklist_shortcuts_path())
         self.download_queue_item_map: Dict[str, str] = {}
@@ -192,11 +206,13 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         try:
             legacy_retry = self._load_batch_retry_refs()
             if legacy_retry:
-                self._enqueue_download_refs(legacy_retry, source="旧版失败队列迁移")
+                self._enqueue_download_refs(legacy_retry, source="旧版失败队列迁移", check_downloaded=False)
                 self._save_batch_retry_refs([])
                 self._append_log("[queue] 已自动迁移旧版失败/未完成队列：%d 本。\n" % len(legacy_retry))
         except Exception as e:
             self._append_log("[queue] 旧版失败队列迁移跳过：%s\n" % e)
+        if library_note:
+            self._append_log(library_note)
         self._refresh_download_queue_ui()
 
         # v4.18：Cookie 迁移说明 + 状态行（离线立即显示，联网检查稍后在后台进行）。
@@ -339,6 +355,8 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.list_btn.pack(side="left", padx=(6, 0))
         self.history_btn = ttk.Button(source_actions, text="历史记录", command=self._open_history_window)
         self.history_btn.pack(side="left", padx=(6, 0))
+        self.library_btn = ttk.Button(source_actions, text="已下载书库…", command=self._open_library_window)
+        self.library_btn.pack(side="left", padx=(6, 0))
         self.saved_results_btn = ttk.Button(source_actions, text="已保存结果…", command=self._open_saved_results_window)
         self.saved_results_btn.pack(side="left", padx=(6, 0))
         self.advanced_toggle_btn = ttk.Button(source_actions, text="高级设置 ▸", command=self._toggle_advanced)
@@ -734,6 +752,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
     # v4.21：悬停说明。按控件上的文字/绑定变量找到控件，不必改动各处的布局代码。
     _TOOLTIPS_BY_TEXT = {
         "开始下载": "把输入框里的书加入队列并立即开始下载",
+        "已下载书库…": "每本下载成功的书都永久记录在这里（不受清空历史影响）；再次加入下载时会提示",
         "加入队列": "只加入下载队列，不立即开始",
         "开始队列": "按表格顺序下载所有“待下载”的书",
         "重试失败": "把失败/停止的书重新排进队列，从断点继续",

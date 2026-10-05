@@ -196,7 +196,7 @@ class JobsMixin:
         # 先导入 v2.7-v3.6 的旧失败队列，完成一次向 v3.7 统一队列的迁移。
         legacy = self._load_batch_retry_refs()
         if legacy:
-            self._enqueue_download_refs(legacy, source="旧版失败队列迁移")
+            self._enqueue_download_refs(legacy, source="旧版失败队列迁移", check_downloaded=False)
             self._save_batch_retry_refs([])
 
         refs = self.download_tasks.retry_failed()
@@ -316,6 +316,12 @@ class JobsMixin:
             return
         if not queue_managed:
             self._enqueue_download_refs(refs, source=source, title_map=title_map or {})
+            if getattr(self, "_enqueue_cancelled", False):
+                return
+            skipped = getattr(self, "_enqueue_skipped", set()) or set()
+            refs = [r for r in refs if _norm_book_id(r) not in skipped]
+            if not refs:
+                return
         self.batch_active_refs = set(refs)
         self.batch_excluded_ids.clear()
         self.removed_during_batch_ids.clear()
@@ -422,7 +428,10 @@ class JobsMixin:
                 error_text = ""
                 rate_limited = False
                 try:
-                    code = download_book(config, reporter).code
+                    res = download_book(config, reporter)
+                    code = res.code
+                    if code == 0:
+                        self._record_downloaded(res, config, str((self.download_tasks.get(bid) or {}).get("source") or ""))
                 except SkipCurrentBook:
                     with lock:
                         yielded = (self._jump_interrupt_book == bid)
@@ -634,6 +643,8 @@ class JobsMixin:
         if not list_only:
             self._enqueue_download_refs([book], source=source or "单本输入")
             bid = parse_book_ref(str(book)) or str(book).strip()
+            if getattr(self, "_enqueue_cancelled", False) or bid in (getattr(self, "_enqueue_skipped", set()) or set()):
+                return
             try:
                 self.download_tasks.mark(bid, "running")
                 self._refresh_download_queue_ui()
@@ -756,7 +767,11 @@ class JobsMixin:
         cancelled = False
         error_text = ""
         try:
-            code = download_book(config, _GuiReporter(self.queue), self._job_control()).code
+            res = download_book(config, _GuiReporter(self.queue), self._job_control())
+            code = res.code
+            if code == 0 and not list_only:
+                bid = str(res.book_id or "")
+                self._record_downloaded(res, config, str((self.download_tasks.get(bid) or {}).get("source") or ""))
         except (KeyboardInterrupt, SkipCurrentBook):
             cancelled = True
             self._post_log("\n  ⏸ 已停止。当前断点工作区已保留，可稍后继续。\n")
@@ -771,6 +786,24 @@ class JobsMixin:
         finally:
             self.queue.put(("done", {"code": code, "cancelled": cancelled, "list_only": list_only,
                                      "error": error_text}))
+
+    def _record_downloaded(self, res, config, source: str = "") -> None:
+        """v4.22：下载成功的书记入“已下载书库”（下载线程里调用；失败只记日志）。"""
+        lib = getattr(self, "downloaded_library", None)
+        if lib is None or not getattr(res, "book_id", ""):
+            return
+        try:
+            from ..library import describe
+            paths = list(res.epub_paths or ([res.epub_path] if res.epub_path else []))
+            rec = lib.record(res.book_id, title=res.title, author=res.author, presets=config.preset,
+                             epub_paths=paths, out_dir=config.out_root, source=source)
+            self.downloaded_library_ids.add(str(rec["book_id"]))
+            if int(rec.get("count") or 1) > 1:
+                self._post_log("[书库] 已更新记录：%s\n" % describe(rec))
+            else:
+                self._post_log("[书库] 已记入已下载书库。\n")
+        except Exception as exc:
+            self._post_log("[书库] 记录失败（不影响 EPUB）：%s\n" % exc)
 
     def _stop_job(self) -> None:
         if self.worker and self.worker.is_alive():

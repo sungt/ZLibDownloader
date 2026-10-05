@@ -103,6 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "多个用逗号分隔，如 duokan,kindle（只下载一次，生成多个 EPUB）")
     ap.add_argument("--sigil", action="store_true",
                     help="Sigil 友好：Text/ Images/ Styles/ 目录、生成 SVG 封面页、剔除未引用的图片")
+    ap.add_argument("--skip-downloaded", action="store_true",
+                    help="已下载书库里已有这本书时直接跳过（默认只提示、照常下载）")
     ap.add_argument("--epubcheck", action="store_true", help="打包后调用 epubcheck 校验（需要 Java）")
     ap.add_argument("--epubcheck-path", default="",
                     help="epubcheck.jar（或其所在文件夹、epubcheck 可执行文件）的位置；默认自动查找")
@@ -144,8 +146,33 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     登录/网络等致命错误以 WeReadError 抛出（由 run_cli 打印并转为退出码 1）。
     """
-    config = config_from_argv(list(sys.argv[1:] if argv is None else argv))
-    return download_book(config).code
+    argv = list(sys.argv[1:] if argv is None else argv)
+    config = config_from_argv(argv)
+    lib = None
+    if not config.list_only:
+        # v4.22：已下载书库（与 GUI 共用）。打不开时只提示，不影响下载。
+        try:
+            from .library import DownloadedLibrary, describe
+            from .protocol import parse_book_ref
+            lib = DownloadedLibrary()
+            rec = lib.get(parse_book_ref(str(config.book)) or str(config.book))
+            if rec:
+                print("  ⚠ 这本书此前已经下载过：%s" % describe(rec))
+                if "--skip-downloaded" in argv:
+                    print("  已按 --skip-downloaded 跳过。")
+                    return 0
+        except Exception as exc:
+            print("  [书库] 已下载书库无法打开（不影响下载）：%s" % exc)
+            lib = None
+    result = download_book(config)
+    if lib is not None and result.code == 0 and result.book_id:
+        try:
+            lib.record(result.book_id, title=result.title, author=result.author, presets=config.preset,
+                       epub_paths=result.epub_paths or ([result.epub_path] if result.epub_path else []),
+                       out_dir=config.out_root, source="命令行")
+        except Exception as exc:
+            print("  [书库] 记录失败（不影响 EPUB）：%s" % exc)
+    return result.code
 
 
 def run_cli(argv: List[str]) -> int:

@@ -37,6 +37,8 @@ class GuiTest(TempEnvTestCase):
         self.app.sleep_var.set("0")
         self.app.chapter_sleep_var.set("0")
         self.app.no_renew_var.set(True)
+        # 重复下载提示是模态对话框；默认测试里自动选“仍然下载”，专门的测试再用真实对话框
+        self.app._ask_download_again = lambda hits, total, source="": "all"
 
     def tearDown(self):
         try:
@@ -767,6 +769,69 @@ class GuiTest(TempEnvTestCase):
         self.assertEqual(vals[1][1], "✓ 已下载")
         self.assertIn("downloaded", tree.item(tree.get_children("")[1], "tags"))
         win.destroy()
+
+    # ── v4.22 已下载书库 ──
+    def test_library_records_and_prompts_on_redownload(self):
+        del self.app._ask_download_again              # 用真实对话框
+        self.app._start_batch(["695233"], source="测试书库")
+        self.pump_until(self.worker_done)
+        rec = self.app.downloaded_library.get("695233")
+        self.assertEqual((rec["title"], rec["count"]), ("测试书", 1))
+        self.assertTrue(rec["epub_paths"][0].endswith("测试书.epub"))
+        self.assertIn("695233", self.app.downloaded_library_ids)
+        self.assertIn("695233", self.app._downloaded_book_ids())
+        # 再次加入：弹出提示，选“跳过” → 不进入待下载
+        clicks = []
+
+        def answer(choice):
+            def tick():
+                dlg = getattr(self.app, "_download_again_dialog", None)
+                if dlg is not None and dlg.winfo_exists():
+                    clicks.append(choice)
+                    self.app._download_again_choose(choice)
+                else:
+                    self.root.after(20, tick)
+            self.root.after(20, tick)
+        answer("skip")
+        added = self.app._enqueue_download_refs(["695233", "777"], source="测试再次加入")
+        self.assertEqual(clicks, ["skip"])
+        self.assertEqual(added, ["777"])
+        self.assertEqual(self.app.download_tasks.get("695233")["status"], "completed")
+        # 取消 → 什么都不加
+        answer("cancel")
+        self.assertEqual(self.app._enqueue_download_refs(["695233", "888"], source="测试取消"), [])
+        self.assertIsNone(self.app.download_tasks.get("888"))
+        # 仍然下载 → 已完成的书重新排队，状态带“下过”，下载成功后次数 +1
+        self.app.download_tasks.remove(["777"])
+        answer("all")
+        self.app._start_batch(["695233"], source="测试重下")
+        self.pump_until(self.worker_done)
+        self.assertEqual(self.app.downloaded_library.get("695233")["count"], 2)
+        self.assertIn("已更新记录", self.app.log.get("1.0", "end"))
+        # 队列里“待下载”的已下载书带标记
+        answer("all")
+        self.app._enqueue_download_refs(["695233"], source="测试标记")
+        self.root.update()
+        self.assertIn("下过", self.app.download_queue_tree.item("dq_695233", "values")[0])
+        # 书库窗口：列出、搜索、删除记录
+        self.app._open_library_window()
+        self.root.update()
+        tree = self.app._library_tree
+        self.assertEqual(tree.get_children(""), ("lib_695233",))
+        self.assertEqual(tree.item("lib_695233", "values")[0], "测试书")
+        self.app.downloaded_library.remove(["695233"])
+        self.app.downloaded_library_ids.discard("695233")
+        self.app._library_refresh()
+        self.assertEqual(tree.get_children(""), ())
+        self.app._library_window.destroy()
+
+    def test_library_imports_legacy_history(self):
+        from weread_dl.library import DownloadedLibrary
+        self.app.download_history.add("695233", "旧书", "旧版", "completed", code=0)
+        lib = DownloadedLibrary(os.path.join(self.tmp, "x.db"))
+        self.assertEqual(lib.import_legacy(self.app.download_history.items, []), 1)
+        self.assertEqual(lib.import_legacy(self.app.download_history.items, []), 0)   # 只导入一次
+        self.assertEqual(lib.get("695233")["title"], "旧书")
 
 
 if __name__ == "__main__":

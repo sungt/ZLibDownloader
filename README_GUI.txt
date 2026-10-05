@@ -15,6 +15,7 @@
 - 命令行：python WeReadDownloader_GUI.py <bookId 或 Reader/详情页链接>
     --list 只看目录   --workers 2 并发章节（实验）   --fresh 全部重下   --help 查看全部参数
     --preset kindle|epub3|archive 输出预设   --sigil Sigil 友好目录   --epubcheck 打包后校验
+    --skip-downloaded 已下载书库里有这本书时跳过（默认只提示、照常下载）
 
 
 二、第一次使用：准备 Cookie
@@ -40,6 +41,9 @@
 - 失败原因会显示在下载队列与“历史记录”里（如“无阅读权限：第 17 章起只返回试读片段……”）；
 - 队列里 Delete 键剔除所选（多项会先确认），Ctrl+Z 撤销最近一次剔除；多选后可整块拖动调整顺序；
 - 队列上方可按状态筛选、按书名/bookId 搜索；右键“输出格式…”（或双击“预设”列）可给单本书一次勾选多种格式、导出/导入队列；
+- 已下载书库：每本下载成功的书都永久记录（书名、作者、格式、次数、时间、文件位置）。再次加入下载时
+  弹出提示，可选“跳过已下载的 / 仍然下载 / 取消”；队列里此前下载过的书状态带“·下过”。
+  主界面“已下载书库…”可以搜索、打开文件夹、重新下载、删除记录、导出 CSV；
 - 已完成的书右键“重新打包”：勾选了“保留 .resume 工作区”时只重新打包不重下，可以换个预设再出一版；
 - 双击已完成的书在文件夹里选中 EPUB；批量下载结束时托盘弹出提醒；
 - 断网、被限流或登录失效时会自动停止当前书（断点保留），批量下载遇到限流会暂停 5 分钟再继续；
@@ -91,6 +95,7 @@ Sigil 友好：EPUB 内部用 Text/、Images/、Styles/ 目录；生成 Sigil �
   settings.json               界面设置
   download_queue.json         下载队列（重启后保留）
   download_history.json       下载历史
+  downloaded_books.db         已下载书库（每本下载成功的书都记在这里，不随“清空历史”删除）
   saved_results\              榜单/豆瓣匹配结果
   booklist_shortcuts.json     自定义书单入口
   cache.sqlite3               微信读书搜索缓存（3 天过期，可直接删除）

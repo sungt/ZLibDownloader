@@ -105,6 +105,25 @@ class CliTest(TempEnvTestCase):
         self.assertIn("《测试书》", out)
         self.assertIn("✅ 完成", out)
 
+    def test_cli_library_warns_and_skips(self):
+        from weread_dl.cli import run_cli
+        from weread_dl.library import DownloadedLibrary
+        srv = self.install_server(FakeServer())
+        args = ["695233", "--cookie-file", self.cookie, "--out-root", self.out,
+                "--sleep", "0", "--chapter-sleep", "0", "--no-renew"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cli(args), 0)
+        self.assertEqual(DownloadedLibrary().get("695233")["count"], 1)
+        buf = io.StringIO()
+        calls = srv.calls.get("e_0", 0)
+        with redirect_stdout(buf):
+            self.assertEqual(run_cli(args + ["--skip-downloaded"]), 0)
+        self.assertIn("此前已经下载过", buf.getvalue())
+        self.assertEqual(srv.calls.get("e_0", 0), calls)          # 跳过：没有再请求正文
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cli(args), 0)                     # 默认只提示，照常下载
+        self.assertEqual(DownloadedLibrary().get("695233")["count"], 2)
+
     def test_run_cli_fatal_error_exit_1(self):
         from weread_dl.cli import run_cli
         srv = FakeServer(); srv.missing_psvts = "always"

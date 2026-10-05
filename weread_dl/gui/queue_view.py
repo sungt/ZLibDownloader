@@ -411,7 +411,7 @@ class QueueViewMixin:
                     title_map[bid] = str(row.get("title") or "")
             self._enqueue_download_refs(
                 refs, source="历史记录重新加入", title_map=title_map,
-                reactivate_completed=True)
+                reactivate_completed=True, check_downloaded=False)
             self._append_log("[history] 已从历史记录重新加入 %d 本。\n" % len(refs))
             messagebox.showinfo("已加入", "已重新加入下载队列：%d 本。" % len(refs), parent=win)
 
@@ -463,7 +463,12 @@ class QueueViewMixin:
         if not detail and row.get("last_code") not in (None, 0):
             detail = "code=%s" % row.get("last_code")
         preset = str(row.get("preset") or "")
-        return (self._queue_status_text(str(row.get("status") or "")), title,
+        status = str(row.get("status") or "")
+        status_text = self._queue_status_text(status)
+        if status in ("queued", "failed", "stopped") and str(row.get("book_id") or "") in getattr(
+                self, "downloaded_library_ids", ()):
+            status_text += "·下过"          # v4.22：此前已下载成功过（在已下载书库里）
+        return (status_text, title,
                 str(row.get("book_id") or ""), presets_label(preset) if preset else "",
                 str(row.get("source") or ""), detail)
 
@@ -562,8 +567,12 @@ class QueueViewMixin:
 
     def _enqueue_download_refs(self, refs: List[str], source: str,
                                title_map: Optional[Dict[str, str]] = None,
-                               reactivate_completed: bool = False) -> List[str]:
-        """所有入口统一调用：加入持久队列并去重。"""
+                               reactivate_completed: bool = False,
+                               check_downloaded: bool = True) -> List[str]:
+        """所有入口统一调用：加入持久队列并去重。
+
+        v4.22：其中有已下载书库里的书（且不在待下载/下载中）时先提示：跳过它们 / 仍然下载 / 取消。
+        """
         clean: List[str] = []
         seen = set()
         for ref in refs:
@@ -575,6 +584,28 @@ class QueueViewMixin:
                 continue
             clean.append(str(bid))
             seen.add(str(bid))
+        self._enqueue_skipped = set()          # 供 _start_batch / _start_single_job 判断用户是否跳过
+        self._enqueue_cancelled = False
+        if check_downloaded and clean:
+            active = set(self.download_tasks.refs(("queued", "running")))
+            hits = self._library_hits([x for x in clean if x not in active])
+            if hits:
+                choice = self._ask_download_again(hits, len(clean), source)
+                if choice == "cancel":
+                    self._enqueue_cancelled = True
+                    self._enqueue_skipped = set(hits)
+                    self._append_log("[书库] 已取消加入：其中 %d 本此前下载过。\n" % len(hits))
+                    return []
+                if choice == "skip":
+                    self._enqueue_skipped = set(hits)
+                    clean = [x for x in clean if x not in hits]
+                    self._append_log("[书库] 已跳过 %d 本此前下载过的书。\n" % len(hits))
+                    if not clean:
+                        self._refresh_download_queue_ui()
+                        return []
+                else:
+                    reactivate_completed = True
+                    self._append_log("[书库] %d 本此前下载过，按选择仍然重新下载。\n" % len(hits))
         before = set(self.download_tasks.refs(("queued",)))
         # 用户显式勾选“全部重下”时，允许把已完成项目重新激活；
         # 否则剪贴板重复复制/重复加入不会让已完成书再次下载。
@@ -907,6 +938,13 @@ class QueueViewMixin:
         row = self.download_tasks.get(book_id) or {}
         path = str(row.get("epub_path") or "")
         if path and os.path.isfile(path):
+            return path
+        path = self._library_epub_path(book_id)          # v4.22：书库里记录的成品路径
+        if path:
+            try:
+                self.download_tasks.set_epub_path(book_id, path)
+            except Exception:
+                pass
             return path
         out_dir = self.out_var.get().strip()
         if not out_dir or not os.path.isdir(out_dir):
