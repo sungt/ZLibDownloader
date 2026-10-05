@@ -217,7 +217,11 @@ def chapter_body_quality(chapter: Chapter, body: str) -> Tuple[bool, int, int, s
     # 对极短章节不再强制至少 48 字；v2.4 的硬下限会把 7 字、20 字一类
     # 合法短页误报。长章仍采用约 12% 的保守完整性底线。
     # v4.18.7：底线不超过目录标注字数本身（目录标 1 字时不能要求至少 8 字）。
-    min_visible = min(expected, max(8, min(1000, int(expected * 0.12))))
+    # v4.18.9：极短章再放宽到“目录字数的一半”。目录 wordCount 只是近似值，
+    # 常把标题等也算进去：《帝王总统》“致词”目录标 7 字，正文实为“致亚历山德拉”6 字，
+    # 旧底线 min(7, 8)=7 判为残缺，4 次重试结果都一样，整本书因此失败。
+    # 目录 ≥16 字时 ceil(expected/2) ≥ 8，底线与旧版完全相同，长章不受影响。
+    min_visible = min(expected, max(8, min(1000, int(expected * 0.12))), (expected + 1) // 2)
 
     if visible < min_visible:
         ratio = (visible / expected) if expected else 1.0

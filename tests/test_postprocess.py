@@ -46,6 +46,21 @@ class QualityTest(unittest.TestCase):
         self.assertTrue(self.q(C("9", "题记", words=3), "<p>致友人</p>")[0])
         self.assertFalse(self.q(C("9", "题记", words=3), "<p></p>")[0])
 
+    def test_tiny_dedication_slightly_below_word_count_passes(self):
+        # 《帝王总统》（bookId 3300178669）“致词”：目录标 7 字，正文“致亚历山德拉”6 字（2026-10-05 实测）
+        body = '<h1 title="致词"></h1>\n\n  <p class="content">致亚历山德拉</p>\n'
+        ok, visible, expected, reason = self.q(C("5", "致词", words=7), body)
+        self.assertTrue(ok, reason)
+        self.assertEqual((visible, expected), (6, 7))
+        # 极短章仍不接受空页或远低于一半的内容
+        self.assertFalse(self.q(C("5", "致词", words=7), '<h1 title="致词"></h1><p>致</p>')[0])
+        self.assertFalse(self.q(C("5", "致词", words=7), '<h1 title="致词"></h1>')[0])
+
+    def test_short_chapter_floor_unchanged_from_16_words(self):
+        # ≥16 字的章节底线仍是 8 字（与 v4.18.7 相同），不因极短章放宽而变松
+        self.assertFalse(self.q(C("7", "题记", words=16), "<p>一二三四五六七</p>")[0])
+        self.assertTrue(self.q(C("7", "题记", words=16), "<p>一二三四五六七八</p>")[0])
+
     def test_title_plus_whitespace_rejected(self):
         ok, *_ = self.q(C("2", "第一章 起源", words=3000), "<h1>第一章 起源</h1>" + "<p>\n     \n</p>" * 400)
         self.assertFalse(ok)

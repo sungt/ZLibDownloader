@@ -60,6 +60,19 @@ class DownloadBookTest(TempEnvTestCase):
             self.assertIn("OEBPS/images/p%d.png" % i, names)
         self.assertEqual(page.count("<img"), 3)
 
+    def test_book_with_tiny_dedication_chapter(self):
+        # 回归：《帝王总统》“致词”目录标 7 字、正文 6 字，以前 4 次重试都判残缺，整本失败（v3.2 却能下）
+        chs = default_chapters(3)
+        chs.insert(1, FakeChapter(5, "致词", '<h1 title="致词"></h1>\n\n  <p class="content">致亚历山德拉</p>\n',
+                                  words=7))
+        srv = self.install_server(FakeServer(chapters=chs))
+        result = download_book(self.config())
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.problems, [])
+        self.assertEqual(srv.calls.get("e_0"), 4)  # 每章一次，没有因“疑似残缺”重抓
+        with zipfile.ZipFile(result.epub_path) as z:
+            self.assertIn("致亚历山德拉", z.read("OEBPS/text/chapter-002.xhtml").decode())
+
     def test_list_only(self):
         self.install_server(FakeServer())
         result = download_book(self.config(list_only=True))
