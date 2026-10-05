@@ -38,10 +38,12 @@ def user_cookie_path() -> str:
 
 def _program_dirs() -> List[str]:
     from .storage import _program_dir
-    dirs = []
+    dirs, seen = [], set()
     for d in (_program_dir(), HERE, os.path.dirname(HERE)):
-        d = os.path.normcase(os.path.abspath(d))
-        if d not in dirs:
+        d = os.path.abspath(d)
+        key = os.path.normcase(d)      # 只用于去重；返回值保留原大小写（Windows 上 normcase 会转小写）
+        if key not in seen:
+            seen.add(key)
             dirs.append(d)
     return dirs
 

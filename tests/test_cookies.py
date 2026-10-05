@@ -90,6 +90,21 @@ class CookieTest(TempEnvTestCase):
         self.assertEqual(CK.default_cookie_path(), CK.user_cookie_path())
         self.assertEqual(config_from_argv(["695233"]).cookie_file, CK.user_cookie_path())
 
+    def test_windows_case_insensitive_paths(self):
+        """模拟 Windows：normcase 会把路径转成小写，但返回给界面的路径必须保留原大小写。"""
+        prog = os.path.join(self.tmp, "Program Files", "WeReadDownloader")   # 含大写字母
+        os.makedirs(prog)
+        self.patch(ST, "_program_dir", lambda: prog)
+        self.patch(CK, "HERE", prog)
+        self.patch(os.path, "normcase", lambda p: p.lower())
+        legacy = os.path.join(prog, CK.COOKIE_FILENAME)
+        write_cookie(legacy, 0, 0)
+        self.assertEqual(CK.default_cookie_path(), legacy)
+        self.assertTrue(CK.is_in_program_folder(legacy.upper() if os.name == "nt" else legacy))
+        new, note = CK.migrate_cookie_file(legacy)
+        self.assertEqual(new, CK.user_cookie_path())
+        self.assertTrue(note)
+
     def test_online_check(self):
         srv = FakeServer()
         FakeClient.server = srv
