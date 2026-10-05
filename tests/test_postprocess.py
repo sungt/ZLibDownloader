@@ -28,6 +28,24 @@ class QualityTest(unittest.TestCase):
         ok, *_ = self.q(C("1", "第三章", words=6000), '<h1>第三章</h1><p><img src="../images/b.jpg"/></p>')
         self.assertFalse(ok)
 
+    def test_pure_image_front_matter_passes(self):
+        # 《罪与罚》（bookId 3300197339）“文前”：目录标 1 字，正文只有 5 张图、0 个字（2026-10-05 实测）
+        body = ('<p class="bleed-pic1" data-wr-wenqian="true"><img alt="" src="https://res.weread.qq.com/wrepub/a.png"'
+                ' data-w="720px"/></p>' + ''.join('<div class="qrbodyPic"><img active="true" alt="" '
+                'src="https://res.weread.qq.com/wrepub/p%d.png" style="width:100%%;"/></div>' % i for i in range(4)))
+        ok, visible, expected, reason = self.q(C("55", "文前", words=1), body)
+        self.assertTrue(ok, reason)
+        self.assertEqual(visible, 0)
+
+    def test_footnote_icon_is_not_content_image(self):
+        ok, *_ = self.q(C("9", "第五章", words=150),
+                        '<h1>第五章</h1><img class="qqreader-footnote" src="../images/note.png"/>')
+        self.assertFalse(ok)
+
+    def test_min_visible_never_exceeds_word_count(self):
+        self.assertTrue(self.q(C("9", "题记", words=3), "<p>致友人</p>")[0])
+        self.assertFalse(self.q(C("9", "题记", words=3), "<p></p>")[0])
+
     def test_title_plus_whitespace_rejected(self):
         ok, *_ = self.q(C("2", "第一章 起源", words=3000), "<h1>第一章 起源</h1>" + "<p>\n     \n</p>" * 400)
         self.assertFalse(ok)

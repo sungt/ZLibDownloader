@@ -43,6 +43,23 @@ class DownloadBookTest(TempEnvTestCase):
         # 成功后工作区被清理
         self.assertFalse(os.path.isdir(os.path.join(self.out, ".resume-695233")))
 
+    def test_book_with_pure_image_chapter(self):
+        # 回归：纯图片章（如“文前”）以前每次都被判残缺，导致整本永远不打包
+        chs = default_chapters(3)
+        chs.insert(1, FakeChapter(55, "文前", "".join(
+            '<div class="qrbodyPic"><img alt="" src="https://res.weread.qq.com/wrepub/p%d.png"/></div>' % i
+            for i in range(3)), words=1))
+        self.install_server(FakeServer(chapters=chs))
+        result = download_book(self.config())
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.problems, [])
+        with zipfile.ZipFile(result.epub_path) as z:
+            names = z.namelist()
+            page = z.read("OEBPS/text/chapter-002.xhtml").decode()
+        for i in range(3):
+            self.assertIn("OEBPS/images/p%d.png" % i, names)
+        self.assertEqual(page.count("<img"), 3)
+
     def test_list_only(self):
         self.install_server(FakeServer())
         result = download_book(self.config(list_only=True))

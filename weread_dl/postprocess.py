@@ -157,6 +157,9 @@ def sanitize_book_css(css: str) -> str:
 _BODY_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.I | re.S)
 _BODY_TAG_RE = re.compile(r"<[^>]+>", re.S)
 _BODY_IMG_RE = re.compile(r"<img\b", re.I)
+# 内容图片：排除脚注角标图标（qqreader-footnote / note.png），它们不代表章节有内容。
+_CONTENT_IMG_RE = re.compile(
+    r"<img\b(?![^>]*(?:qqreader-footnote|duokan-footnote|/note\.png))[^>]*>", re.I)
 
 
 def _normalize_visible_text(text: str) -> str:
@@ -198,11 +201,14 @@ def chapter_body_quality(chapter: Chapter, body: str) -> Tuple[bool, int, int, s
     if bool(getattr(chapter, "has_children", False)) and len(residual) <= 48:
         return True, visible, expected, "父级标题页（正文在子节）"
 
-    # 极短且以图片为主的章节允许通过（如扉页、图版页）。
+    # 极短且以图片为主的章节允许通过（如扉页、图版页、“文前”插图页）。
     # v4.16.1：图片计数修复后才真正生效；须放在“只有标题”判断之前，
     # 否则“标题 + 一张图 + 图注”的图版页仍会被误判为残缺。
-    if img_count >= 1 and expected <= 180 and visible >= 4:
-        return True, visible, expected, "短图文章"
+    # v4.18.7：去掉“至少 4 个可见字”的要求——纯图片页（如《罪与罚》文前：
+    # 目录标 1 字、正文 5 张图 0 字）图片本身就是内容；脚注角标不算内容图片。
+    content_imgs = len(_CONTENT_IMG_RE.findall(body or ""))
+    if content_imgs >= 1 and expected <= 180:
+        return True, visible, expected, "短图文章（%d 图）" % content_imgs
 
     # 明显只有章节标题（或标题外只剩少量标点/页码）。
     if expected >= 50 and len(residual) <= 18:
@@ -210,7 +216,8 @@ def chapter_body_quality(chapter: Chapter, body: str) -> Tuple[bool, int, int, s
 
     # 对极短章节不再强制至少 48 字；v2.4 的硬下限会把 7 字、20 字一类
     # 合法短页误报。长章仍采用约 12% 的保守完整性底线。
-    min_visible = max(8, min(1000, int(expected * 0.12)))
+    # v4.18.7：底线不超过目录标注字数本身（目录标 1 字时不能要求至少 8 字）。
+    min_visible = min(expected, max(8, min(1000, int(expected * 0.12))))
 
     if visible < min_visible:
         ratio = (visible / expected) if expected else 1.0
