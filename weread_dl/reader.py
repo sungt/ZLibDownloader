@@ -7,7 +7,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from .config import ROOT
 from .errors import ApiError, AuthError, ChapterError, LockedChapterError, ParseError
@@ -31,8 +31,9 @@ class ReaderState:
     psvts: str
     pclts: str
     token: str
-    # v4.17.1：登录状态与书籍权限信息（用于诊断“只能拿到试读片段”）
-    logged_in: Optional[bool] = None          # None = 页面没有 user 信息，无法判断
+    # 书籍权限信息（用于诊断“只能拿到试读片段”）。
+    # 注意：登录状态不能从 Reader 页面的 user 字段判断（已登录用户该字段也可能为空），
+    # 一律用 cookies.api_login_state() 调用需登录的接口确认。
     book_flags: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -64,11 +65,6 @@ def read_reader_state(reader_html: str) -> ReaderState:
     psvts = reader.get("psvts") or ""
     if not psvts:
         raise AuthError("缺少 reader.psvts（可能需要重新登录或账号无阅读权限）")
-    user = state.get("user")
-    logged_in: Optional[bool] = None
-    if isinstance(user, dict) and ("skey" in user or "name" in user):
-        # 游客访问时 user.skey / user.name 为空字符串；已登录时有值。
-        logged_in = bool(user.get("skey") or user.get("name"))
     flags = {k: book_info.get(k) for k in ("paid", "free", "soldout", "maxFreeChapter", "payType", "price")
              if k in book_info}
     return ReaderState(
@@ -79,7 +75,6 @@ def read_reader_state(reader_html: str) -> ReaderState:
         psvts=psvts,
         pclts=reader.get("pclts") or "",
         token=reader.get("token") or "",
-        logged_in=logged_in,
         book_flags=flags,
     )
 

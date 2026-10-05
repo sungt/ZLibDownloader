@@ -27,7 +27,7 @@ from .assets import _load_note_icon, download_chapter_assets, download_remote_im
 from .client import WeReadClient
 from .config import DEFAULT_OUT_ROOT
 from .control import AnyEvent, JobControl, check_cancel, interruptible_sleep
-from .cookies import default_cookie_path, log_cookie_status
+from .cookies import api_login_state, default_cookie_path, log_cookie_status
 from .cover import _image_dimensions, normalize_cover_url, select_cover_data
 from .epub import build_epub, choose_epub_output_path
 from .errors import EpubBuildError, LockedChapterError, ParseError, PermissionDeniedError, WeReadError
@@ -133,7 +133,8 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     state = open_reader_state(client, first_reader_url)
     book_id = book_id or state.book_id
     log.info("  《%s》 %s (bookId=%s)" % (state.book_title, state.author, book_id))
-    _log_access_preflight(state)
+    login = api_login_state(client)
+    _log_access_preflight(state, login)
 
     # ── 目录 ──
     record, chapters = fetch_catalog(client, book_id, first_reader_url)
@@ -149,7 +150,7 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     reporter.book_meta(BookMeta(book_id=book_id, title=title, author=author,
                                 chapter_count=len(chapters), word_count=total_words))
     result = DownloadResult(code=0, book_id=book_id, title=title, author=author, chapters=chapters,
-                            logged_in=state.logged_in)
+                            logged_in=login.logged_in)
 
     if config.list_only:
         for i, c in enumerate(chapters, 1):
@@ -231,7 +232,7 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     # ── 无阅读权限：明确说明原因（已下载的可读章节保留在断点工作区）──
     if result.locked_chapters:
         result.locked_chapters.sort()
-        raise PermissionDeniedError(_locked_message(state, result, len(chapters)))
+        raise PermissionDeniedError(_locked_message(state, result, len(chapters)))  # 用 result.logged_in
 
     # ── 有失败章不打包残缺 EPUB ──
     if result.failed_chapters:
@@ -319,13 +320,15 @@ def _renew_detail(client: WeReadClient) -> str:
     return "errCode=%s%s" % (code, (" " + str(msg)[:60]) if msg else "")
 
 
-def _log_access_preflight(state) -> None:
+def _log_access_preflight(state, login) -> None:
     """打开 Reader 后立刻说明登录状态与本书权限，失败时用户一眼能看出原因。"""
-    if state.logged_in is True:
-        log.info("  [cookie] 登录状态：已登录")
-    elif state.logged_in is False:
-        log.info("  [cookie] ⚠ 登录状态：未登录（游客）——Cookie 已失效且续期未成功。"
-                 "免费书可正常下载；付费/会员书只能拿到试读章节。请重新导出 Cookie。")
+    if login.logged_in is True:
+        log.info("  [cookie] 登录状态：%s" % login.detail)
+    elif login.logged_in is False:
+        log.info("  [cookie] ⚠ 登录状态：%s——Cookie 已失效且续期未成功。"
+                 "免费书可正常下载；付费/会员书只能拿到试读章节。请重新导出 Cookie。" % login.detail)
+    else:
+        log.info("  [cookie] 登录状态：%s" % login.detail)
     flags = state.book_flags or {}
     if flags.get("soldout") == 1 and not flags.get("paid"):
         log.info("  [book] ⚠ 本书已下架：未曾购买过的账号无法阅读试读以外的章节")
@@ -340,7 +343,7 @@ def _locked_message(state, result: "DownloadResult", total: int) -> str:
     have = result.downloaded + result.cached
     head = "第 %d 章起共 %d 章只返回试读片段（已保存可读的 %d 章，可断点续传）。" % (first_gi, n_locked, have)
     flags = state.book_flags or {}
-    if state.logged_in is False:
+    if result.logged_in is False:
         return head + ("原因：当前 Cookie 未登录（游客身份），自动续期也未成功。"
                        "请在浏览器登录 weread.qq.com 后重新导出 Cookie，或在程序里“粘贴 Cookie”更新，然后重试。")
     if flags.get("soldout") == 1 and not flags.get("paid"):

@@ -105,7 +105,9 @@ class FakeServer:
         reader = {"bookInfo": info}
         if not (self.missing_psvts == "always" or (self.missing_psvts == "once" and n == 1)):
             reader["psvts"] = "PSVTS"
-        user = {"skey": "SKEY" if self.logged_in else "", "name": "读者" if self.logged_in else "", "avatar": "", "gender": 0}
+        # 真实情况：无论是否登录，Reader/书架页面里的 user 字段都可能为空（2026-10 用户实测），
+        # 登录状态只能靠需登录的接口判断。这里固定为空，防止代码重新依赖它。
+        user = {"skey": "", "name": "", "avatar": "", "gender": 0}
         return "<script>window.__INITIAL_STATE__=%s;(function(){})</script>" % json.dumps({"user": user, "reader": reader})
 
     def chapter_infos(self) -> dict:
@@ -154,6 +156,7 @@ class FakeClient:
 
     def __init__(self, cookie_file=None, cookie_string=None, save_cookies=None) -> None:
         self.srv = FakeClient.server
+        self.cookie_jar = []
 
     def renew(self, *a, **k) -> bool:
         self.srv._count("renew")
@@ -180,6 +183,12 @@ class FakeClient:
         from weread_dl.control import check_cancel
         check_cancel()
         tail = url.rsplit("/", 1)[-1]
+        if "/web/user?" in url or "/web/book/getProgress?" in url:
+            self.srv._count("login_probe")
+            if self.srv.logged_in:
+                return json.dumps({"userVid": 12345880, "name": "读者"} if "/web/user?" in url
+                                  else {"bookId": "695233", "book": {}}).encode()
+            return json.dumps({"errCode": -2010, "errMsg": "用户不存在"}).encode()
         if tail in ("e_0", "e_1", "e_2", "e_3"):
             return self.srv.shard(tail, data or {})
         if tail.endswith((".png", ".jpg")):

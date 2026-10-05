@@ -116,6 +116,23 @@ class CookieTest(TempEnvTestCase):
         srv.renew_logs_in = True
         self.assertTrue(CK.check_login_online("", client=FakeClient()).logged_in)
 
+    def test_logged_in_even_when_page_user_field_empty(self):
+        """回归：用户 Cookie 有效、续期成功，但页面 user 字段为空——旧版误判为“游客”。"""
+        srv = FakeServer()
+        FakeClient.server = srv
+        res = CK.check_login_online("", client=FakeClient())
+        self.assertIs(res.logged_in, True)
+        self.assertNotIn("游客", res.detail)
+
+    def test_unknown_errcode_is_not_reported_as_guest(self):
+        class OddClient(FakeClient):
+            def request(self, url, **kw):
+                return b'{"errCode": -9999, "errMsg": "other"}'
+        FakeClient.server = FakeServer()
+        res = CK.api_login_state(OddClient())
+        self.assertIsNone(res.logged_in)
+        self.assertIn("无法确认", res.detail)
+
     def test_downloader_logs_cookie_status(self):
         self.install_server(FakeServer())
         write_cookie(self.cookie, int(time.time()) - 60, int(time.time()) + 86400)

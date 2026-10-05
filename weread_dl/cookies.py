@@ -7,13 +7,14 @@
 两种检查：
 - inspect_cookie_file()：离线读取文件，判断账号（只显示 vid 尾号）、登录令牌 wr_skey 与
   续期令牌 wr_rt 的过期时间。不联网、不输出任何 Cookie 值。
-- check_login_online()：续期一次后打开一个轻量页面，读取页面里的 user.skey/name 判断
-  服务器是否把当前 Cookie 当作“已登录”。
+- check_login_online()：续期一次后调用需登录的接口（/web/user、getProgress），
+  由服务器判断当前 Cookie 是否已登录（游客返回 errCode -2010）。
 """
 
 from __future__ import annotations
 
 import http.cookiejar
+import json
 import os
 import shutil
 import time
@@ -25,8 +26,6 @@ from .config import HERE, ROOT
 from .logs import log
 
 COOKIE_FILENAME = "weread.qq.com_cookies.txt"
-# 联网检查用的页面：书架页很小（约 12 KB）且带 user 信息；失败时退回一本固定书的 Reader 页。
-LOGIN_PROBE_URLS = (ROOT + "/web/shelf", ROOT + "/web/reader/ce032b305a9bc1ce0b0dd2a")
 
 
 # ── 位置 ───────────────────────────────────────────────────────────────
@@ -199,10 +198,50 @@ class LoginCheck:
     renewed: Optional[bool] = None
 
 
+# 需登录才能调用的轻量接口：游客/登录失效时返回 errCode -2010“用户不存在”或 -2012“登录超时”，
+# 已登录时正常返回数据（/web/user 还带昵称）。2026-10 实测。
+LOGIN_ERRCODES = {-2010, -2012}
+LOGIN_PROBE_BOOK_ID = "695233"
+
+
+def api_login_state(client) -> LoginCheck:
+    """用服务器自己的判断确认是否已登录（不依赖页面里的 user 字段）。"""
+    vid = ""
+    for c in getattr(client, "cookie_jar", None) or []:
+        if getattr(c, "name", "") == "wr_vid" and getattr(c, "value", ""):
+            vid = c.value
+    probes = []
+    if vid:
+        probes.append(ROOT + "/web/user?userVid=" + urllib.parse.quote(vid))
+    probes.append(ROOT + "/web/book/getProgress?bookId=" + LOGIN_PROBE_BOOK_ID)
+    last = ""
+    for url in probes:
+        try:
+            data = json.loads(client.request(url, referer=ROOT + "/").decode("utf-8", "replace"))
+        except Exception as exc:
+            last = str(exc)[:80]
+            continue
+        if not isinstance(data, dict):
+            last = "返回格式异常"
+            continue
+        code = data.get("errCode", data.get("errcode"))
+        if code in (None, 0, "0"):
+            name = str(data.get("name") or "")
+            return LoginCheck(True, "已登录" + ("：%s" % name if name else ""), name)
+        try:
+            code = int(code)
+        except (TypeError, ValueError):
+            pass
+        msg = str(data.get("errMsg") or data.get("errmsg") or "")
+        if code in LOGIN_ERRCODES:
+            return LoginCheck(False, "未登录（服务器返回 errCode=%s %s）" % (code, msg))
+        last = "errCode=%s %s" % (code, msg)
+    return LoginCheck(None, "无法确认登录状态：%s" % (last or "网络错误"))
+
+
 def check_login_online(path: str, client=None) -> LoginCheck:
-    """续期一次，再打开轻量页面读取 user.skey/name。不下载任何书籍内容。"""
+    """续期一次，再调用需登录的接口确认登录状态。不下载任何书籍内容。"""
     from .client import WeReadClient
-    from .reader import extract_initial_state
     if client is None:
         if not path or not os.path.isfile(path):
             return LoginCheck(None, "未找到 Cookie 文件")
@@ -215,27 +254,15 @@ def check_login_online(path: str, client=None) -> LoginCheck:
             info = getattr(client, "last_renew_result", None) or {}
             code = info.get("errCode", info.get("errcode"))
             if code is not None:
-                renew_note = "（续期未成功：errCode=%s）" % code
+                renew_note = "；续期未成功 errCode=%s" % code
     except Exception as exc:
         renewed = False
-        renew_note = "（续期出错：%s）" % str(exc)[:60]
-    last_err = ""
-    for url in LOGIN_PROBE_URLS:
-        try:
-            state = extract_initial_state(client.get_text(url, referer=ROOT + "/"))
-        except Exception as exc:
-            last_err = str(exc)[:80]
-            continue
-        user = state.get("user") if isinstance(state, dict) else None
-        if not isinstance(user, dict) or not ("skey" in user or "name" in user):
-            last_err = "页面没有 user 信息"
-            continue
-        nickname = str(user.get("name") or "")
-        if user.get("skey") or nickname:
-            return LoginCheck(True, "已登录" + ("：%s" % nickname if nickname else ""), nickname, renewed)
-        return LoginCheck(False, "未登录（服务器视为游客）%s——请重新导出或粘贴 Cookie" % renew_note,
-                          "", renewed)
-    return LoginCheck(None, "无法确认登录状态：%s" % (last_err or "网络错误"), "", renewed)
+        renew_note = "；续期出错：%s" % str(exc)[:60]
+    res = api_login_state(client)
+    res.renewed = renewed
+    if res.logged_in is False:
+        res.detail += renew_note + "——请重新导出或粘贴 Cookie"
+    return res
 
 
 def log_cookie_status(path: str) -> CookieStatus:
