@@ -160,14 +160,36 @@ class LibraryMixin:
                 ("fmt", "格式", 120), ("count", "次数", 50), ("first", "首次下载", 130),
                 ("last", "最近下载", 130), ("file", "文件", 70))
         tree = ttk.Treeview(frm, columns=[c[0] for c in cols], show="headings", selectmode="extended")
+        # 时间、次数等列按实际字体量宽度（Windows 高 DPI 下固定像素会把“2026-10-05 07:15”截掉）
+        try:
+            import tkinter.font as tkfont
+            f = tkfont.nametofont("TkDefaultFont")
+            pad = f.measure("00")
+            fixed = {"first": f.measure("2026-10-05 22:30") + pad, "last": f.measure("2026-10-05 22:30") + pad,
+                     "bookid": f.measure("3300000000000") + pad, "count": f.measure("次数") + pad,
+                     "file": f.measure("文件") + pad, "fmt": f.measure("多看+Kindle") + pad}
+            cols = tuple((k, l, max(w, fixed.get(k, 0))) for k, l, w in cols)
+        except Exception:
+            pass
         for key, label, width in cols:
             tree.heading(key, text=label)
-            tree.column(key, width=width, minwidth=40, stretch=(key in ("title", "author")),
+            tree.column(key, width=width, minwidth=(width if key in ("first", "last", "count", "file") else 40),
+                        stretch=(key in ("title", "author")),
                         anchor=("center" if key in ("count", "file") else "w"))
         sb = ttk.Scrollbar(frm, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
+        xsb = ttk.Scrollbar(frm, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=sb.set, xscrollcommand=xsb.set)
         tree.grid(row=1, column=0, sticky="nsew")
         sb.grid(row=1, column=1, sticky="ns")
+        xsb.grid(row=2, column=0, sticky="ew")       # 窗口窄于各列总宽时可横向滚动
+        # 打开时尽量把窗口放宽到能完整显示所有列（不超过屏幕）
+        try:
+            need = sum(w for _k, _l, w in cols) + 80
+            win.update_idletasks()
+            if need > win.winfo_width():
+                win.geometry("%dx%d" % (min(need, win.winfo_screenwidth() - 40), win.winfo_height()))
+        except Exception:
+            pass
         recs: Dict[str, Dict[str, Any]] = {}
         self._library_tree = tree
 
@@ -260,10 +282,11 @@ class LibraryMixin:
                 return
             self._append_log("[书库] 已导出：%s\n" % path)
 
+        # 说明文字单独一行：和按钮挤在一行时，窄窗口/高 DPI 下按钮会被压缩、文字显示不全
+        ttk.Label(frm, text="每本下载成功的书都记在这里，不受“清空历史/清空队列”影响；再次加入下载时会提示。",
+                  foreground="#555").grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
         tools = ttk.Frame(frm)
-        tools.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Label(tools, text="每本下载成功的书都记在这里，不受“清空历史/清空队列”影响；再次加入下载时会提示。",
-                  foreground="#555").pack(side="left")
+        tools.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(tools, text="关闭", command=win.destroy).pack(side="right")
         ttk.Button(tools, text="导出 CSV…", command=export_csv).pack(side="right", padx=(0, 6))
         ttk.Button(tools, text="删除记录", command=remove).pack(side="right", padx=(0, 6))
