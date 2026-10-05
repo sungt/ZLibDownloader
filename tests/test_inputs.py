@@ -25,6 +25,15 @@ class ClipboardLinkTest(unittest.TestCase):
         self.assertEqual(self.ids(url), ["3300124019"])
         self.assertEqual(parse_book_ref(url), "3300124019")
 
+    def test_real_app_share_link_from_wechat_browser(self):
+        # 微信读书 App 分享 → 微信内置浏览器复制得到的真实链接（2026-10-05 用户提供）
+        # 《爱，鸡尾酒与生化危机》；senderVid / wvid 是分享者账号，不能被误当成书号
+        url = ("https://weread.qq.com/book-detail?type=1&senderVid=6656880&v=71032a60813ab91feg018273"
+               "&wtheme=white&wfrom=app&wvid=6656880&scene=bottomSheetShare")
+        self.assertEqual(self.ids(url), ["3300111348"])
+        self.assertEqual(weread_e("3300111348"), "71032a60813ab91feg018273")
+        self.assertEqual(self.ids("https://weread.qq.com/book-detail?type=1&wvid=6656880"), [])
+
     def test_links_inside_chinese_text_dedup(self):
         text = "推荐 %s，还有 %s。再贴一次 %s" % (DETAIL, READER, DETAIL)
         self.assertEqual(self.ids(text), ["3300124019", "695233"])

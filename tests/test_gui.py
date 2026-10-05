@@ -174,6 +174,11 @@ class GuiTest(TempEnvTestCase):
         self.copy("https://weread.qq.com/web/bookDetail/e2c320d0813ab96f1g0190a8")
         self.poll()
         self.assertEqual(self.queued_ids(), ["3300124019"])
+        # App 分享链接（微信内置浏览器复制）
+        self.copy("https://weread.qq.com/book-detail?type=1&senderVid=6656880&v=71032a60813ab91feg018273"
+                  "&wtheme=white&wfrom=app&wvid=6656880&scene=bottomSheetShare")
+        self.poll()
+        self.assertEqual(self.queued_ids(), ["3300111348", "3300124019"])
 
     def test_clipboard_ignores_content_present_at_startup(self):
         from weread_dl.gui.app import WeReadDownloaderApp

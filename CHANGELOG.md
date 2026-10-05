@@ -13,7 +13,9 @@
 ### 修正
 - 剪贴板探测同时识别阅读页、书籍详情页 `/web/bookDetail/…` 与 App 分享链接 `book-detail?…&v=…`；
   夹在中文文字里的多个链接按 bookId 去重后依次加入。
-- 新增 tests/test_inputs.py 与 1 个 GUI 测试，共 99 个。
+- 已用真实 App 分享链接验证（微信内置浏览器复制，`book-detail?type=1&senderVid=…&v=…&wvid=…`）：
+  取 `v=` 参数解析书号，senderVid / wvid（分享者账号）不会被误认。
+- 新增 tests/test_inputs.py 与 GUI 测试，共 100 个。
 
 ## v4.18.2 — 剪贴板探测只处理“开启之后”的复制
 
