@@ -457,14 +457,14 @@ class QueueViewMixin:
         self._refresh_download_queue_ui()
 
     def _queue_row_values(self, row) -> tuple:
-        from ..presets import preset_label
+        from ..presets import presets_label
         title = str(row.get("title") or "") or "（尚未读取书名）"
         detail = str(row.get("last_error") or "")
         if not detail and row.get("last_code") not in (None, 0):
             detail = "code=%s" % row.get("last_code")
         preset = str(row.get("preset") or "")
         return (self._queue_status_text(str(row.get("status") or "")), title,
-                str(row.get("book_id") or ""), preset_label(preset) if preset else "",
+                str(row.get("book_id") or ""), presets_label(preset) if preset else "",
                 str(row.get("source") or ""), detail)
 
     def _rebuild_queue_rows(self, tree) -> None:
@@ -757,19 +757,34 @@ class QueueViewMixin:
                 state="disabled" if running else "normal")
         if n:
             # v4.21：单本输出预设（覆盖“下载环境”里的全局预设）
-            from ..presets import preset_choices
+            # v4.21.1：可以复选多种格式——下载一次，同时打包出多个 EPUB
+            from ..presets import parse_presets, preset_choices
             sub = self.tk.Menu(menu, tearoff=0)
             current = str(row.get("preset") or "")
+            chosen = parse_presets(current) if current else []
             sub.add_command(label=("● " if not current else "   ") + "跟随全局设置",
                             command=lambda: self._set_queue_preset(""))
+            sub.add_separator()
+            self._preset_menu_vars = {}
             for key, label in preset_choices():
-                sub.add_command(label=("● " if current == key else "   ") + label,
-                                command=lambda k=key: self._set_queue_preset(k))
+                var = self.tk.BooleanVar(value=key in chosen)
+                self._preset_menu_vars[key] = var
+                sub.add_checkbutton(label=label, variable=var,
+                                    command=lambda k=key: self._toggle_queue_preset(k))
+            sub.add_separator()
+            sub.add_command(label="（可同时勾选多种格式，一次下载生成多个 EPUB）", state="disabled")
             menu.add_separator()
             menu.add_cascade(label="输出预设（%s）" % ("%d 本" % n if n > 1 else "本书"), menu=sub)
         menu.add_separator()
         menu.add_command(label="导出队列为文本…", command=self._export_queue)
         menu.add_command(label="从文本导入到队列…", command=self._open_batch_dialog)
+
+    def _toggle_queue_preset(self, key: str) -> None:
+        """勾选/取消某种格式；全部取消时回到“跟随全局设置”。"""
+        from ..presets import preset_choices
+        vars_ = getattr(self, "_preset_menu_vars", {}) or {}
+        keys = [k for k, _label in preset_choices() if k in vars_ and vars_[k].get()]
+        self._set_queue_preset(",".join(keys))
 
     def _set_queue_preset(self, preset: str) -> None:
         ids = self._selected_queue_book_ids()
@@ -777,8 +792,8 @@ class QueueViewMixin:
             return
         changed = self.download_tasks.set_preset(ids, preset)
         if changed:
-            from ..presets import preset_label
-            self._append_log("[queue] %d 本改用输出预设：%s\n" % (changed, preset_label(preset) if preset else "跟随全局"))
+            from ..presets import presets_label
+            self._append_log("[queue] %d 本改用输出预设：%s\n" % (changed, presets_label(preset) if preset else "跟随全局"))
             # 正在运行的批次：待下载清单里已生成的配置作废，按新预设重建
             with self._batch_lock:
                 self._batch_pending = [(b, c) for b, c in self._batch_pending if b not in set(ids)]

@@ -430,3 +430,17 @@ class RealEpubcheckTest(TempEnvTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultiPresetDownloadTest(TempEnvTestCase):
+    """v4.21.1：一本书同时出多种格式，只下载一次。"""
+
+    def test_two_presets_one_download(self):
+        srv = self.install_server(rich_server())
+        r = download_book(self.config(preset="duokan,kindle"))
+        self.assertEqual(r.code, 0)
+        self.assertEqual([os.path.basename(p) for p in r.epub_paths], ["测试书.epub", "测试书 [Kindle].epub"])
+        self.assertEqual(srv.calls["e_0"], 5)
+        self.assertIn('class="duokan-footnote"', read(r.epub_paths[0], "OEBPS/text/chapter-003.xhtml"))
+        self.assertIn('<aside class="footnote"', read(r.epub_paths[1], "OEBPS/text/chapter-003.xhtml"))
+        self.assertFalse(os.path.isdir(os.path.join(self.out, ".resume-695233")))   # 全部打完才清理

@@ -319,10 +319,13 @@ class CategoryMixin:
         ttk.Label(frm, text=page_url).grid(row=1,column=0,sticky="w",pady=(2,8))
 
         box=ttk.Frame(frm); box.grid(row=2,column=0,sticky="nsew"); box.columnconfigure(0,weight=1); box.rowconfigure(0,weight=1)
-        cols=("rank","title","author","bookid","url")
+        cols=("rank","done","title","author","bookid","url")
         tree=ttk.Treeview(box,columns=cols,show="headings",selectmode="extended")
-        for c,l in (("rank","序号"),("title","书名"),("author","作者"),("bookid","bookId"),("url","Reader 地址")): tree.heading(c,text=l)
-        tree.column("rank",width=60,stretch=False,anchor="center"); tree.column("title",width=390); tree.column("author",width=190)
+        for c,l in (("rank","序号"),("done","下载"),("title","书名"),("author","作者"),("bookid","bookId"),("url","Reader 地址")): tree.heading(c,text=l)
+        tree.column("rank",width=60,stretch=False,anchor="center"); tree.column("done",width=70,stretch=False,anchor="center")
+        tree.column("title",width=390); tree.column("author",width=190)
+        tree.tag_configure("downloaded", foreground="#888888")
+        downloaded = self._downloaded_book_ids()     # v4.21.1：已下载过的书标“已下载”并置灰
         tree.column("bookid",width=125,stretch=False); tree.column("url",width=300)
         vsb=ttk.Scrollbar(box,orient="vertical",command=tree.yview); hsb=ttk.Scrollbar(box,orient="horizontal",command=tree.xview)
         tree.configure(yscrollcommand=vsb.set,xscrollcommand=hsb.set); tree.grid(row=0,column=0,sticky="nsew"); vsb.grid(row=0,column=1,sticky="ns"); hsb.grid(row=1,column=0,sticky="ew")
@@ -330,10 +333,19 @@ class CategoryMixin:
         for idx,book in enumerate(books,1):
             iid="wr_%05d"%idx; iid_to_index[iid]=idx
             rank_value = str(book.get("rank") or idx)
-            tree.insert("","end",iid=iid,values=(rank_value,book.get("title",""),book.get("author",""),book.get("book_id",""),book.get("reader_url","")))
+            done = str(book.get("book_id") or "") in downloaded
+            tree.insert("","end",iid=iid,values=(rank_value,"✓ 已下载" if done else "",book.get("title",""),book.get("author",""),book.get("book_id",""),book.get("reader_url","")),
+                        tags=("downloaded",) if done else ())
+        done_total = sum(1 for b in books if str(b.get("book_id") or "") in downloaded)
 
-        status_var=tk.StringVar(value="已选择 0 / %d 本"%len(books)); action_var=tk.StringVar(value="可在当前窗口多次选择并追加到统一下载队列。")
-        def update_status(_e=None): status_var.set("已选择 %d / %d 本"%(len(tree.selection()),len(books)))
+        status_var=tk.StringVar(); action_var=tk.StringVar(value="可在当前窗口多次选择并追加到统一下载队列。")
+        def update_status(_e=None):
+            sel=[iid_to_index[i] for i in tree.selection() if i in iid_to_index]
+            sel_done=sum(1 for i in sel if str(books[i-1].get("book_id") or "") in downloaded)
+            status_var.set("已选择 %d / %d 本%s%s" % (len(sel), len(books),
+                           "｜其中已下载过 %d 本" % sel_done if sel_done else "",
+                           "｜本榜已下载过 %d 本" % done_total if done_total else ""))
+        update_status()
         tree.bind("<<TreeviewSelect>>",update_status)
         def ctrl_a(_e=None):
             tree.selection_set(tree.get_children("")); update_status(); return "break"

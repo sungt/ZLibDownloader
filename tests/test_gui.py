@@ -701,5 +701,54 @@ class GuiTest(TempEnvTestCase):
         self.assertNotIn(self.A, self.app._downloaded_book_ids())
 
 
+    # ── v4.21.1 ──
+    def test_multi_preset_toggle_and_download(self):
+        self.app._enqueue_download_refs(["695233"], source="测试")
+        tree = self.app.download_queue_tree
+        tree.selection_set("dq_695233")
+        self.app._queue_menu_anchor = "695233"
+        self.app._build_queue_context_menu()
+        self.app._preset_menu_vars["duokan"].set(True)
+        self.app._toggle_queue_preset("duokan")
+        self.app._preset_menu_vars["kindle"].set(True)
+        self.app._toggle_queue_preset("kindle")
+        self.assertEqual(self.app.download_tasks.get("695233")["preset"], "duokan,kindle")
+        self.assertEqual(tree.item("dq_695233", "values")[3], "多看+Kindle")
+        self.app._start_persistent_queue()
+        self.pump_until(self.worker_done)
+        names = sorted(f for f in os.listdir(self.out) if f.endswith(".epub"))
+        self.assertEqual(names, ["测试书 [Kindle].epub", "测试书.epub"])
+        self.assertEqual(self.srv.calls["e_0"], 5)               # 只下载一次
+        # 全部取消 → 跟随全局
+        self.app._build_queue_context_menu()
+        for v in self.app._preset_menu_vars.values():
+            v.set(False)
+        self.app._toggle_queue_preset("kindle")
+        self.assertEqual(self.app.download_tasks.get("695233")["preset"], "")
+
+    def test_category_window_marks_downloaded(self):
+        self.app._enqueue_download_refs([self.A, self.B], source="测试")
+        self.app.download_tasks.mark(self.B, "completed")
+        books = [{"rank": 1, "title": "甲", "author": "a", "book_id": self.A, "reader_url": ""},
+                 {"rank": 2, "title": "乙", "author": "b", "book_id": self.B, "reader_url": ""}]
+        self.app._show_category_selector("https://weread.qq.com/web/category/rising", "测试榜", books, {})
+        win = self.app._category_selector_window
+        self.root.update()
+        trees = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                if c.winfo_class() == "Treeview" and "done" in c.cget("columns"):
+                    trees.append(c)
+                walk(c)
+        walk(win)
+        tree = trees[0]
+        vals = [tree.item(i, "values") for i in tree.get_children("")]
+        self.assertEqual(vals[0][1], "")
+        self.assertEqual(vals[1][1], "✓ 已下载")
+        self.assertIn("downloaded", tree.item(tree.get_children("")[1], "tags"))
+        win.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

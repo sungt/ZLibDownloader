@@ -51,6 +51,29 @@ def normalize_preset(value: str) -> str:
     return DEFAULT_PRESET
 
 
+def parse_presets(value) -> List[str]:
+    """“多看,Kindle” / ["duokan","kindle"] → ["duokan","kindle"]（去重保序；空则默认多看）。"""
+    items = value if isinstance(value, (list, tuple)) else str(value or "").replace("，", ",").split(",")
+    out: List[str] = []
+    for item in items:
+        if str(item).strip():
+            key = normalize_preset(str(item))
+            if key not in out:
+                out.append(key)
+    return out or [DEFAULT_PRESET]
+
+
+def join_presets(keys) -> str:
+    return ",".join(parse_presets(keys)) if keys else ""
+
+
+def presets_label(value) -> str:
+    """单本预设在表格里的显示：“多看+Kindle”。"""
+    if not str(value or "").strip() and not isinstance(value, (list, tuple)):
+        return ""
+    return "+".join(preset_label(k) for k in parse_presets(value))
+
+
 def preset_label(key: str) -> str:
     return PRESETS.get(normalize_preset(key), PRESETS[DEFAULT_PRESET])[0]
 

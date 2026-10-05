@@ -36,7 +36,7 @@ from .events import CH_CACHED, CH_DONE, CH_FAILED, CH_START, BookMeta, ChapterEv
 from .logs import log
 from .metadata import BookMetadata
 from .postprocess import body_fragment_count, chapter_body_quality, dedup_tag_attributes, extract_body, fix_undefined_entities, sanitize_book_css
-from .presets import DEFAULT_PRESET, normalize_preset, preset_label, preset_suffix, to_duokan
+from .presets import DEFAULT_PRESET, normalize_preset, parse_presets, preset_label, preset_suffix, to_duokan
 from .protocol import md5_hex, parse_book_ref, reader_url_for
 from .reader import Chapter, FetchError, fetch_catalog, fetch_chapter_xhtml, open_reader_state, readable_chapters
 from .workspace import Workspace
@@ -66,7 +66,7 @@ class DownloadConfig:
     dump_meta: bool = False                     # 额外导出 meta.json
     workers: int = 1                            # 并发章节数（实验，1~3）
     # v4.19：成品质量
-    preset: str = DEFAULT_PRESET                # 输出预设：duokan / kindle / epub3 / archive
+    preset: str = DEFAULT_PRESET                # 输出预设：duokan / kindle / epub3 / archive；多个用逗号分隔
     sigil: bool = False                         # Sigil 友好：Text/Images/Styles 目录、封面页、剔除未引用图片
     epubcheck: bool = False                     # 打包后调用 epubcheck（需 Java）
     epubcheck_path: str = ""                    # epubcheck.jar / 所在文件夹 / 可执行文件；空 = 自动查找
@@ -80,6 +80,7 @@ class DownloadResult:
     author: str = ""
     epub_path: str = ""
     problems: List[str] = field(default_factory=list)     # EPUB 自检问题
+    epub_paths: List[str] = field(default_factory=list)   # v4.21.1：多预设时的全部成品
     warnings: List[str] = field(default_factory=list)     # 远程资源等提示（不影响成功）
     epubcheck: Optional[EpubcheckReport] = None
     downloaded: int = 0                         # 本次新下载章数
@@ -304,21 +305,33 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
 
     # ── 打包（只打包 selected 范围；续传全集时 selected == chapters）──
     pack_chapters = selected if (config.skip or config.limit) else chapters
-    preset = normalize_preset(config.preset)
-    out_path, renamed_for_conflict = choose_epub_output_path(outdir, title, book_id, preset_suffix(preset))
-    if renamed_for_conflict:
-        log.info("  [output] 检测到同名但不同 bookId 的 EPUB，已避免覆盖：%s" % os.path.basename(out_path))
-    log.info("  [output] 输出预设：%s%s" % (preset_label(preset), "（Sigil 友好目录）" if config.sigil else ""))
+    # v4.21.1：一本书可以同时出多种格式（如“多看,Kindle”）；工作区只下载一次，逐个预设打包
+    presets = parse_presets(config.preset)
     view = _PackView(ws, chapters, pack_chapters)
-    try:
-        packed = build_epub(out_path, meta, book_id, reader_url_for(book_id), pack_chapters, view,
-                            cover_data, PackOptions(preset=preset, sigil=bool(config.sigil)))
-    except WeReadError:
-        raise
-    except Exception as exc:
-        raise EpubBuildError(str(exc)) from exc
-    out_path, problems = packed.path, packed.problems
-    result.epub_path, result.problems, result.warnings = out_path, list(problems), list(packed.warnings)
+    outputs: List[Tuple[str, str, List[str], List[str]]] = []     # (预设, 路径, 问题, 警告)
+    for preset in presets:
+        check_cancel()
+        out_path, renamed_for_conflict = choose_epub_output_path(outdir, title, book_id, preset_suffix(preset))
+        if renamed_for_conflict:
+            log.info("  [output] 检测到同名但不同 bookId 的 EPUB，已避免覆盖：%s" % os.path.basename(out_path))
+        log.info("  [output] 输出预设：%s%s" % (preset_label(preset), "（Sigil 友好目录）" if config.sigil else ""))
+        try:
+            packed = build_epub(out_path, meta, book_id, reader_url_for(book_id), pack_chapters, view,
+                                cover_data, PackOptions(preset=preset, sigil=bool(config.sigil)))
+        except WeReadError:
+            raise
+        except Exception as exc:
+            raise EpubBuildError(str(exc)) from exc
+        outputs.append((preset, packed.path, list(packed.problems), list(packed.warnings)))
+
+    multi = len(outputs) > 1
+    tag = (lambda p, text: "[%s] %s" % (preset_label(p), text)) if multi else (lambda p, text: text)
+    out_path = outputs[0][1]
+    problems = [tag(p, x) for p, _path, probs, _w in outputs for x in probs]
+    result.epub_path = out_path
+    result.epub_paths = [path for _p, path, _probs, _w in outputs]
+    result.problems = list(problems)
+    result.warnings = [tag(p, x) for p, _path, _probs, warns in outputs for x in warns]
 
     if config.dump_meta:
         with open(os.path.join(outdir, "meta.json"), "w", encoding="utf-8") as fp:
@@ -327,15 +340,15 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
                 "cover": normalize_cover_url(cover_url_raw), "readerUrl": reader_url_for(book_id),
                 "chapters": [{"uid": c.uid, "title": c.title, "level": c.level, "words": c.words}
                              for c in chapters],
-                "epub": out_path,
+                "epub": out_path, "epubs": result.epub_paths,
             }, fp, ensure_ascii=False, indent=2)
 
-    size = os.path.getsize(out_path)
     elapsed = time.time() - t_start
-    log.info("\n  ✅ 完成: %s" % out_path)
-    log.info("     %d 章（新下 %d / 续传跳过 %d）/ %.1f KB / 用时 %ds" % (
-        len(pack_chapters), result.downloaded, result.cached, size / 1024, elapsed))
-    reporter.epub_built(EpubBuilt(out_path, list(problems), book_id))
+    for preset, path, probs, _w in outputs:
+        log.info("\n  ✅ 完成%s: %s" % (("（%s）" % preset_label(preset)) if multi else "", path))
+        log.info("     %d 章（新下 %d / 续传跳过 %d）/ %.1f KB / 用时 %ds" % (
+            len(pack_chapters), result.downloaded, result.cached, os.path.getsize(path) / 1024, elapsed))
+        reporter.epub_built(EpubBuilt(path, list(probs), book_id))
     for w in result.warnings[:10]:
         log.info("  ⚠ %s" % w)
     if problems:
@@ -348,7 +361,10 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
             shutil.rmtree(ws.root, ignore_errors=True)
             log.info("  ✓ 已清理工作区（--keep-workspace 可保留）")
     if config.epubcheck:
-        result.epubcheck = _run_epubcheck(out_path, config.epubcheck_path)
+        for _preset, path, _probs, _w in outputs:
+            report = _run_epubcheck(path, config.epubcheck_path)
+            if result.epubcheck is None:
+                result.epubcheck = report
 
     # v4.19.1：只有本次确实续期成功才回写（续期时已写过一次）；不再无条件覆盖，
     # 免得把别处（另一个窗口/登录检查）刚更新过的凭据写回旧值。

@@ -532,7 +532,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.download_queue_tree.column("status", width=105, minwidth=90, stretch=False, anchor="center")
         self.download_queue_tree.column("title", width=500, minwidth=250, stretch=True)
         self.download_queue_tree.column("bookid", width=130, minwidth=100, stretch=False)
-        self.download_queue_tree.column("preset", width=90, minwidth=70, stretch=False, anchor="center")
+        self.download_queue_tree.column("preset", width=110, minwidth=70, stretch=False, anchor="center")
         self.download_queue_tree.column("source", width=160, minwidth=100, stretch=True)
         self.download_queue_tree.column("detail", width=210, minwidth=120, stretch=True)
         qsb = ttk.Scrollbar(qtree_box, orient="vertical", command=self.download_queue_tree.yview)
@@ -972,10 +972,14 @@ def launch_gui() -> None:
         except Exception:
             pass
     root = tk.Tk()
-    try:
-        ui_scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
-    except Exception:
-        ui_scale = 1.0
+    # v4.21.1：DPI 感知后 Tk 会按真实 DPI 放大字号（150% 缩放下文字比旧版大一圈）。
+    # 固定为旧版的换算比例（96 DPI：1 磅 = 1.333 像素），文字保持原来大小、同时不再模糊。
+    if os.name == "nt":
+        try:
+            root.tk.call("tk", "scaling", 96.0 / 72.0)
+        except Exception:
+            pass
+    ui_scale = 1.0
     _apply_window_icon(root)
     try:
         # 使用 Windows 原生主题（可用时）。
