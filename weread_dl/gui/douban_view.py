@@ -234,10 +234,10 @@ class DoubanMixin:
         if not books:
             return
         if not self._download_running():
-            self.progress_var.set(0)
-            self.status_var.set("正在重新匹配豆瓣书单…")
-            self.current_book_var.set("重新匹配：%s（%s）" % (page_title, _douban_match_profile_label(opt.get("mode", "balanced"))))
-            self.batch_stats_var.set("匹配统计：—")
+            self._side_progress(0)
+            self._side_status("正在重新匹配豆瓣书单…")
+            self._set_side_task("douban", "重新匹配：%s（%s）" % (page_title, _douban_match_profile_label(opt.get("mode", "balanced"))))
+            self._set_side_task("douban", stats="匹配统计：—")
         self._append_log("\n[douban] 后台重新匹配 %d 本；策略：%s。正文下载可继续。\n" % (
             len(books), _douban_match_profile_label(opt.get("mode", "balanced"))))
         cookie_path = str(self.cookie_var.get() or "").strip()
@@ -284,10 +284,10 @@ class DoubanMixin:
         if not (cookie and os.path.isfile(cookie)):
             cookie = ""
         if not self._download_running():
-            self.progress_var.set(0)
-            self.status_var.set("正在读取豆瓣书单…")
-            self.current_book_var.set("正在读取豆瓣书单：%s" % url)
-            self.batch_stats_var.set("匹配统计：—")
+            self._side_progress(0)
+            self._side_status("正在读取豆瓣书单…")
+            self._set_side_task("douban", "正在读取豆瓣书单：%s" % url)
+            self._set_side_task("douban", stats="匹配统计：—")
         self._append_log("\n" + "=" * 72 + "\n")
         self._append_log("[douban] 后台读取并匹配：%s；正文下载可继续。\n" % url)
         match_options = self._get_douban_match_options()
@@ -888,8 +888,8 @@ class DoubanMixin:
             if stage == "parse":
                 loaded = int((payload or {}).get("loaded") or 0)
                 page_no = int((payload or {}).get("page") or 0)
-                self.status_var.set("豆瓣书单解析 · 已加载 %d 本" % loaded)
-                self.current_book_var.set("正在读取豆瓣书单：第 %d 页 · 累计 %d 本" % (page_no, loaded))
+                self._side_status("豆瓣书单解析 · 已加载 %d 本" % loaded)
+                self._set_side_task("douban", "正在读取豆瓣书单：第 %d 页 · 累计 %d 本" % (page_no, loaded))
             else:
                 cur = int((payload or {}).get("current") or 0)
                 total = int((payload or {}).get("total") or 0)
@@ -899,12 +899,12 @@ class DoubanMixin:
                 missing = int((payload or {}).get("not_found") or 0)
                 search_error = int((payload or {}).get("search_error") or 0)
                 empty_books = int((payload or {}).get("empty_books") or 0)
-                self.status_var.set("豆瓣→微信读书匹配 %d/%d" % (cur, total))
-                self.current_book_var.set("正在匹配 [%d/%d]：《%s》" % (cur, total, title))
-                self.batch_stats_var.set("匹配统计：已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜异常 %d" % (
+                self._side_status("豆瓣→微信读书匹配 %d/%d" % (cur, total))
+                self._set_side_task("douban", "正在匹配 [%d/%d]：《%s》" % (cur, total, title))
+                self._set_side_task("douban", stats="匹配统计：已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜异常 %d" % (
                     matched, review, missing, empty_books, search_error))
                 if total:
-                    self.progress_var.set(cur * 100.0 / total)
+                    self._side_progress(cur * 100.0 / total)
 
     def _evt_douban_match_results(self, payload) -> None:
         results = list((payload or {}).get("results") or [])
@@ -933,10 +933,10 @@ class DoubanMixin:
             except Exception:
                 pass
         if not self._download_running():
-            self.progress_var.set(100)
-            self.status_var.set("豆瓣匹配完成 · %d 本" % len(results))
-            self.current_book_var.set("豆瓣书单：%s（等待选择）" % page_title)
-            self.batch_stats_var.set("匹配统计：已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜异常 %d" % (
+            self._side_progress(100)
+            self._side_status("豆瓣匹配完成 · %d 本" % len(results))
+            self._set_side_task("douban", "豆瓣书单：%s（等待选择）" % page_title, done=True)
+            self._set_side_task("douban", stats="匹配统计：已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜异常 %d" % (
                 matched, review, missing, empty_books, search_error))
         self._append_log("[douban] 匹配完成：总计 %d｜已匹配 %d｜待复核 %d｜未找到 %d（空书 %d）｜搜索异常 %d｜策略 %s。\n" % (
             len(results), matched, review, missing, empty_books, search_error,
@@ -948,8 +948,8 @@ class DoubanMixin:
 
     def _evt_douban_error(self, payload) -> None:
         if not self._download_running():
-            self.status_var.set("豆瓣书单匹配失败")
-            self.current_book_var.set("豆瓣书单匹配失败")
+            self._side_status("豆瓣书单匹配失败")
+            self._set_side_task("douban", "豆瓣书单匹配失败", done=True)
         self._append_log("[douban] 匹配失败：%s\n" % payload)
         try:
             from tkinter import messagebox
@@ -959,8 +959,8 @@ class DoubanMixin:
 
     def _evt_douban_cancelled(self, payload) -> None:
         if not self._download_running():
-            self.status_var.set("豆瓣书单匹配已停止")
-            self.current_book_var.set("豆瓣书单匹配已停止")
+            self._side_status("豆瓣书单匹配已停止")
+            self._set_side_task("douban", "豆瓣书单匹配已停止", done=True)
         self._append_log("[douban] 用户已停止豆瓣书单匹配。\n")
 
     def _evt_douban_done(self, payload) -> None:

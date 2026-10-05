@@ -22,6 +22,7 @@ from .douban_view import DoubanMixin
 from .input_view import InputMixin
 from .jobs import JobsMixin
 from .library_view import LibraryMixin
+from .taskboard import TaskBoardMixin
 from .platform import fit_geometry, fit_minsize, APP_ICON_ICO, _WindowsTrayIcon, _apply_window_icon, _resource_path, _set_windows_app_identity
 from .queue_view import QueueViewMixin
 from .saved_results_view import SavedResultsMixin
@@ -30,7 +31,7 @@ from .shelf_view import ShelfMixin
 _STOP_POLLING = object()   # 处理器返回它表示停止事件泵（程序退出）
 
 
-class WeReadDownloaderApp(QueueViewMixin, LibraryMixin, InputMixin, SavedResultsMixin, ShelfMixin, BooklistNavMixin, DoubanMixin, CategoryMixin, JobsMixin):
+class WeReadDownloaderApp(QueueViewMixin, LibraryMixin, TaskBoardMixin, InputMixin, SavedResultsMixin, ShelfMixin, BooklistNavMixin, DoubanMixin, CategoryMixin, JobsMixin):
     def __init__(self, root) -> None:
         import tkinter as tk
         from tkinter import ttk
@@ -468,11 +469,8 @@ class WeReadDownloaderApp(QueueViewMixin, LibraryMixin, InputMixin, SavedResults
         # ---------- 当前任务 ---------------------------------------------
         current = ttk.LabelFrame(outer, text="当前任务", padding=(10, 7))
         current.grid(row=4, column=0, sticky="ew", pady=(0, 8))
-        current.columnconfigure(0, weight=1)
-        ttk.Label(current, textvariable=self.current_book_var,
-                  font=("Microsoft YaHei UI", 14, "bold"), anchor="w").grid(row=0, column=0, sticky="ew")
-        ttk.Label(current, textvariable=self.batch_stats_var,
-                  font=("Microsoft YaHei UI", 10, "bold"), anchor="e").grid(row=0, column=1, sticky="e", padx=(12, 0))
+        # v4.23：下载、豆瓣匹配、榜单解析可同时进行，各占一行；放不下时轮播
+        self._build_task_board(current)
 
         # ---------- 下载队列：界面主体 -----------------------------------
         qframe = ttk.LabelFrame(outer, text="下载队列（自动保存，重启后继续保留）", padding=6)

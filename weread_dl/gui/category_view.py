@@ -76,10 +76,10 @@ class CategoryMixin:
         if not (cookie and os.path.isfile(cookie)):
             cookie = ""
         if not self._download_running():
-            self.progress_var.set(0)
-            self.status_var.set("正在解析分类页…")
-            self.current_book_var.set("正在读取分类/榜单页：%s" % url)
-            self.batch_stats_var.set("批量统计：—")
+            self._side_progress(0)
+            self._side_status("正在解析分类页…")
+            self._set_side_task("category", "正在读取分类/榜单页：%s" % url)
+            self._set_side_task("category", stats="")
         self._append_log("\n" + "=" * 72 + "\n")
         self._append_log("[category] 后台读取页面：%s；正文下载可继续。\n" % url)
         self._start_aux_thread(
@@ -541,11 +541,11 @@ class CategoryMixin:
         total = int(payload.get("total") or 0)
         if not self._download_running():
             if total:
-                self.status_var.set("分类页动态加载 · %d/%d 本" % (loaded, total))
-                self.current_book_var.set("正在加载分类/榜单：第 %d 页 · %d/%d 本" % (page_no, loaded, total))
+                self._side_status("分类页动态加载 · %d/%d 本" % (loaded, total))
+                self._set_side_task("category", "正在加载分类/榜单：第 %d 页 · %d/%d 本" % (page_no, loaded, total))
             else:
-                self.status_var.set("分类页动态加载 · 已加载 %d 本" % loaded)
-                self.current_book_var.set("正在加载分类/榜单：第 %d 页 · 已加载 %d 本" % (page_no, loaded))
+                self._side_status("分类页动态加载 · 已加载 %d 本" % loaded)
+                self._set_side_task("category", "正在加载分类/榜单：第 %d 页 · 已加载 %d 本" % (page_no, loaded))
 
     def _evt_category_books(self, payload) -> None:
         books = payload.get("books") or []
@@ -570,8 +570,8 @@ class CategoryMixin:
             self._append_log("[category] 官方 totalCount=%s；分页 %s 页；停止原因：%s。\n" % (
                 meta.get("total_count"), meta.get("pages"), meta.get("stop_reason") or "—"))
         if not self._download_running():
-            self.status_var.set("分类页解析完成 · %d 本" % len(books))
-            self.current_book_var.set("分类页：%s（%d 本，等待选择）" % (page_title, len(books)))
+            self._side_status("分类页解析完成 · %d 本" % len(books))
+            self._set_side_task("category", "分类页：%s（%d 本，等待选择）" % (page_title, len(books)), done=True)
         if str(meta.get("open_origin") or "") != "saved_update":
             self._show_category_selector(page_url, page_title, books, meta)
         else:
@@ -579,8 +579,8 @@ class CategoryMixin:
 
     def _evt_category_error(self, payload) -> None:
         if not self._download_running():
-            self.status_var.set("分类页解析失败")
-            self.current_book_var.set("分类页解析失败")
+            self._side_status("分类页解析失败")
+            self._set_side_task("category", "分类页解析失败", done=True)
         self._append_log("[category] 解析失败：%s\n" % payload)
         try:
             from tkinter import messagebox
@@ -590,8 +590,8 @@ class CategoryMixin:
 
     def _evt_category_cancelled(self, payload) -> None:
         if not self._download_running():
-            self.status_var.set("分类页解析已停止")
-            self.current_book_var.set("分类页解析已停止")
+            self._side_status("分类页解析已停止")
+            self._set_side_task("category", "分类页解析已停止", done=True)
         self._append_log("[category] 用户已停止分类页解析。\n")
 
     def _evt_category_done(self, payload) -> None:

@@ -833,6 +833,47 @@ class GuiTest(TempEnvTestCase):
         self.assertEqual(lib.import_legacy(self.app.download_history.items, []), 0)   # 只导入一次
         self.assertEqual(lib.get("695233")["title"], "旧书")
 
+    # ── v4.23 当前任务面板：多任务同时显示 / 轮播 ──
+    def test_task_board_shows_concurrent_tasks(self):
+        app = self.app
+        self.patch(app, "_download_running", lambda: True)
+        self.patch(app, "_aux_running", lambda key: True)
+        app.current_book_var.set("正在下载 [1/8]：《城乡中国》")
+        app.batch_stats_var.set("批量统计：总计 8")
+        app._set_side_task("douban", "正在匹配 [36/250]：《人类简史》")
+        app._set_side_task("douban", stats="匹配统计：已匹配 32")
+        self.root.update()
+        self.assertEqual(app._task_board_lines(), [
+            "正在下载 [1/8]：《城乡中国》｜批量统计：总计 8",
+            "正在匹配 [36/250]：《人类简史》｜匹配统计：已匹配 32"])
+        # 匹配进度不再改写下载的进度条/状态栏
+        app.progress_var.set(40)
+        app._side_progress(14)
+        self.assertEqual(app.progress_var.get(), 40)
+        # 三个任务：第二行轮播
+        app._set_side_task("category", "正在加载分类/榜单：第 2 页")
+        lines = app._task_board_lines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[1].startswith("(2/3) 正在匹配"))
+        app._task_rotate_at -= 10
+        app._task_board_tick()
+        self.assertTrue(app._task_board_lines()[1].startswith("(3/3) 正在加载分类"))
+        # 窗口太矮：只剩一行，全部轮播
+        self.patch(app, "_task_row_capacity", lambda: 1)
+        app._render_task_board()
+        lines = app._task_board_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^\(\d/3\) ")
+        self.patch(app, "_task_row_capacity", lambda: 2)
+        # 旁路任务结束（等待选择）→ 有下载在进行时不再占行
+        app._set_side_task("category", "分类页：社会文化榜（等待选择）", done=True)
+        app._set_side_task("douban", "豆瓣书单：X（等待选择）", done=True)
+        self.assertEqual(app._task_board_lines(), ["正在下载 [1/8]：《城乡中国》｜批量统计：总计 8"])
+        # 下载也结束 → 显示最近更新的那一个
+        self.patch(app, "_download_running", lambda: False)
+        app._render_task_board()
+        self.assertEqual(app._task_board_lines(), ["豆瓣书单：X（等待选择）｜匹配统计：已匹配 32"])
+
 
 if __name__ == "__main__":
     unittest.main()
