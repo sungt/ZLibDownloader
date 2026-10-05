@@ -35,6 +35,7 @@ class ChapterEvent:
 class EpubBuilt:
     path: str
     problems: List[str] = field(default_factory=list)
+    book_id: str = ""
 
 
 class DownloadReporter:

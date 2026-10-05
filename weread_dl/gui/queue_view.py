@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..client import WeReadClient
 from ..config import ROOT
 from ..control import _clear_gui_thread_control, _set_gui_thread_control
+from ..epub import _epub_matches_book
 from ..inputs import _parse_batch_book_refs
-from ..protocol import parse_book_ref, weread_e
+from ..protocol import parse_book_ref, weread_book_detail_url, weread_e
 from ..reader import extract_initial_state
 from ..sources.category import _normalize_category_url
 from ..sources.douban import _normalize_douban_booklist_url
@@ -157,9 +159,9 @@ class QueueViewMixin:
             tree.selection_set(iid)
         else:
             tree.focus(iid)
-        count = len(tree.selection())
+        self._queue_menu_anchor = self.download_queue_item_map.get(iid, "")
+        self._build_queue_context_menu()
         try:
-            self.queue_context_menu.entryconfigure(0, label="从队列剔除（%d 项）" % count)
             self.queue_context_menu.tk_popup(event.x_root, event.y_root)
         finally:
             try:
@@ -501,3 +503,104 @@ class QueueViewMixin:
         if has_more_titles:
             cookie = str(self.cookie_var.get() or "").strip()
             self._start_aux_thread("titles", self._worker_resolve_queue_titles, args=(cookie,))
+
+    # ── 下载队列右键菜单（v4.18.4）──
+    MAX_OPEN_PAGES = 10
+
+    def _selected_queue_book_ids(self) -> List[str]:
+        tree = getattr(self, "download_queue_tree", None)
+        if tree is None:
+            return []
+        out = []
+        for iid in tree.selection():
+            bid = self.download_queue_item_map.get(iid, "")
+            if bid and bid not in out:
+                out.append(bid)
+        return out
+
+    def _build_queue_context_menu(self) -> None:
+        menu = self.queue_context_menu
+        menu.delete(0, "end")
+        ids = self._selected_queue_book_ids()
+        n = len(ids)
+        menu.add_command(label="从队列剔除（%d 项）" % n, command=self._exclude_selected_queue_tasks)
+        menu.add_command(label="复制书名", command=self._copy_selected_queue_titles)
+        menu.add_separator()
+        menu.add_command(label="打开微信读书网页" + ("（%d 本）" % n if n > 1 else ""),
+                         command=self._open_selected_queue_weread_pages,
+                         state="normal" if n else "disabled")
+        anchor = getattr(self, "_queue_menu_anchor", "") or (ids[0] if ids else "")
+        row = self.download_tasks.get(anchor) or {}
+        if row.get("status") == "completed":
+            menu.add_command(label="打开所在目录（选中 EPUB）",
+                             command=lambda bid=anchor: self._open_queue_task_folder(bid))
+
+    def _open_selected_queue_weread_pages(self) -> None:
+        import webbrowser
+        from tkinter import messagebox
+        ids = self._selected_queue_book_ids()
+        if len(ids) > self.MAX_OPEN_PAGES:
+            if not messagebox.askyesno(
+                    "打开网页", "选中了 %d 本，只打开前 %d 本的网页？" % (len(ids), self.MAX_OPEN_PAGES),
+                    parent=self.root):
+                return
+            ids = ids[:self.MAX_OPEN_PAGES]
+        for bid in ids:
+            row = self.download_tasks.get(bid) or {}
+            url = weread_book_detail_url(bid, str(row.get("ref") or ""))
+            if url:
+                webbrowser.open(url, new=2)
+
+    def _find_task_epub(self, book_id: str) -> str:
+        """已完成任务的 EPUB：优先用完成时记录的路径；没有记录（旧版完成）或文件被移动时，
+        在输出目录里按 EPUB 内的 bookId 标识查找。找不到返回空串。"""
+        row = self.download_tasks.get(book_id) or {}
+        path = str(row.get("epub_path") or "")
+        if path and os.path.isfile(path):
+            return path
+        out_dir = self.out_var.get().strip()
+        if not out_dir or not os.path.isdir(out_dir):
+            return ""
+        title = str(row.get("title") or "")
+        names = [n for n in os.listdir(out_dir) if n.lower().endswith(".epub")]
+        # 书名开头的文件优先检查，避免逐个打开整个目录的 EPUB
+        names.sort(key=lambda n: (not (title and n.startswith(title[:20])), n))
+        for name in names:
+            candidate = os.path.join(out_dir, name)
+            if _epub_matches_book(candidate, book_id):
+                try:
+                    self.download_tasks.set_epub_path(book_id, candidate)
+                except Exception:
+                    pass
+                return candidate
+        return ""
+
+    def _open_queue_task_folder(self, book_id: str) -> None:
+        from tkinter import messagebox
+        path = self._find_task_epub(book_id)
+        if path:
+            reveal_in_file_manager(path)
+            return
+        out_dir = self.out_var.get().strip()
+        messagebox.showinfo("未找到 EPUB",
+                            "没有在输出目录里找到这本书的 EPUB（可能已被移动、改名或删除）。\n将打开输出目录。",
+                            parent=self.root)
+        if out_dir and os.path.isdir(out_dir):
+            reveal_in_file_manager(out_dir)
+
+
+def reveal_in_file_manager(path: str) -> None:
+    """在文件管理器中打开：文件则打开所在文件夹并选中它，目录则直接打开。"""
+    import subprocess
+    path = os.path.normpath(path)
+    is_file = os.path.isfile(path)
+    if os.name == "nt":
+        if is_file:
+            subprocess.Popen(["explorer", "/select,", path])
+        else:
+            os.startfile(path)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", path] if is_file else ["open", path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(path) if is_file else path])
+

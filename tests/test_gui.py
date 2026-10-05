@@ -208,6 +208,65 @@ class GuiTest(TempEnvTestCase):
         self.poll()
         self.assertEqual(self.queued_ids(), ["695233"])
 
+    # ── 下载队列右键菜单（v4.18.4）──
+    def menu_labels(self):
+        m = self.app.queue_context_menu
+        end = m.index("end")
+        return [m.entrycget(i, "label") for i in range(end + 1) if m.type(i) != "separator"]
+
+    def select_queue(self, *book_ids):
+        tree = self.app.download_queue_tree
+        iids = [iid for iid, bid in self.app.download_queue_item_map.items() if bid in book_ids]
+        tree.selection_set(iids)
+        self.app._queue_menu_anchor = book_ids[0]
+        self.app._build_queue_context_menu()
+
+    def test_queue_menu_open_page_and_folder(self):
+        import webbrowser
+        import weread_dl.gui.queue_view as QV
+        from weread_dl.protocol import weread_e
+        opened, revealed = [], []
+        self.patch(webbrowser, "open", lambda url, new=0: opened.append(url))
+        self.patch(QV, "reveal_in_file_manager", lambda p: revealed.append(p))
+        self.app._start_single_job("695233", source="测试")
+        self.pump_until(self.worker_done)
+        epub = os.path.join(self.out, "测试书.epub")
+        self.assertEqual(self.app.download_tasks.get("695233")["epub_path"], epub)
+        self.select_queue("695233")
+        labels = self.menu_labels()
+        self.assertIn("打开微信读书网页", labels)
+        self.assertIn("打开所在目录（选中 EPUB）", labels)
+        self.app._open_selected_queue_weread_pages()
+        self.assertEqual(opened, ["https://weread.qq.com/web/bookDetail/" + weread_e("695233")])
+        self.app._open_queue_task_folder("695233")
+        self.assertEqual(revealed, [epub])
+
+    def test_queue_menu_no_folder_for_unfinished(self):
+        self.app._enqueue_download_refs(["695233", "29855984"], source="测试")
+        self.app._refresh_download_queue_ui()
+        self.select_queue("695233", "29855984")
+        labels = self.menu_labels()
+        self.assertIn("打开微信读书网页（2 本）", labels)
+        self.assertFalse(any("所在目录" in x for x in labels))
+
+    def test_queue_folder_found_for_old_completed_item(self):
+        import weread_dl.gui.queue_view as QV
+        revealed = []
+        self.patch(QV, "reveal_in_file_manager", lambda p: revealed.append(p))
+        self.app._start_single_job("695233", source="测试")
+        self.pump_until(self.worker_done)
+        row = self.app.download_tasks.get("695233")
+        row["epub_path"] = ""                          # 模拟旧版完成、没有记录路径
+        epub = os.path.join(self.out, "测试书.epub")
+        self.assertEqual(self.app._find_task_epub("695233"), epub)   # 按 EPUB 内 bookId 找回
+        self.assertEqual(row["epub_path"], epub)
+        os.rename(epub, os.path.join(self.out, "改名.epub"))         # 被改名也能找到
+        self.assertTrue(self.app._find_task_epub("695233").endswith("改名.epub"))
+        os.remove(os.path.join(self.out, "改名.epub"))
+        self.app._open_queue_task_folder("695233")                   # 找不到：提示并打开输出目录
+        self.assertEqual(revealed, [self.out])
+        self.assertIn("showinfo", [d[0] for d in self.dialogs])
+
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
         self.app.queue.put(("log", "之后的日志仍应显示\n"))

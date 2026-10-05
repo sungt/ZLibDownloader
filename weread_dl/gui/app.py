@@ -481,9 +481,8 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.download_queue_tree.bind("<Control-A>", self._select_all_queue_tasks)
         self.download_queue_tree.bind("<Button-3>", self._queue_context_right_click)
         self.download_queue_tree.bind("<Shift-F10>", self._queue_context_right_click)
+        # 菜单项在右键时按选中项动态生成（见 queue_view._build_queue_context_menu）
         self.queue_context_menu = tk.Menu(self.root, tearoff=0)
-        self.queue_context_menu.add_command(label="从队列剔除", command=self._exclude_selected_queue_tasks)
-        self.queue_context_menu.add_command(label="复制书名", command=self._copy_selected_queue_titles)
 
         # ---------- 进度与运行控制 ---------------------------------------
         control = ttk.Frame(outer)

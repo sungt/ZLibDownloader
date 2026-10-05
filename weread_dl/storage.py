@@ -351,6 +351,7 @@ class PersistentDownloadQueue:
                 "updated_at": int(row.get("updated_at") or now),
                 "last_code": row.get("last_code"),
                 "last_error": str(row.get("last_error") or ""),
+                "epub_path": str(row.get("epub_path") or ""),   # v4.18.4：完成后的 EPUB 位置
             })
         self.items = normalized
         if changed:
@@ -397,6 +398,7 @@ class PersistentDownloadQueue:
                 "updated_at": now,
                 "last_code": None,
                 "last_error": "",
+                "epub_path": "",
             }
             self.items.append(row)
         else:
@@ -467,6 +469,13 @@ class PersistentDownloadQueue:
             row["last_error"] = ""
             if status in ("queued", "running", "completed"):
                 row["last_code"] = None if status != "failed" else row.get("last_code")
+        self.save()
+
+    def set_epub_path(self, book_id: str, path: str) -> None:
+        row = self.get(book_id)
+        if row is None or not path or row.get("epub_path") == path:
+            return
+        row["epub_path"] = str(path)
         self.save()
 
     def update_title(self, book_id: str, title: str) -> None:

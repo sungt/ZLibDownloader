@@ -663,6 +663,13 @@ class JobsMixin:
     def _evt_dl_epub(self, ev) -> None:
         self.last_epub = str(ev.path or "")
         self.progress_var.set(100)
+        # v4.18.4：记住每本书的 EPUB 位置，供下载队列右键“打开所在目录”使用
+        bid = str(getattr(ev, "book_id", "") or self.current_book_id or "")
+        if bid and self.last_epub:
+            try:
+                self.download_tasks.set_epub_path(bid, self.last_epub)
+            except Exception:
+                pass
 
     def _job_done(self, result) -> None:
         self._set_running_controls(False)

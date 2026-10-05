@@ -296,7 +296,7 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     log.info("\n  ✅ 完成: %s" % out_path)
     log.info("     %d 章（新下 %d / 续传跳过 %d）/ %.1f KB / 用时 %ds" % (
         len(pack_chapters), result.downloaded, result.cached, size / 1024, elapsed))
-    reporter.epub_built(EpubBuilt(out_path, list(problems)))
+    reporter.epub_built(EpubBuilt(out_path, list(problems), book_id))
     if problems:
         log.info("  ⚠️ EPUB 校验发现 %d 个问题:" % len(problems))
         for p in problems[:10]:

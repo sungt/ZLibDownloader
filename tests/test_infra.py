@@ -75,6 +75,17 @@ class QueueStoreTest(TempEnvTestCase):
         q2 = PersistentDownloadQueue(path)
         self.assertEqual(q2.get("695233")["status"], "queued", "异常退出后 running 应恢复为待下载")
 
+    def test_epub_path_persisted_and_old_rows_compatible(self):
+        import json
+        from weread_dl.storage import PersistentDownloadQueue
+        path = os.path.join(self.tmp, "q.json")
+        with open(path, "w", encoding="utf-8") as fp:      # 旧版队列文件：没有 epub_path 字段
+            json.dump({"items": [{"book_id": "695233", "status": "completed"}]}, fp)
+        q = PersistentDownloadQueue(path)
+        self.assertEqual(q.get("695233")["epub_path"], "")
+        q.set_epub_path("695233", "/out/书.epub")
+        self.assertEqual(PersistentDownloadQueue(path).get("695233")["epub_path"], "/out/书.epub")
+
 
 class CliTest(TempEnvTestCase):
     def test_argv_to_config(self):
