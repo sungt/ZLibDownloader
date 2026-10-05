@@ -267,6 +267,31 @@ class GuiTest(TempEnvTestCase):
         self.assertEqual(revealed, [self.out])
         self.assertIn("showinfo", [d[0] for d in self.dialogs])
 
+    def test_download_detail_width_draggable_and_remembered(self):
+        self.root.geometry("1200x800")
+        self.root.update()
+        app = self.app
+        app._toggle_download_detail()                      # 显示详情面板
+        self.root.update()
+        self.assertIn(str(app.download_detail_frame), app.queue_paned.panes())
+        app.queue_paned.sashpos(0, 520)                    # 模拟拖动分隔条
+        self.root.update()
+        app._remember_download_detail_width()
+        self.assertEqual(app.download_detail_width, 520)
+        app._toggle_download_detail()                      # 隐藏
+        self.root.update()
+        self.assertNotIn(str(app.download_detail_frame), app.queue_paned.panes())
+        app._toggle_download_detail()                      # 再显示：恢复 520
+        for _ in range(5):
+            self.root.update()
+        self.assertEqual(app.queue_paned.sashpos(0), 520)
+        app.queue_paned.sashpos(0, 50)                     # 拖得太窄：弹回最小宽度
+        self.root.update()
+        app._remember_download_detail_width()
+        self.assertEqual(app.download_detail_width, app.DETAIL_MIN_WIDTH)
+        from weread_dl.storage import _load_gui_settings
+        self.assertEqual(_load_gui_settings()["download_detail_width"], app.DETAIL_MIN_WIDTH)
+
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
         self.app.queue.put(("log", "之后的日志仍应显示\n"))

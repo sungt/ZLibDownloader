@@ -109,6 +109,11 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.batch_stats_var = tk.StringVar(value="批量统计：—")
         # v4.16：可折叠的章节下载详情面板，默认隐藏。
         self.download_detail_visible = False
+        # v4.18.5：下载详情面板宽度可拖动，并记住上次的宽度
+        try:
+            self.download_detail_width = int(self.saved_settings.get("download_detail_width") or 330)
+        except (TypeError, ValueError):
+            self.download_detail_width = 330
         self.download_detail_summary_var = tk.StringVar(value="尚未开始下载")
         self.download_detail_filter_var = tk.StringVar(value="全部")
         self.download_detail_follow_var = tk.BooleanVar(value=True)
@@ -233,6 +238,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                 "workers": self.workers_var.get().strip() or "1",
                 "clipboard_watch": bool(self.clipboard_watch_var.get()),
                 "advanced_visible": bool(getattr(self, "advanced_visible", False)),
+                "download_detail_width": int(getattr(self, "download_detail_width", 330) or 330),
                 "log_visible": bool(getattr(self, "log_visible", False)),
                 "douban_match_mode": str(getattr(self, "douban_match_mode", "balanced")),
                 "douban_enforce_author": bool(getattr(self, "douban_enforce_author", True)),
@@ -404,19 +410,27 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         # ---------- 下载队列：界面主体 -----------------------------------
         qframe = ttk.LabelFrame(outer, text="下载队列（自动保存，重启后继续保留）", padding=6)
         qframe.grid(row=5, column=0, sticky="nsew", pady=(0, 8))
-        qframe.columnconfigure(0, weight=0)
-        qframe.columnconfigure(1, weight=1)
+        qframe.columnconfigure(0, weight=1)
         qframe.rowconfigure(0, weight=1)
 
+        # v4.18.5：下载详情与下载队列放进可拖动分隔条的 PanedWindow，详情面板宽度可自由调整。
+        self.queue_paned = ttk.PanedWindow(qframe, orient="horizontal")
+        self.queue_paned.grid(row=0, column=0, sticky="nsew")
+        self.queue_paned.bind("<ButtonRelease-1>", lambda _e: self._remember_download_detail_width(), add="+")
+
         # v4.16：左侧可折叠“当前下载章节详情”，默认隐藏。
-        self.download_detail_frame = ttk.LabelFrame(qframe, text="当前下载详情", padding=6)
-        self.download_detail_frame.grid(row=0, column=0, sticky="nsw", padx=(0, 7))
-        self.download_detail_frame.configure(width=330)
-        self.download_detail_frame.grid_propagate(False)
+        self.download_detail_frame = ttk.LabelFrame(self.queue_paned, text="当前下载详情", padding=6)
         self.download_detail_frame.columnconfigure(0, weight=1)
         self.download_detail_frame.rowconfigure(2, weight=1)
-        ttk.Label(self.download_detail_frame, textvariable=self.download_detail_summary_var,
-                  wraplength=305, font=("Microsoft YaHei UI", 9, "bold")).grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        self.download_detail_summary_label = ttk.Label(
+            self.download_detail_frame, textvariable=self.download_detail_summary_var,
+            wraplength=305, font=("Microsoft YaHei UI", 9, "bold"))
+        self.download_detail_summary_label.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        # 拖动改变宽度时，摘要文字跟着换行
+        self.download_detail_frame.bind(
+            "<Configure>",
+            lambda e: self.download_detail_summary_label.configure(wraplength=max(120, e.width - 25)),
+            add="+")
         detail_tools = ttk.Frame(self.download_detail_frame)
         detail_tools.grid(row=1, column=0, sticky="ew", pady=(0, 5))
         ttk.Label(detail_tools, text="显示").pack(side="left")
@@ -439,10 +453,9 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.download_detail_tree.configure(yscrollcommand=detail_sb.set)
         self.download_detail_tree.grid(row=2, column=0, sticky="nsew")
         detail_sb.grid(row=2, column=1, sticky="ns")
-        self.download_detail_frame.grid_remove()
 
-        qtree_box = ttk.Frame(qframe)
-        qtree_box.grid(row=0, column=1, sticky="nsew")
+        qtree_box = ttk.Frame(self.queue_paned)
+        self.queue_paned.add(qtree_box, weight=1)          # 详情面板默认隐藏，显示时插到左侧
         qtree_box.columnconfigure(0, weight=1)
         qtree_box.rowconfigure(0, weight=1)
         self.download_queue_tree = ttk.Treeview(
@@ -464,7 +477,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         qsb.grid(row=0, column=1, sticky="ns")
 
         qtools = ttk.Frame(qframe)
-        qtools.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        qtools.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         ttk.Label(qtools, textvariable=self.download_queue_status_var,
                   font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
         self.queue_start_btn = ttk.Button(qtools, text="开始队列", command=self._start_persistent_queue)

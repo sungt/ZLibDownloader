@@ -81,13 +81,51 @@ class QueueViewMixin:
 
     def _toggle_download_detail(self) -> None:
         self.download_detail_visible = not bool(self.download_detail_visible)
+        paned = self.queue_paned
         if self.download_detail_visible:
-            self.download_detail_frame.grid()
+            if str(self.download_detail_frame) not in paned.panes():
+                paned.insert(0, self.download_detail_frame, weight=0)
             self.download_detail_toggle_btn.configure(text="下载详情 ◂")
             self._refresh_download_detail_tree()
+            # 等布局完成后恢复上次拖动的宽度
+            self.root.after_idle(lambda: self._apply_download_detail_width(self.download_detail_width))
         else:
-            self.download_detail_frame.grid_remove()
+            self._remember_download_detail_width()
+            if str(self.download_detail_frame) in paned.panes():
+                paned.forget(self.download_detail_frame)
             self.download_detail_toggle_btn.configure(text="下载详情 ▸")
+        self._save_settings()
+
+    # v4.18.5：详情面板宽度（分隔条位置）
+    DETAIL_MIN_WIDTH = 200
+    QUEUE_MIN_WIDTH = 320
+
+    def _apply_download_detail_width(self, width: int) -> None:
+        paned = self.queue_paned
+        if str(self.download_detail_frame) not in paned.panes():
+            return
+        paned.update_idletasks()
+        total = paned.winfo_width()
+        upper = max(self.DETAIL_MIN_WIDTH, total - self.QUEUE_MIN_WIDTH) if total > 1 else int(width)
+        try:
+            paned.sashpos(0, max(self.DETAIL_MIN_WIDTH, min(int(width), upper)))
+        except Exception:
+            pass
+
+    def _remember_download_detail_width(self) -> None:
+        paned = getattr(self, "queue_paned", None)
+        if paned is None or str(self.download_detail_frame) not in paned.panes():
+            return
+        try:
+            pos = int(paned.sashpos(0))
+        except Exception:
+            return
+        if pos < self.DETAIL_MIN_WIDTH:        # 拖得太窄：弹回最小宽度
+            self._apply_download_detail_width(self.DETAIL_MIN_WIDTH)
+            pos = self.DETAIL_MIN_WIDTH
+        if pos != self.download_detail_width:
+            self.download_detail_width = pos
+            self._save_settings()
 
     def _reset_download_detail(self, book_id: str = "", title: str = "") -> None:
         self.download_detail_rows.clear()
