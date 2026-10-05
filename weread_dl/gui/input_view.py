@@ -150,7 +150,7 @@ class InputMixin:
             # v4.18.2：只记下当前剪贴板作为基准，不把开启前已复制的链接加入队列。
             self._reset_clipboard_baseline()
             self.clipboard_watch_status_var.set("剪贴板：监听中")
-            self._append_log("\n[clipboard] 已开启自动探测：从现在起复制的微信读书 Reader 链接将加入待下载队列"
+            self._append_log("\n[clipboard] 已开启自动探测：从现在起复制的微信读书阅读页/详情页链接将加入待下载队列"
                              "（开启前已在剪贴板里的内容不会加入）。\n")
         else:
             self.clipboard_watch_status_var.set("剪贴板：关闭")

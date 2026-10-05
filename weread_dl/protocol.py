@@ -227,6 +227,7 @@ def txt_to_xhtml(text: str) -> str:
 _RE_READER = re.compile(r"/web/reader/([0-9a-zA-Z]+)")
 _RE_DETAIL = re.compile(r"/web/bookDetail/([0-9a-zA-Z]+)")
 _RE_BOOKID = re.compile(r"[?&]bookId=(\d+)")
+_RE_SHARE_V = re.compile(r"/book-detail\?(?:[^#\s]*&)?v=([0-9a-zA-Z]+)")   # App 分享链接
 
 
 def unwr_hash(encoded: str) -> str:
@@ -293,7 +294,7 @@ def parse_book_ref(ref: str) -> str:
     m = _RE_BOOKID.search(s)
     if m:
         return m.group(1)
-    for rx in (_RE_READER, _RE_DETAIL):
+    for rx in (_RE_READER, _RE_DETAIL, _RE_SHARE_V):
         m = rx.search(s)
         if m:
             v = m.group(1).split("k", 1)[0]

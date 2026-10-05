@@ -66,19 +66,22 @@ def _parse_batch_book_refs(raw: str) -> Tuple[List[str], List[str]]:
 
 
 # v2.8：剪贴板只自动捕获 Reader 链接，不把普通数字、bookDetail 或其它文本误加入队列。
+# v4.18.3：阅读页、书籍详情页与 App 分享链接都识别（旧版只认 /web/reader/）。
 _RE_CLIPBOARD_READER_URL = re.compile(
-    r"https?://weread\.qq\.com/web/reader/[0-9A-Za-z]+(?:[^\s<>'\"]*)?",
+    r"https?://weread\.qq\.com/(?:web/(?:reader|bookDetail)/[0-9A-Za-z]+|book-detail\?)[^\s<>'\"]*",
     flags=re.I,
 )
 
 
 def _extract_clipboard_reader_refs(raw: str) -> Tuple[List[str], List[str]]:
-    """从任意剪贴板文本中提取微信读书 Reader 链接。
+    """从任意剪贴板文本中提取微信读书书籍链接。
 
     返回 (数字 bookId 列表, 对应原始链接列表)，按 bookId 去重并保持出现顺序。
     支持：
       https://weread.qq.com/web/reader/<encodedId>
       https://weread.qq.com/web/reader/<encodedId>#outline?noScroll=1
+      https://weread.qq.com/web/bookDetail/<encodedId>
+      https://weread.qq.com/book-detail?...&v=<encodedId>   （App 分享链接）
     以及聊天/Markdown 文本中混排的同类链接。
     """
     refs: List[str] = []

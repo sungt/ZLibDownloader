@@ -168,6 +168,13 @@ class GuiTest(TempEnvTestCase):
         self.poll()
         self.assertEqual(self.queued_ids(), ["29855984"])
 
+    def test_clipboard_accepts_book_detail_link(self):
+        self.app.clipboard_watch_var.set(True)
+        self.app._on_clipboard_watch_toggle()
+        self.copy("https://weread.qq.com/web/bookDetail/e2c320d0813ab96f1g0190a8")
+        self.poll()
+        self.assertEqual(self.queued_ids(), ["3300124019"])
+
     def test_clipboard_ignores_content_present_at_startup(self):
         from weread_dl.gui.app import WeReadDownloaderApp
         self.app.clipboard_watch_var.set(True)
