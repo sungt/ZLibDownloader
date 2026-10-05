@@ -137,6 +137,7 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.clipboard_watch_var = tk.BooleanVar(value=clip_saved)
         self.clipboard_watch_status_var = tk.StringVar(value="剪贴板：监听中" if clip_saved else "剪贴板：关闭")
         self._clipboard_last_text: Optional[str] = None
+        self._clipboard_last_seq: Optional[int] = None   # Windows 剪贴板变更序号
         self.batch_pending_refs: List[str] = []  # v3.7：兼容镜像，事实来源为 download_tasks
         self.batch_active_refs = set()
         # 自动探测仅 1 本并由“开始下载”走单本流程时，用于失败后进入统一“重试失败”队列。
@@ -204,6 +205,9 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                 self.tray_icon = None
 
         self.root.after(100, self._poll_queue)
+        # v4.18.2：启动时若监听已开启，先记下剪贴板现状作为基准——启动前复制的内容不入队。
+        if self.clipboard_watch_var.get():
+            self._reset_clipboard_baseline()
         self.root.after(650, self._poll_clipboard_watch)
 
     def _save_settings(self) -> None:

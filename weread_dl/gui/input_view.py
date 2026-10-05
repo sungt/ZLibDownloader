@@ -12,6 +12,18 @@ from ..sources.douban import _normalize_douban_booklist_url
 from ..storage import _program_dir
 from ..cookies import LoginCheck, check_login_online, inspect_cookie_file, is_in_program_folder, migrate_cookie_file, user_cookie_path
 
+def _clipboard_sequence_number():
+    """Windows 剪贴板变更序号（每次复制 +1）；非 Windows 或获取失败返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        value = int(ctypes.windll.user32.GetClipboardSequenceNumber())
+        return value or None
+    except Exception:
+        return None
+
+
 class InputMixin:
 
 
@@ -135,10 +147,11 @@ class InputMixin:
     def _on_clipboard_watch_toggle(self) -> None:
         """用户显式开关剪贴板监听；关闭时完全不读取剪贴板。"""
         if self.clipboard_watch_var.get():
-            self._clipboard_last_text = None
+            # v4.18.2：只记下当前剪贴板作为基准，不把开启前已复制的链接加入队列。
+            self._reset_clipboard_baseline()
             self.clipboard_watch_status_var.set("剪贴板：监听中")
-            self._append_log("\n[clipboard] 已开启自动探测：复制微信读书 Reader 链接将加入待下载队列；点‘开始下载’或‘批量下载’即可执行。\n")
-            self._scan_clipboard_once()
+            self._append_log("\n[clipboard] 已开启自动探测：从现在起复制的微信读书 Reader 链接将加入待下载队列"
+                             "（开启前已在剪贴板里的内容不会加入）。\n")
         else:
             self.clipboard_watch_status_var.set("剪贴板：关闭")
             self._append_log("\n[clipboard] 已关闭自动探测。\n")
@@ -155,16 +168,44 @@ class InputMixin:
             except Exception:
                 pass
 
-    def _scan_clipboard_once(self) -> None:
+    def _reset_clipboard_baseline(self) -> None:
+        """把剪贴板“现状”记为基准：之后只有新的复制动作才会被处理。"""
+        self._clipboard_last_seq = _clipboard_sequence_number()
         try:
             clip = self.root.clipboard_get()
+            self._clipboard_last_text = clip if isinstance(clip, str) else ""
         except Exception:
-            return
-        if not isinstance(clip, str):
-            return
-        if clip == self._clipboard_last_text:
-            return
-        self._clipboard_last_text = clip
+            self._clipboard_last_text = ""      # 剪贴板为空或非文本
+
+    def _scan_clipboard_once(self) -> None:
+        # Windows：用系统剪贴板变更序号判断“有没有新的复制”，同一链接再次复制也能识别；
+        # 其它系统退回到比较文本内容。
+        seq = _clipboard_sequence_number()
+        if seq is not None and self._clipboard_last_seq is not None:
+            if seq == self._clipboard_last_seq:
+                return
+            self._clipboard_last_seq = seq
+            try:
+                clip = self.root.clipboard_get()
+            except Exception:
+                return
+            if not isinstance(clip, str):
+                return
+            self._clipboard_last_text = clip
+        else:
+            try:
+                clip = self.root.clipboard_get()
+            except Exception:
+                return
+            if not isinstance(clip, str):
+                return
+            if self._clipboard_last_text is None:
+                # 尚无基准（理论上不会发生）：先记基准，不入队
+                self._clipboard_last_text = clip
+                return
+            if clip == self._clipboard_last_text:
+                return
+            self._clipboard_last_text = clip
         refs, _links = _extract_clipboard_reader_refs(clip)
         if not refs:
             return

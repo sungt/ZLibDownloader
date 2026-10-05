@@ -142,6 +142,60 @@ class GuiTest(TempEnvTestCase):
             from weread_dl.logs import log
             log.removeHandler(app2._log_handler)
 
+    # ── 剪贴板自动探测：只处理“开启之后”的复制 ──
+    LINK_A = "https://weread.qq.com/web/reader/ce032b305a9bc1ce0b0dd2a"            # 695233
+    LINK_B = "https://weread.qq.com/web/reader/73c32c5071c790f073c460a"            # 29855984
+
+    def copy(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+
+    def poll(self):
+        self.app._scan_clipboard_once()
+        self.root.update()
+
+    def queued_ids(self):
+        return sorted(r["book_id"] for r in self.app.download_tasks.items)
+
+    def test_clipboard_ignores_content_copied_before_enabling(self):
+        self.copy(self.LINK_A)                      # 开启前已在剪贴板
+        self.app.clipboard_watch_var.set(True)
+        self.app._on_clipboard_watch_toggle()
+        self.poll(); self.poll()
+        self.assertEqual(self.queued_ids(), [])
+        self.copy(self.LINK_B)                      # 开启后复制
+        self.poll()
+        self.assertEqual(self.queued_ids(), ["29855984"])
+
+    def test_clipboard_ignores_content_present_at_startup(self):
+        from weread_dl.gui.app import WeReadDownloaderApp
+        self.app.clipboard_watch_var.set(True)
+        self.app._save_settings()                   # 下次启动时监听已开启
+        self.copy(self.LINK_A)                      # 程序启动前已复制
+        root2 = tk.Toplevel(self.root)
+        app2 = WeReadDownloaderApp(root2)
+        try:
+            app2._scan_clipboard_once()
+            self.root.update()
+            self.assertEqual(sorted(r["book_id"] for r in app2.download_tasks.items), [])
+        finally:
+            from weread_dl.logs import log
+            log.removeHandler(app2._log_handler)
+
+    def test_clipboard_windows_sequence_detects_recopy_of_same_link(self):
+        import weread_dl.gui.input_view as IV
+        seq = [100]
+        self.patch(IV, "_clipboard_sequence_number", lambda: seq[0])
+        self.copy(self.LINK_A)
+        self.app.clipboard_watch_var.set(True)
+        self.app._on_clipboard_watch_toggle()       # 基准：序号 100
+        self.poll()
+        self.assertEqual(self.queued_ids(), [])
+        seq[0] = 101                                # 开启后再次复制同一个链接
+        self.poll()
+        self.assertEqual(self.queued_ids(), ["695233"])
+
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
         self.app.queue.put(("log", "之后的日志仍应显示\n"))
