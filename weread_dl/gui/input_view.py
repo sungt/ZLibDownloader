@@ -92,6 +92,29 @@ class InputMixin:
             self.out_var.set(p)
             self._save_settings()
 
+    def _browse_epubcheck(self) -> None:
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(
+            title="选择 epubcheck.jar（或 epubcheck 可执行文件）",
+            filetypes=[("EPUBCheck", "epubcheck.jar *.jar *.exe *.bat"), ("所有文件", "*.*")])
+        if p:
+            self.epubcheck_path_var.set(p)
+            self._save_settings()
+
+    def _update_preset_hint(self) -> None:
+        """输出预设旁的一句说明（v4.19）。"""
+        from ..presets import PRESET_ARCHIVE, PRESET_EPUB3, PRESET_KINDLE, normalize_preset
+        key = normalize_preset(self.output_preset_var.get())
+        hint = {
+            PRESET_KINDLE: "文字角标 + aside 弹注，文件名加 [Kindle]",
+            PRESET_EPUB3: "aside 脚注 + 无障碍角色，适合 Apple Books / Readest",
+            PRESET_ARCHIVE: "脚注等保持微信读书原样，便于自己再加工",
+        }.get(key, "多看弹注（与之前版本相同）")
+        try:
+            self.preset_hint_var.set(hint)
+        except Exception:
+            pass
+
     def _paste_cookie_dialog(self) -> None:
         tk, ttk = self.tk, self.ttk
         from tkinter import messagebox, filedialog

@@ -1,4 +1,4 @@
-# 微信读书 EPUB 下载器：代码结构说明（v4.17 起，当前 v4.18）
+# 微信读书 EPUB 下载器：代码结构说明（v4.17 起，当前 v4.19）
 
 > 给以后改代码的人（以及帮你写代码的 AI）看：先读这一页，再按“改什么 → 去哪个文件”定位。
 
@@ -23,9 +23,12 @@ weread_dl/
   ── 正文与成书 ──
   postprocess.py    完整性判定、多 body 合并、XHTML 修复、脚注转换、CSS 修复
   assets.py         图片下载/解包/改名、脚注角标
-  workspace.py      断点续传工作区 .resume-<bookId>
+  workspace.py      断点续传工作区 .resume-<bookId>（原始正文 + 逐章 CSS）
   cover.py          封面选择
-  epub.py           EPUB3 打包与自检
+  presets.py        输出预设：多看 / Kindle / 通用 EPUB3 / 原样存档（脚注转换与附加 CSS）
+  metadata.py       OPF 元数据：出版社、ISBN、简介、出版时间、译者
+  epub.py           EPUB3 打包（预设、Sigil 友好目录、多份 CSS）与自检
+  epubcheck.py      可选的 EPUBCheck 调用（远程资源降为警告）
   ── 选书来源 ──
   shelf.py          书架（Skill 接口 → 网页接口 → 缓存）
   sources/search.py   微信读书搜索（带缓存）、候选书可读性探测
@@ -77,3 +80,34 @@ GUI 按钮 → jobs._make_job_config() 生成 DownloadConfig（主线程读 Tk �
 `DownloadConfig.workers`（GUI“高级设置 → 并发章节”，命令行 `--workers`），默认 1，与旧版行为完全相同。
 2–3 时多章同时抓取；每章仍独立打开 Reader 刷新 psvts，图片落盘串行化，停止/跳过对所有线程生效。
 网络层另有全站限速，但并发仍可能更容易触发微信读书限流——出现大量重试时请改回 1。
+
+## 成品质量（v4.19）
+
+**工作区存原始正文，打包时才按预设转换。** 下载时只做 XML 修复（多 body 合并、重复属性、实体）和图片本地化，
+脚注保持微信读书原样写进 `.resume-<bookId>/text/`。打包时 `presets.apply_preset()` 再转换：
+
+| 预设 | 脚注写法 | 文件名 |
+|---|---|---|
+| 多看（duokan，默认） | `<sup><a class="duokan-footnote">图标</a></sup>` + 章末 `<ol class="duokan-footnote-content">`（与 v4.18 完全相同） | 书名.epub |
+| Kindle | `<a epub:type="noteref">[N]</a>` + `<aside epub:type="footnote">`，去掉孤立的“【注释】”标题 | 书名 [Kindle].epub |
+| 通用 EPUB3 | 同 Kindle，另加 `role="doc-noteref/doc-footnote/doc-backlink"` | 书名 [EPUB3].epub |
+| 原样存档 | 不转换；`qqreader-footnote` 图标改指本地 `note.png`，数字注的 hash 链接原样保留 | 书名 [原样存档].epub |
+
+Kindle / EPUB3 都是从多看形式再转一步，所以旧版工作区（章节已是多看形式）照样能打；只有“原样存档”需要重新下载才拿得到原始脚注（打包时会提示）。
+勾选“保留 .resume 工作区”后，换个预设再点一次下载，全部章节命中断点，只重新打包。
+
+**Sigil 友好**（`PackOptions.sigil`）：`OEBPS/Text/`、`Images/`、`Styles/`，nav 放 `Text/nav.xhtml`；生成 Sigil 同款 SVG 封面页 `Text/cover.xhtml`
+（首章若只是“封面”图片页就由它取代）；按正文与 CSS 的实际引用剔除未用图片。
+
+**逐章 CSS**：每章都请求 e_2；修复后的 CSS 按内容去重存到 `styles/<hash>.css`，章节 meta 里 `css=<hash>` 指向它。
+打包时用得最多的一份是 `style.css`，其余依次 `style-2.css`…，各章链接自己的那份；预设附加样式（封面、脚注）追加在每份末尾。
+旧工作区没有逐章 CSS 时用原来那份 `style.css`。
+
+**元数据**：`ReaderState.book_info` 保留 Reader 页完整 bookInfo，`metadata.BookMetadata` 整理后写入 OPF：
+`dc:publisher`、`dc:date`、`dc:identifier`（`urn:isbn:`）、`dc:description`、`dc:subject`、译者 `dc:contributor`（MARC 角色 trl）。
+`beginningChapterUid`（微信读书的“正文起点”）写进 nav landmarks 的 bodymatter 与 OPF guide 的 text。
+
+**自检**：`epub.validate_epub_report()` 从 container.xml 找 OPF，检查清单文件都存在、ZIP 文件都入清单、书脊条目有效、
+本地链接与锚点；正文/CSS 引用的远程资源列为**警告**（不影响清理工作区）。勾选 epubcheck 时再跑 `epubcheck.run_epubcheck()`，
+`RSC-006` 等远程资源错误降为警告，有消息时在 EPUB 旁写 `书名.epubcheck.txt`。设置环境变量 `EPUBCHECK_JAR` 后，
+`tests/test_presets.py` 会用真实 epubcheck 检查 4 种预设 × 是否 Sigil 共 8 种成品。

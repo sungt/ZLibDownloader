@@ -25,7 +25,8 @@ class EpubTest(TempEnvTestCase):
             nav = z.read("OEBPS/nav.xhtml").decode()
         self.assertIn(stable_book_uuid("695233"), opf)
         self.assertIn("<dc:title>测试书</dc:title>", opf)
-        self.assertEqual(nav.count("<li>"), 5)
+        toc = nav.split('epub:type="landmarks"')[0]
+        self.assertEqual(toc.count("<li>"), 5)
 
     def test_nested_toc(self):
         chs = [FakeChapter(1, "第一编", "<h1>第一编</h1>", words=0, level=1),
@@ -34,7 +35,8 @@ class EpubTest(TempEnvTestCase):
         path = self.build(chs)
         with zipfile.ZipFile(path) as z:
             nav = z.read("OEBPS/nav.xhtml").decode()
-        self.assertEqual(nav.count("<ol>"), 2)
+        toc = nav.split('epub:type="landmarks"')[0]
+        self.assertEqual(toc.count("<ol>"), 2)
 
     def test_validate_detects_broken_anchor(self):
         path = self.build()

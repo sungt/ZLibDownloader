@@ -2,6 +2,34 @@
 
 新版本在前。v4.17 起代码结构见 ARCHITECTURE.md；更早的逐版本原始文件可在 git 历史中查看。
 
+## v4.19.0 — 成品质量：元数据、输出预设、Sigil 友好、epubcheck、逐章 CSS
+
+- **OPF 元数据**：把 Reader 页 bookInfo 里的出版社、ISBN、出版时间、简介、分类、译者写进 OPF
+  （`dc:publisher` / `dc:date` / `urn:isbn:` / `dc:description` / `dc:subject` / 译者 `dc:contributor` 角色 trl）。
+  微信读书的“正文起点”写进 nav landmarks（bodymatter）与 OPF guide，封面页也标出。
+- **输出预设**（“下载环境”最后一行）：
+  - 多看：与之前完全相同（默认）；
+  - Kindle：文字角标 `[N]` + `<aside epub:type="footnote">` 弹注，去掉孤立的“【注释】”标题；
+  - 通用 EPUB3：同 Kindle，另加 doc-noteref / doc-footnote / doc-backlink 无障碍角色；
+  - 原样存档：脚注保持微信读书原样（图标改指本地 note.png），便于自己再加工。
+  非多看预设的文件名带 `[Kindle]` / `[EPUB3]` / `[原样存档]`，可与多看版并存。
+  断点工作区改存原始正文、打包时才按预设转换，保留工作区后换预设重下只需重新打包。
+- **Sigil 友好**（可选）：`Text/`、`Images/`、`Styles/` 目录；生成 Sigil 同款 SVG 封面页（取代只有一张图的“封面”章）；
+  剔除未被正文/样式引用的图片。
+- **epubcheck**（可选）：打包后调用 EPUBCheck（需 Java；自动查找程序目录 epubcheck 文件夹、Sigil 的 EpubCheck 插件，
+  也可在高级设置里指定 epubcheck.jar）。远程资源类错误（RSC-006 等）按警告计；有消息时在 EPUB 旁生成 `书名.epubcheck.txt`。
+- **逐章 CSS**：每章都取自己的样式；各章不一致时全部保留为 `style.css`、`style-2.css`……，各章链接自己的那份
+  （以前只用第 1 章的 CSS）。代价是每章多一次样式请求。
+- **自检加强**：从 container.xml 找 OPF（兼容 Sigil 目录），检查清单文件都存在、ZIP 里的文件都入了清单、书脊条目有效；
+  正文/CSS 引用的远程资源单独列为警告。
+- 命令行新增 `--preset`、`--sigil`、`--epubcheck`、`--epubcheck-path`。
+- 实测：EPUBCheck 5.3.0 检查 4 种预设 × 是否 Sigil 共 8 种成品，均为 0 错误 0 警告
+  （测试书与《帝王总统》940 条脚注的真实章节都检查过）；默认“多看”输出与 v4.18.9 除新增元数据/landmarks/guide 外逐字相同。
+- 稳健性：OPF/NCX 本身也做 XML 校验；书籍信息里夹带的控制字符（如 Word 软回车）会被清除，不再让 OPF 失效；
+  epubcheck 以 ASCII 临时文件名调用（书名含 •、™、&、% 也不受影响），找不到文件/jar 损坏等“没真正检查”的情况
+  如实报告为未运行，不会误报通过；Kindle/EPUB3 下没有正文引用的孤立注释保留为可见段落，不会被隐藏。
+- 新增 33 个测试（共 159 个）。
+
 ## v4.18.9 — 修复极短章节被误判残缺导致整本失败
 
 - 现象：《帝王总统（小阿瑟·M.施莱辛格史学经典）》用 v4.18.x 下载总是失败，老版 v3.2 却能下。

@@ -65,6 +65,7 @@ from .cookies import default_cookie_path
 from .downloader import MAX_WORKERS, DownloadConfig, download_book
 from .errors import WeReadError
 from .logs import setup_console_logging
+from .presets import DEFAULT_PRESET, preset_choices
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -97,6 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="打包成功后保留 .resume 工作区（默认成功后删除）")
     ap.add_argument("--dump-meta", action="store_true",
                     help="额外导出 meta.json（默认不落地，输出目录只留 .epub）")
+    ap.add_argument("--preset", default=DEFAULT_PRESET, choices=[k for k, _l in preset_choices()],
+                    help="输出预设：duokan=多看（默认）/ kindle=Kindle 弹注 / epub3=通用 EPUB3 / archive=原样存档")
+    ap.add_argument("--sigil", action="store_true",
+                    help="Sigil 友好：Text/ Images/ Styles/ 目录、生成 SVG 封面页、剔除未引用的图片")
+    ap.add_argument("--epubcheck", action="store_true", help="打包后调用 epubcheck 校验（需要 Java）")
+    ap.add_argument("--epubcheck-path", default="",
+                    help="epubcheck.jar（或其所在文件夹、epubcheck 可执行文件）的位置；默认自动查找")
     return ap
 
 
@@ -117,7 +125,8 @@ def config_from_argv(argv: List[str]) -> DownloadConfig:
         out_root=args.out_root, list_only=args.list, limit=args.limit, skip=args.skip,
         sleep=args.sleep, chapter_sleep=args.chapter_sleep, fresh=args.fresh,
         no_renew=args.no_renew, keep_workspace=args.keep_workspace,
-        dump_meta=args.dump_meta, workers=args.workers)
+        dump_meta=args.dump_meta, workers=args.workers, preset=args.preset, sigil=args.sigil,
+        epubcheck=bool(args.epubcheck or args.epubcheck_path), epubcheck_path=args.epubcheck_path)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

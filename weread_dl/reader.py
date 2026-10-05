@@ -12,7 +12,6 @@ from typing import Any, Dict, List, Tuple
 from .config import ROOT
 from .errors import ApiError, AuthError, ChapterError, LockedChapterError, ParseError
 from .logs import log
-from .postprocess import sanitize_book_css
 from .protocol import decode_content_shards, make_content_params, reader_url_for, txt_to_xhtml
 
 from typing import TYPE_CHECKING
@@ -35,6 +34,8 @@ class ReaderState:
     # 注意：登录状态不能从 Reader 页面的 user 字段判断（已登录用户该字段也可能为空），
     # 一律用 cookies.api_login_state() 调用需登录的接口确认。
     book_flags: Dict[str, Any] = field(default_factory=dict)
+    # v4.19：完整 bookInfo（出版社、ISBN、简介、出版时间、译者……），写进 OPF 元数据。
+    book_info: Dict[str, Any] = field(default_factory=dict)
 
 
 _ANY_TAG_RE = re.compile(r"<[A-Za-z!?/]")
@@ -76,6 +77,7 @@ def read_reader_state(reader_html: str) -> ReaderState:
         pclts=reader.get("pclts") or "",
         token=reader.get("token") or "",
         book_flags=flags,
+        book_info=dict(book_info) if isinstance(book_info, dict) else {},
     )
 
 
@@ -213,8 +215,9 @@ def fetch_chapter_xhtml(client: WeReadClient, book_id: str, chapter: Chapter,
                         want_css: bool = True) -> Tuple[str, str]:
     """返回 (xhtml_body_source, css)。css 仅 EPUB 书有；TXT 书返回转换后的 body。
 
-    v4.16.1：want_css=False 时不再请求 e_2 样式分片。整本书只保留一份 CSS，
-    旧版每章都请求 e_2 却只用第一章的结果，白白多一次请求和一次间隔等待。
+    v4.16.1：want_css=False 时不请求 e_2 样式分片。
+    v4.19：css 为解码后的原始 CSS（未做 font-size:0 修复），由调用方按内容去重后再修复，
+    避免每章重复打印同样的修复日志；各章 CSS 不同时全部保留。
     """
     # ① 每章重新打开 Reader 页刷新 psvts（插件同款：不跨章复用）
     referer = reader_url_for(book_id, chapter.uid)
@@ -259,7 +262,7 @@ def fetch_chapter_xhtml(client: WeReadClient, book_id: str, chapter: Chapter,
     css = ""
     if want_css:
         try:
-            css = sanitize_book_css(decode_content_shards(post("/web/book/chapter/e_2", style=True)))
+            css = decode_content_shards(post("/web/book/chapter/e_2", style=True))
         except FetchError:
             pass
     return xhtml, css

@@ -11,8 +11,12 @@ __pycache__/
 # 下载产物与断点工作区
 downloads/
 *.epub
+*.epubcheck.txt
 .resume-*/
 
 # 本地备份/待删除
 _backup/
 _to_delete/
+
+# 本地 EPUBCheck（自行下载，不进版本库）
+epubcheck*/

@@ -23,17 +23,20 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .assets import _load_note_icon, download_chapter_assets, download_remote_images, rewrite_image_sources
+from .assets import download_chapter_assets, download_remote_images, rewrite_image_sources
 from .client import WeReadClient
 from .config import DEFAULT_OUT_ROOT
 from .control import AnyEvent, JobControl, check_cancel, interruptible_sleep
 from .cookies import api_login_state, default_cookie_path, log_cookie_status
 from .cover import _image_dimensions, normalize_cover_url, select_cover_data
-from .epub import build_epub, choose_epub_output_path
+from .epub import PackOptions, build_epub, choose_epub_output_path
+from .epubcheck import EpubcheckReport, run_epubcheck
 from .errors import EpubBuildError, LockedChapterError, ParseError, PermissionDeniedError, WeReadError
 from .events import CH_CACHED, CH_DONE, CH_FAILED, CH_START, BookMeta, ChapterEvent, DownloadReporter, EpubBuilt
 from .logs import log
-from .postprocess import body_fragment_count, chapter_body_quality, convert_numeric_footnotes, dedup_tag_attributes, extract_body, fix_undefined_entities, replace_reader_builtin_images
+from .metadata import BookMetadata
+from .postprocess import body_fragment_count, chapter_body_quality, dedup_tag_attributes, extract_body, fix_undefined_entities, sanitize_book_css
+from .presets import DEFAULT_PRESET, normalize_preset, preset_label, preset_suffix, to_duokan
 from .protocol import md5_hex, parse_book_ref, reader_url_for
 from .reader import Chapter, FetchError, fetch_catalog, fetch_chapter_xhtml, open_reader_state, readable_chapters
 from .workspace import Workspace
@@ -60,6 +63,11 @@ class DownloadConfig:
     keep_workspace: bool = False                # 成功后保留 .resume 工作区
     dump_meta: bool = False                     # 额外导出 meta.json
     workers: int = 1                            # 并发章节数（实验，1~3）
+    # v4.19：成品质量
+    preset: str = DEFAULT_PRESET                # 输出预设：duokan / kindle / epub3 / archive
+    sigil: bool = False                         # Sigil 友好：Text/Images/Styles 目录、封面页、剔除未引用图片
+    epubcheck: bool = False                     # 打包后调用 epubcheck（需 Java）
+    epubcheck_path: str = ""                    # epubcheck.jar / 所在文件夹 / 可执行文件；空 = 自动查找
 
 
 @dataclass
@@ -70,6 +78,8 @@ class DownloadResult:
     author: str = ""
     epub_path: str = ""
     problems: List[str] = field(default_factory=list)     # EPUB 自检问题
+    warnings: List[str] = field(default_factory=list)     # 远程资源等提示（不影响成功）
+    epubcheck: Optional[EpubcheckReport] = None
     downloaded: int = 0                         # 本次新下载章数
     cached: int = 0                             # 断点命中章数
     failed_chapters: List[Tuple[int, str, str]] = field(default_factory=list)  # (序号, 标题, 原因)
@@ -89,6 +99,9 @@ class _Ctx:
         self.config = config
         self.css = css
         self.css_tries = 0
+        self.css_found = bool(css)
+        self.css_cache: Dict[str, str] = {}   # 原始 CSS 的 md5 → 工作区内容键（同样的 CSS 只修复/记录一次）
+        self.css_lock = threading.Lock()      # 逐章 CSS 的修复/落盘
         self.content_format = ["auto"]
         self.lock = threading.Lock()          # css / 计数
         self.locked = False                   # 已发现无权限章节：其余未下章节不再请求
@@ -147,6 +160,9 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     cover_url_raw = book_obj.get("cover") or record.get("cover") or state.cover or ""
     total_words = sum(c.words for c in chapters)
     log.info("  共 %d 章 / 约 %s 字" % (len(chapters), format(total_words, ",")))
+    meta = BookMetadata.from_book_info(state.book_info, title, author)
+    if meta.summary():
+        log.info("  [meta] %s" % meta.summary())
     reporter.book_meta(BookMeta(book_id=book_id, title=title, author=author,
                                 chapter_count=len(chapters), word_count=total_words))
     result = DownloadResult(code=0, book_id=book_id, title=title, author=author, chapters=chapters,
@@ -250,8 +266,6 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
         result.code = 2
         return result
 
-    _ensure_note_icon(ws, chapters, selected)
-
     # ── 封面 ──
     cover_data, cover_src, cover_source_label = select_cover_data(
         client, ws, chapters, cover_url_raw, first_reader_url)
@@ -268,23 +282,26 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
 
     # ── 打包（只打包 selected 范围；续传全集时 selected == chapters）──
     pack_chapters = selected if (config.skip or config.limit) else chapters
-    out_path, renamed_for_conflict = choose_epub_output_path(outdir, title, book_id)
+    preset = normalize_preset(config.preset)
+    out_path, renamed_for_conflict = choose_epub_output_path(outdir, title, book_id, preset_suffix(preset))
     if renamed_for_conflict:
         log.info("  [output] 检测到同名但不同 bookId 的 EPUB，已避免覆盖：%s" % os.path.basename(out_path))
+    log.info("  [output] 输出预设：%s%s" % (preset_label(preset), "（Sigil 友好目录）" if config.sigil else ""))
     view = _PackView(ws, chapters, pack_chapters)
     try:
-        out_path, problems = build_epub(out_path, title, author, book_id, reader_url_for(book_id),
-                                        pack_chapters, view, ctx.css, cover_data)
+        packed = build_epub(out_path, meta, book_id, reader_url_for(book_id), pack_chapters, view,
+                            cover_data, PackOptions(preset=preset, sigil=bool(config.sigil)))
     except WeReadError:
         raise
     except Exception as exc:
         raise EpubBuildError(str(exc)) from exc
-    result.epub_path, result.problems = out_path, list(problems)
+    out_path, problems = packed.path, packed.problems
+    result.epub_path, result.problems, result.warnings = out_path, list(problems), list(packed.warnings)
 
     if config.dump_meta:
         with open(os.path.join(outdir, "meta.json"), "w", encoding="utf-8") as fp:
             json.dump({
-                "bookId": book_id, "title": title, "author": author,
+                "bookId": book_id, "title": title, "author": author, "metadata": meta.to_dict(),
                 "cover": normalize_cover_url(cover_url_raw), "readerUrl": reader_url_for(book_id),
                 "chapters": [{"uid": c.uid, "title": c.title, "level": c.level, "words": c.words}
                              for c in chapters],
@@ -297,6 +314,8 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     log.info("     %d 章（新下 %d / 续传跳过 %d）/ %.1f KB / 用时 %ds" % (
         len(pack_chapters), result.downloaded, result.cached, size / 1024, elapsed))
     reporter.epub_built(EpubBuilt(out_path, list(problems), book_id))
+    for w in result.warnings[:10]:
+        log.info("  ⚠ %s" % w)
     if problems:
         log.info("  ⚠️ EPUB 校验发现 %d 个问题:" % len(problems))
         for p in problems[:10]:
@@ -306,6 +325,8 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
         if not config.keep_workspace:
             shutil.rmtree(ws.root, ignore_errors=True)
             log.info("  ✓ 已清理工作区（--keep-workspace 可保留）")
+    if config.epubcheck:
+        result.epubcheck = _run_epubcheck(out_path, config.epubcheck_path)
 
     client.persist_cookies()
     return result
@@ -365,20 +386,22 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
     visible_chars = 0
     expected_words = int(chapter.words or 0)
     last_reason = ""
+    # v4.19：每章都取自己的 CSS（e_2），各章不一致时打包全部保留。
+    # 本章取过一次（无论成功与否）后，同章重试不再请求；整本书前 3 章都没有 CSS 时视为无样式书，不再请求。
+    css_key = ""
+    css_done = False
     for attempt in range(1, MAX_CHAPTER_ATTEMPTS + 1):
         try:
             with ctx.lock:
-                want_css = (not ctx.css) and ctx.css_tries < CSS_MAX_TRIES
-                if want_css:
+                want_css = (not css_done) and (ctx.css_found or ctx.css_tries < CSS_MAX_TRIES)
+                if want_css and not ctx.css_found:
                     ctx.css_tries += 1
             xhtml, chapter_css = fetch_chapter_xhtml(
                 client, ctx.book_id, chapter, ctx.content_format, config.sleep, want_css=want_css)
-            # 立即保存：同章后续重试不再请求 e_2，不能让空值覆盖已取得的 CSS。
-            if chapter_css:
-                with ctx.lock:
-                    if not ctx.css:
-                        ctx.css = chapter_css
-                        ws.save_css(chapter_css)
+            if want_css:
+                css_done = True
+                if chapter_css:
+                    css_key = _store_chapter_css(ctx, chapter_css)
             body_count = body_fragment_count(xhtml)
             body = extract_body(xhtml)
             if body_count > 1:
@@ -428,20 +451,37 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
         body = rewrite_image_sources(body, ws.src_map)
         body, n_remote = download_remote_images(client, body, referer, ws.images_dir, ws.src_map, ws.written)
 
-    body, note_block = replace_reader_builtin_images(body)
-    if note_block:
-        body = body.rstrip() + "\n" + note_block
-    body = convert_numeric_footnotes(body)
-
-    # 图片/脚注改写后再做一次最终校验，防后处理意外清空正文。
-    ok_final, visible_final, expected_final, reason_final = chapter_body_quality(chapter, body)
+    # v4.19：工作区保存原始正文（脚注保持微信读书原样），打包时再按输出预设转换。
+    # 这里先按多看形式转换一次做最终校验，防脚注转换意外清空正文。
+    ok_final, visible_final, expected_final, reason_final = chapter_body_quality(chapter, to_duokan(body))
     if not ok_final:
         raise FetchError("章节后处理后完整性校验失败：%s" % reason_final)
-    ws.save_chapter(gi, chapter, body)
+    ws.save_chapter(gi, chapter, body, css_key)
 
     imgs = (" / 图 %d+%d" % (n_tar, n_remote)) if (n_tar or n_remote) else ""
     quality = ("正文 %d/%d" % (visible_final, expected_final)) if expected_final > 0 else "结构章"
     return quality + imgs
+
+
+def _store_chapter_css(ctx: _Ctx, raw_css: str) -> str:
+    """修复并保存一章的 CSS，返回工作区内容键。同样的 CSS 只修复、记录一次。"""
+    digest = md5_hex(raw_css)
+    # 整个“查缓存 → 修复 → 落盘”串行化：并发章节同时拿到同一份新 CSS 时只处理一次
+    with ctx.css_lock:
+        with ctx.lock:
+            key = ctx.css_cache.get(digest)
+        if key is not None:
+            return key
+        key = ctx.ws.save_chapter_css(sanitize_book_css(raw_css))
+        with ctx.lock:
+            ctx.css_cache[digest] = key
+            ctx.css_found = True
+            if not ctx.css:
+                ctx.css = raw_css
+            distinct = len(set(ctx.css_cache.values()))
+    if distinct > 1:
+        log.info("    [css] 本章样式与前面的章节不同，已另存（目前共 %d 份）" % distinct)
+    return key
 
 
 def _run_parallel(todo: List[Tuple[int, Chapter]], run_one: Callable[[int, Chapter], None],
@@ -479,31 +519,26 @@ def _run_parallel(todo: List[Tuple[int, Chapter]], run_one: Callable[[int, Chapt
         pool.shutdown(wait=True)
 
 
-def _ensure_note_icon(ws: Workspace, chapters: List[Chapter], selected: List[Chapter]) -> None:
-    """只要任一章节引用 ../images/note.png，就保证 EPUB 内存在该文件。
-
-    优先用从微信读书原资源抓到并重命名的真实图标；没有时用外部/内置 note_icon.png 兜底。
-    """
-    note_path = os.path.join(ws.images_dir, "note.png")
-    note_ref_count = 0
-    for c in selected:
-        gi = chapters.index(c) + 1
+def _run_epubcheck(out_path: str, custom_path: str) -> EpubcheckReport:
+    """调用 epubcheck；有错误/警告时在 EPUB 旁边写一份 .epubcheck.txt 报告。失败不影响下载结果。"""
+    log.info("  [epubcheck] 正在校验……")
+    check_cancel()
+    report = run_epubcheck(out_path, custom_path)
+    if not report.ran:
+        log.info("  [epubcheck] ⚠ %s" % report.summary())
+        return report
+    log.info("  [epubcheck] %s：%s" % (("✓ 通过" if not report.errors else "⚠ 未通过"), report.summary()))
+    for m in [m for m in report.messages if m.severity in ("FATAL", "ERROR")][:8]:
+        log.info("     - %s" % m.line()[:220])
+    if report.messages:
+        txt = os.path.splitext(out_path)[0] + ".epubcheck.txt"
         try:
-            with open(ws.chapter_path(gi), encoding="utf-8") as fp:
-                note_ref_count += fp.read().count("../images/note.png")
-        except OSError:
-            pass
-    if note_ref_count and not os.path.isfile(note_path):
-        note_icon = _load_note_icon()
-        if not note_icon:
-            raise EpubBuildError("正文存在脚注角标引用，但无法生成 images/note.png")
-        with open(note_path, "wb") as fp:
-            fp.write(note_icon)
-        ws.written["note.png"] = md5_hex(note_icon)
-        ws.src_map["note.png"] = "../images/note.png"
-        log.info("  [note] 未取得原始角标资源，已生成兜底 images/note.png")
-    elif note_ref_count:
-        log.info("  [note] 已确认角标图片: images/note.png（正文引用 %d 处）" % note_ref_count)
+            with open(txt, "w", encoding="utf-8") as fp:
+                fp.write(report.text_report(out_path))
+            log.info("  [epubcheck] 完整报告：%s" % txt)
+        except OSError as exc:
+            log.info("  [epubcheck] 报告写入失败：%s" % exc)
+    return report
 
 
 class _PackView:
@@ -516,3 +551,12 @@ class _PackView:
 
     def chapter_path(self, i: int) -> str:
         return self._ws.chapter_path(self._map[i])
+
+    def css_for(self, i: int) -> str:
+        """第 i 章（打包序号）使用的书籍 CSS；旧版工作区没有逐章 CSS 时用整本书那一份。"""
+        key = self._ws.chapter_css_key(self._map[i])
+        if key:
+            css = self._ws.load_chapter_css(key)
+            if css:
+                return css
+        return self._ws.load_css()

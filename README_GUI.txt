@@ -1,4 +1,4 @@
-微信读书 EPUB 下载器 v4.18
+微信读书 EPUB 下载器 v4.19
 ==========================
 
 把当前微信读书账号“有权阅读”的书下载为 EPUB（保留排版样式、图片、脚注、多级目录与封面）。
@@ -14,6 +14,7 @@
 - 或直接运行 dist\WeReadDownloader.exe（由 build_exe.bat 打包）；
 - 命令行：python WeReadDownloader_GUI.py <bookId 或 Reader/详情页链接>
     --list 只看目录   --workers 2 并发章节（实验）   --fresh 全部重下   --help 查看全部参数
+    --preset kindle|epub3|archive 输出预设   --sigil Sigil 友好目录   --epubcheck 打包后校验
 
 
 二、第一次使用：准备 Cookie
@@ -39,10 +40,34 @@
 - 失败原因会显示在下载队列与“历史记录”里（如“无阅读权限：第 17 章起只返回试读片段……”）。
 
 高级设置（默认折叠）：跳过前 N 章、只取前 N 章、分片/章节间隔、全部重下、跳过 Cookie 续期、
-保留 .resume 工作区、导出 meta.json、并发章节（1 = 顺序下载；2–3 为实验功能，可能触发限流）。
+保留 .resume 工作区、导出 meta.json、并发章节（1 = 顺序下载；2–3 为实验功能，可能触发限流）、
+epubcheck 位置。
 
 
-四、常见问题
+四、输出格式（“下载环境”最后一行）
+--------------------------------
+输出预设：
+- 多看（默认）：多看弹注写法，与之前版本完全相同；
+- Kindle：正文角标改为文字 [1]，注释放进 <aside epub:type="footnote">，Kindle 可点击弹出；文件名加 [Kindle]；
+- 通用 EPUB3：同上，另加无障碍角色，适合 Apple Books、Readest 等；文件名加 [EPUB3]；
+- 原样存档：脚注等保持微信读书原样（只把图标指向本地 note.png），便于自己在 Sigil 里加工；文件名加 [原样存档]。
+  v4.18 及以前留下的断点工作区里，脚注已经转成多看形式，原样存档需勾“全部重下”重新取。
+不同预设的文件名不同，可以并存。勾选“保留 .resume 工作区”后，换个预设再下载一次只需重新打包，不必重下。
+
+Sigil 友好：EPUB 内部用 Text/、Images/、Styles/ 目录；生成 Sigil 同款 SVG 封面页（取代只有一张图的“封面”章）；
+剔除没有被正文或样式引用的图片。
+
+完成后用 epubcheck 校验：需要本机装有 Java，并下载 EPUBCheck（https://github.com/w3c/epubcheck/releases），
+解压到程序目录下（如 epubcheck-5.3.0\epubcheck.jar），或在高级设置里指定 epubcheck.jar 的位置；
+装过 Sigil 的 EpubCheck 插件也能自动找到。结果写在日志里，有错误或警告时在 EPUB 旁边生成“书名.epubcheck.txt”。
+引用远程图片之类的问题只算警告（不影响阅读器打开）。
+
+成品元数据：出版社、ISBN、出版时间、简介、分类、译者都会写进 EPUB（Calibre、多看等能直接显示）；
+目录里会标出“正文起点”（微信读书打开书时跳到的位置）。
+书中各章样式不一致时，会全部保留为 style.css、style-2.css……，各章使用自己的那份。
+
+
+五、常见问题
 ------------
 - 总是失败、日志写“无阅读权限”：
   付费/会员书在没有权限时服务器只返回约 200 字试读片段。日志会说明是哪种情况——
@@ -52,7 +77,7 @@
 - 杀毒软件误报 exe：v4.18 起打包已关闭 UPX 压缩；仍误报时可改用“启动GUI.bat”源码运行。
 
 
-五、文件位置
+六、文件位置
 ------------
 用户目录 %APPDATA%\WeReadDownloader\：
   weread.qq.com_cookies.txt   登录 Cookie
@@ -62,11 +87,12 @@
   saved_results\              榜单/豆瓣匹配结果
   booklist_shortcuts.json     自定义书单入口
   cache.sqlite3               微信读书搜索缓存（3 天过期，可直接删除）
-输出目录：*.epub，以及未完成书的断点工作区 .resume-<bookId>\（成功后自动删除）。
+输出目录：*.epub（非多看预设带 [Kindle] 等后缀）、*.epubcheck.txt（启用校验且有问题时），
+以及未完成书的断点工作区 .resume-<bookId>\（成功后自动删除）。
 程序目录：weread_dl\ 代码、tests\ 测试、启动与打包脚本，可放心分享（不含 Cookie）。
 
 
-六、开发与打包
+七、开发与打包
 --------------
 - 运行测试：python run_tests.py（不联网、不读取真实 Cookie）；
 - 打包：双击 build_exe.bat —— 先跑测试，再按 WeReadDownloader.spec 打包（不使用 UPX），

@@ -34,8 +34,8 @@ class DownloadBookTest(TempEnvTestCase):
         self.assertEqual(statuses(rec, CH_START), [1, 2, 3, 4, 5])
         self.assertEqual(statuses(rec, CH_DONE), [1, 2, 3, 4, 5])
         self.assertIsInstance(rec.events[-1], EpubBuilt)
-        # e_2 只请求一次，CSS 写入 EPUB
-        self.assertEqual(srv.calls.get("e_2"), 1)
+        # v4.19：每章都取自己的 CSS（e_2 每章一次）；内容相同只保留一份 style.css
+        self.assertEqual(srv.calls.get("e_2"), 5)
         with zipfile.ZipFile(result.epub_path) as z:
             self.assertTrue(z.read("OEBPS/styles/style.css").decode().startswith(srv.css))
             text = z.read("OEBPS/text/chapter-003.xhtml").decode()
@@ -81,10 +81,17 @@ class DownloadBookTest(TempEnvTestCase):
         self.assertFalse(os.path.exists(os.path.join(self.out, "测试书.epub")))
 
     def test_css_retried_up_to_three_chapters(self):
+        # 前两章取不到 CSS，第 3 章起取到；之后每章继续取。没取到的章节用整本书的主样式
         srv = FakeServer(); srv.css_from_call = 3
         self.install_server(srv)
-        self.assertEqual(download_book(self.config()).code, 0)
-        self.assertEqual(srv.calls["e_2"], 3)
+        result = download_book(self.config())
+        self.assertEqual(result.code, 0)
+        self.assertEqual(srv.calls["e_2"], 5)
+        with zipfile.ZipFile(result.epub_path) as z:
+            names = z.namelist()
+            first = z.read("OEBPS/text/chapter-001.xhtml").decode()
+        self.assertNotIn("OEBPS/styles/style-2.css", names)
+        self.assertIn('href="../styles/style.css"', first)
 
     def test_book_without_css(self):
         srv = self.install_server(FakeServer(css=None))

@@ -494,6 +494,31 @@ class GuiTest(TempEnvTestCase):
         common = self.app._validate_common_inputs()
         self.assertEqual(self.app._make_job_config("695233", common).workers, 2)
 
+    # ── v4.19 输出格式 ──
+    def test_output_format_options_flow_into_config_and_persist(self):
+        from weread_dl.storage import _load_gui_settings
+        self.assertEqual(self.app.output_preset_var.get(), "多看")
+        self.assertEqual(list(self.app.output_preset_combo.cget("values")), ["多看", "Kindle", "通用 EPUB3", "原样存档"])
+        self.app.output_preset_var.set("Kindle")
+        self.assertIn("Kindle", self.app.preset_hint_var.get())
+        self.app.sigil_var.set(True)
+        self.app.epubcheck_var.set(True)
+        self.app.epubcheck_path_var.set(r"C:\tools\epubcheck.jar")
+        cfg = self.app._make_job_config("695233", self.app._validate_common_inputs())
+        self.assertEqual((cfg.preset, cfg.sigil, cfg.epubcheck, cfg.epubcheck_path),
+                         ("kindle", True, True, r"C:\tools\epubcheck.jar"))
+        saved = _load_gui_settings()
+        self.assertEqual((saved["output_preset"], saved["sigil_friendly"], saved["run_epubcheck"]),
+                         ("kindle", True, True))
+
+    def test_kindle_preset_download_through_gui(self):
+        self.app.output_preset_var.set("Kindle")
+        self.app._start_batch(["695233"], source="测试")
+        self.pump_until(self.worker_done)
+        self.assertEqual(self.app.download_tasks.get("695233")["status"], "completed")
+        self.assertTrue(self.app.last_epub.endswith("测试书 [Kindle].epub"))
+        self.assertEqual(self.app.download_tasks.get("695233").get("epub_path"), self.app.last_epub)
+
 
 if __name__ == "__main__":
     unittest.main()

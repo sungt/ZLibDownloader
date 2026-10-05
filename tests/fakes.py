@@ -24,6 +24,22 @@ PNG_1x1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
+def make_png(width: int, height: int) -> bytes:
+    """生成指定尺寸的纯色 PNG（封面测试用，避免被当成缩略图拒绝）。"""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes([200, 180, 150]) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+COVER_PNG = make_png(600, 800)
+
+
 def encode_payload(text: str) -> str:
     """decode_encoded_payload 的精确逆运算（测试专用）。"""
     b64 = base64.b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
@@ -85,6 +101,8 @@ class FakeServer:
         self.locked_from = None           # 第几章（1 起）开始需要权限；None = 全书免费
         self.renew_logs_in = False        # 续期是否能把游客恢复为已登录
         self.book_flags = {}              # 写进 bookInfo 的 paid/free/soldout/maxFreeChapter
+        self.book_info_extra = {}         # v4.19：写进 bookInfo 的出版社/ISBN/简介等
+        self.css_by_uid = {}              # v4.19：个别章节返回不同的 CSS（uid → css）
         self._pos = {c.uid: i for i, c in enumerate(self.chapters, 1)}
 
     def accessible(self, ch) -> bool:
@@ -102,6 +120,7 @@ class FakeServer:
         n = self._count("reader")
         info = {"bookId": self.book_id, "title": self.title, "author": self.author, "cover": ""}
         info.update(self.book_flags)
+        info.update(self.book_info_extra)
         reader = {"bookInfo": info}
         if not (self.missing_psvts == "always" or (self.missing_psvts == "once" and n == 1)):
             reader["psvts"] = "PSVTS"
@@ -129,7 +148,9 @@ class FakeServer:
                 n = self.calls["e_2"]
                 if self.css is None or n < self.css_from_call:
                     return b"{}"
-                return make_shards(self.css, 1)[0].encode()
+                ch = self._uid_by_e.get(params.get("c"))
+                css = self.css_by_uid.get(ch.uid, self.css) if ch is not None else self.css
+                return make_shards(css, 1)[0].encode()
             ch = self._uid_by_e[params["c"]]
             if ch.uid in self.fail_uids:
                 return b"{}"
@@ -148,6 +169,46 @@ class FakeServer:
         finally:
             with self.lock:
                 self._inflight -= 1
+
+
+def rich_chapters() -> List[FakeChapter]:
+    """接近真实微信读书 EPUB 书的章节：封面页、两种脚注、插图、跨章节旧式链接、正文起点。"""
+    hash_ = lambda k: "%032x" % k  # noqa: E731
+    numeric_ref = lambda a, b, n: '<a href="#%s" id="%s"><span class="text-sup">[%d]</span></a>' % (a, b, n)  # noqa: E731
+    numeric_def = lambda b, a, n, t: ('<p class="content"><a href="#%s" id="%s"><span class="">[%d]</span></a> %s</p>'
+                                      % (b, a, n, t))
+    para = "".join("<p>正文第%d段，内容充足，足够通过完整性校验。</p>" % k for k in range(30))
+    return [
+        FakeChapter(1, "封面", '<h1 class="frontCover"><img alt="封面" '
+                    'src="https://res.weread.qq.com/wrepub/CB_695233_frontcover.jpg"/></h1>', words=1),
+        FakeChapter(2, "版权信息", '<h1 class="copyRightTitle">版权信息</h1><p class="contentCR">书名：测试书</p>'
+                    '<p class="contentCR">ISBN：9787532798322</p>', words=30),
+        FakeChapter(3, "第一章 图注", '<h1>第一章 图注</h1>%s<p>甲乙丙<img alt="这是图标脚注&lt;一&gt;" '
+                    'class="qqreader-footnote" src="../Images/note.png"/>丁戊。</p>'
+                    '<p><img src="https://res.weread.qq.com/wrepub/pic1.png"/></p>'
+                    '<p>见<a href="../Text/chapter04_0001.xhtml#sec2">下一章第二节</a>。</p>' % para, words=400),
+        FakeChapter(4, "第二章 数字注", '<h1>第二章 数字注</h1>%s<p id="sec2">引文%s，再引%s。</p>'
+                    '<p class="content"><span class="bold">【注释】</span></p>%s%s'
+                    % (para, numeric_ref(hash_(1), hash_(2), 1), numeric_ref(hash_(3), hash_(4), 2),
+                       numeric_def(hash_(2), hash_(1), 1, "注释一的内容。"),
+                       numeric_def(hash_(4), hash_(3), 2, "注释二的<i>内容</i>。")), words=400),
+        FakeChapter(5, "后记", "<h1>后记</h1>%s" % para, words=400),
+    ]
+
+
+RICH_BOOK_INFO = {
+    "translator": "林国荣", "publisher": "上海译文出版社有限公司", "isbn": "9787532798322",
+    "intro": "★第一行简介\n【内容简介】第二行 & 特殊字符 <b>", "publishTime": "2025-06-01 00:00:00",
+    "category": "政治军事-政治", "categories": [{"title": "政治军事-政治"}],
+    "beginningChapterUid": 3, "isTraditionalChinese": False,
+}
+
+
+def rich_server() -> "FakeServer":
+    srv = FakeServer(chapters=rich_chapters(), css="p{text-indent:2em}\n.content{margin:0}")
+    srv.book_info_extra = dict(RICH_BOOK_INFO)
+    srv.css_by_uid = {5: "p{text-indent:0}\nh1{text-align:center}"}
+    return srv
 
 
 class MultiBookServer:
@@ -232,7 +293,7 @@ class FakeClient:
             return self.srv.shard(tail, data or {})
         if tail.endswith((".png", ".jpg")):
             self.srv._count("image")
-            return PNG_1x1
+            return COVER_PNG if "frontcover" in tail.lower() else PNG_1x1
         raise AssertionError("unexpected request %s" % url)
 
 

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from ..config import APP_VERSION
 from ..cookies import default_cookie_path, migrate_cookie_file
 from ..logs import QueueLogHandler, log
+from ..presets import DEFAULT_PRESET, normalize_preset, preset_choices, preset_label
 from ..sources.douban import DOUBAN_MATCH_PROFILES
 from ..storage import BooklistShortcutStore, DownloadHistory, PersistentDownloadQueue, SavedResultStore, _booklist_shortcuts_path, _download_history_path, _download_queue_path, _load_gui_settings, _program_dir, _save_gui_settings, _saved_results_dir
 from .booklist_nav import BooklistNavMixin
@@ -108,6 +109,12 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.keep_workspace_var = tk.BooleanVar(value=bool(self.saved_settings.get("keep_workspace", False)))
         self.dump_meta_var = tk.BooleanVar(value=bool(self.saved_settings.get("dump_meta", False)))
         self.workers_var = tk.StringVar(value=str(self.saved_settings.get("workers") or "1"))
+        # v4.19：成品质量——输出预设、Sigil 友好目录、epubcheck
+        self.output_preset_var = tk.StringVar(
+            value=preset_label(str(self.saved_settings.get("output_preset") or DEFAULT_PRESET)))
+        self.sigil_var = tk.BooleanVar(value=bool(self.saved_settings.get("sigil_friendly", False)))
+        self.epubcheck_var = tk.BooleanVar(value=bool(self.saved_settings.get("run_epubcheck", False)))
+        self.epubcheck_path_var = tk.StringVar(value=str(self.saved_settings.get("epubcheck_path") or ""))
         self.status_var = tk.StringVar(value="就绪")
         self.progress_var = tk.DoubleVar(value=0)
         # v3.3：显眼显示当前下载书名，并持续保留本次批量统计。
@@ -242,6 +249,10 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                 "keep_workspace": bool(self.keep_workspace_var.get()),
                 "dump_meta": bool(self.dump_meta_var.get()),
                 "workers": self.workers_var.get().strip() or "1",
+                "output_preset": normalize_preset(self.output_preset_var.get()),
+                "sigil_friendly": bool(self.sigil_var.get()),
+                "run_epubcheck": bool(self.epubcheck_var.get()),
+                "epubcheck_path": self.epubcheck_path_var.get().strip(),
                 "clipboard_watch": bool(self.clipboard_watch_var.get()),
                 "advanced_visible": bool(getattr(self, "advanced_visible", False)),
                 "download_detail_width": int(getattr(self, "download_detail_width", 330) or 330),
@@ -374,6 +385,23 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.cookie_status_label.grid(row=2, column=0, columnspan=7, sticky="w", pady=(7, 0))
         self.login_check_btn = ttk.Button(env, text="检查登录", command=self._start_login_check)
         self.login_check_btn.grid(row=2, column=7, sticky="e", pady=(7, 0))
+        # v4.19：输出格式（预设 / Sigil 友好 / epubcheck）
+        fmt = ttk.Frame(env)
+        fmt.grid(row=3, column=0, columnspan=8, sticky="w", pady=(7, 0))
+        ttk.Label(fmt, text="输出预设").pack(side="left")
+        self.output_preset_combo = ttk.Combobox(
+            fmt, textvariable=self.output_preset_var, state="readonly", width=12,
+            values=[label for _key, label in preset_choices()])
+        self.output_preset_combo.pack(side="left", padx=(6, 12))
+        self.output_preset_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_settings())
+        ttk.Checkbutton(fmt, text="Sigil 友好（Text/Images/Styles、封面页、剔除未用图片）",
+                        variable=self.sigil_var, command=self._save_settings).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="完成后用 epubcheck 校验", variable=self.epubcheck_var,
+                        command=self._save_settings).pack(side="left")
+        self.preset_hint_var = tk.StringVar(value="")
+        ttk.Label(fmt, textvariable=self.preset_hint_var, foreground="#777").pack(side="left", padx=(12, 0))
+        self.output_preset_var.trace_add("write", lambda *_a: self._update_preset_hint())
+        self._update_preset_hint()
 
         # ---------- 高级设置（默认折叠） ---------------------------------
         self.advanced_frame = ttk.LabelFrame(outer, text="高级下载设置", padding=8)
@@ -399,6 +427,13 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                     textvariable=self.workers_var).grid(row=2, column=1, padx=(4, 12), pady=(8, 0))
         ttk.Label(opts, text="（实验功能：1 = 与旧版相同的顺序下载；2–3 同时抓多章，可能触发限流）",
                   foreground="#777").grid(row=2, column=2, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="epubcheck").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(opts, textvariable=self.epubcheck_path_var).grid(
+            row=3, column=1, columnspan=5, sticky="ew", padx=(4, 6), pady=(8, 0))
+        ttk.Button(opts, text="浏览…", command=self._browse_epubcheck).grid(row=3, column=6, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="（epubcheck.jar 的位置；留空则自动查找程序目录 epubcheck 文件夹、"
+                             "Sigil 的 EpubCheck 插件。需要 Java）",
+                  foreground="#777").grid(row=4, column=0, columnspan=8, sticky="w", pady=(2, 0))
         if not self.advanced_visible:
             self.advanced_frame.grid_remove()
         else:
