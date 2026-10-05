@@ -16,7 +16,7 @@ import time
 from typing import Any, List, Optional
 
 SEARCH_CACHE_TTL = 3 * 24 * 3600
-_SCHEMA_VERSION = "v1"
+_SCHEMA_VERSION = "v2"   # v4.20：候选增加 translator 字段
 
 
 class SearchCache:
@@ -57,6 +57,9 @@ class SearchCache:
                 return None
             data = json.loads(rows)
             return data[:max(1, int(limit))] if isinstance(data, list) else None
+        except sqlite3.DatabaseError:
+            self._recover()
+            return None
         except Exception:
             return None
 
@@ -75,8 +78,31 @@ class SearchCache:
                     conn.commit()
                 finally:
                     conn.close()
+        except sqlite3.DatabaseError:
+            self._recover()
         except Exception:
             pass
+
+    def _recover(self) -> None:
+        """缓存库损坏或被删时：重建（只是缓存，丢了无妨），以前会整个会话都静默失效。"""
+        with self._lock:
+            self._ready = False
+            try:
+                conn = sqlite3.connect(self.path, timeout=5)
+                try:
+                    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                    return                      # 库本身没坏（多半是表被删），下次 _connect 会重建表
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                pass
+            try:
+                os.replace(self.path, self.path + ".corrupt")
+            except OSError:
+                try:
+                    os.remove(self.path)
+                except OSError:
+                    pass
 
     def clear(self) -> None:
         try:

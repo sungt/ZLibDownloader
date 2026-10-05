@@ -19,7 +19,7 @@ from ..protocol import weread_book_detail_url, weread_e
 from ..sources.douban import DOUBAN_MATCH_PROFILES, DOUBAN_MATCH_VERSION, READABILITY_VERSION, _collection_item_candidates, _douban_collection_item_to_book, _douban_list_kind, _douban_match_profile_label, _extract_douban_subject_books, _match_one_douban_book, _normalize_douban_booklist_url, _normalize_douban_match_options
 from ..sources.search import _weread_search_candidates
 from ..sources.textmatch import _normalize_match_text
-from ..sources.web import _external_request, _strip_html_text
+from ..sources.web import DoubanBlockedError, _external_request, _strip_html_text
 from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class DoubanMixin:
@@ -288,6 +288,8 @@ class DoubanMixin:
             seen_ids = set()
             page_title = "豆瓣书单"
             pages_loaded = 0
+            incomplete_note = ""
+            expected_total = 0
 
             if kind in ("series", "doulist"):
                 current_url = url
@@ -297,8 +299,18 @@ class DoubanMixin:
                     if not current_url or current_url in visited:
                         break
                     visited.add(current_url)
-                    raw = _external_request(current_url, referer=url)
+                    try:
+                        raw = _external_request(current_url, referer=url)
+                    except DoubanBlockedError as exc:
+                        if not books:
+                            raise
+                        incomplete_note = "豆瓣在第 %d 页要求验证，只读取到前 %d 本：%s" % (page_no, len(books), exc)
+                        break
                     page_html = raw.decode("utf-8", "replace")
+                    if page_no == 1:
+                        m_total = re.search(r"共\s*(\d{1,5})\s*(?:本|册|部|条|项)", _strip_html_text(page_html))
+                        if m_total:
+                            expected_total = int(m_total.group(1))
                     title_here, page_books, next_url = _extract_douban_subject_books(
                         page_html, current_url, start_rank=len(books) + 1)
                     if page_no == 1 and title_here:
@@ -343,7 +355,13 @@ class DoubanMixin:
                         "https://m.douban.com/rexxar/api/v2/subject_collection/%s/items?"
                         "start=%d&count=%d&items_only=1&for_mobile=1"
                     ) % (urllib.parse.quote(key, safe=""), start, count)
-                    raw = _external_request(api, referer=url, accept="application/json,text/plain,*/*")
+                    try:
+                        raw = _external_request(api, referer=url, accept="application/json,text/plain,*/*")
+                    except DoubanBlockedError as exc:
+                        if not books:
+                            raise
+                        incomplete_note = "豆瓣在第 %d 页要求验证，只读取到前 %d 本：%s" % (page_no, len(books), exc)
+                        break
                     try:
                         payload = json.loads(raw.decode("utf-8", "replace"))
                     except Exception as exc:
@@ -376,6 +394,8 @@ class DoubanMixin:
                         sc = payload.get("subject_collection")
                         if isinstance(sc, dict):
                             total = max(total, int(sc.get("total") or sc.get("subject_count") or 0))
+                    if total:
+                        expected_total = total
                     if total and start >= total:
                         break
                     if len(raw_items) < count or added == 0:
@@ -384,6 +404,12 @@ class DoubanMixin:
 
             if not books:
                 raise ParseError("豆瓣页面没有解析到图书。页面结构可能已变化，或豆瓣限制了当前访问。")
+            # v4.20：读取不完整时明确说出来（以前遇到验证页或翻页上限会悄悄停在中途）
+            if not incomplete_note and expected_total and len(books) < expected_total * 0.95:
+                incomplete_note = "豆瓣显示共 %d 本，只读取到 %d 本（可能有下架/重复条目，或翻页受限）" % (
+                    expected_total, len(books))
+            if incomplete_note:
+                self.queue.put(("log", "[douban] ⚠ 书单不完整：%s\n" % incomplete_note))
 
             match_options = _normalize_douban_match_options(match_options)
             self.queue.put(("log", "[douban] 书单解析完成：%s，共 %d 本；开始逐本匹配微信读书。策略：%s。\n" % (
@@ -391,7 +417,7 @@ class DoubanMixin:
             results, stats = self._run_douban_match_loop(
                 books, match_options, cookie_path=cookie_file, renew_cookie=renew_cookie)
             out_meta = {
-                "kind": kind, "key": key, "pages": pages_loaded,
+                "kind": kind, "key": key, "pages": pages_loaded, "incomplete": incomplete_note,
                 "total": stats.get("total", len(books)), "matched": stats.get("matched", 0),
                 "review": stats.get("review", 0), "not_found": stats.get("not_found", 0),
                 "search_error": stats.get("search_error", 0),

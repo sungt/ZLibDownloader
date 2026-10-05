@@ -339,12 +339,28 @@ def _epub_matches_book(path: str, book_id: str) -> bool:
         return False
 
 
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+
+
+def _safe_filename_stem(title: str, book_id: str, max_len: int = 80) -> str:
+    """Windows 安全的文件名主干：去掉非法字符和控制字符、避开保留名（CON、NUL…）、限制长度。"""
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "_", str(title or ""))
+    stem = re.sub(r"\s+", " ", stem).strip().strip(". ")[:max_len].rstrip(". ")
+    if not stem:
+        return str(book_id)
+    if stem.split(".")[0].upper() in _WIN_RESERVED:
+        stem = "_" + stem
+    return stem
+
+
 def choose_epub_output_path(outdir: str, title: str, book_id: str, suffix: str = "") -> Tuple[str, bool]:
     """同名书不覆盖：同一本可更新原文件，不同 bookId 自动追加 [bookId]。
 
     v4.19：suffix 为输出预设后缀（如 " [Kindle]"），不同预设的成品可以并存。
     """
-    safe_title = re.sub(r'[\\/:*?"<>|]', "_", str(title or "")).strip().rstrip(". ")[:80] or str(book_id)
+    # Windows 默认路径上限 260：输出目录很深时进一步缩短书名（留出 [bookId]、后缀和 .tmp 的余量）
+    room = 235 - len(os.path.abspath(outdir)) - len(suffix or "") - len(str(book_id)) - 12
+    safe_title = _safe_filename_stem(title, book_id, max_len=max(16, min(80, room)))
     safe_title += re.sub(r'[\\/:*?"<>|]', "_", suffix or "")
     base = os.path.join(outdir, safe_title + ".epub")
     if not os.path.exists(base) or _epub_matches_book(base, book_id):
@@ -614,120 +630,128 @@ def build_epub(out_path: str, meta: BookMetadata, book_id: str, book_url: str,
                         % ("style" if k == 0 else "style_%d" % (k + 1), path))
     spine: List[str] = []
     tmp = out_path + ".tmp"
-    with zipfile.ZipFile(tmp, "w") as z:
-        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
-        z.writestr(_zinfo("META-INF/container.xml"), CONTAINER_XML, compress_type=zipfile.ZIP_DEFLATED)
-        for path, content in css_files:
-            z.writestr(_zinfo("OEBPS/" + path), content.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    try:
+        with zipfile.ZipFile(tmp, "w") as z:
+            z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+            z.writestr(_zinfo("META-INF/container.xml"), CONTAINER_XML, compress_type=zipfile.ZIP_DEFLATED)
+            for path, content in css_files:
+                z.writestr(_zinfo("OEBPS/" + path), content.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
 
-        # 图片（已压缩格式直接 STORED，避免无意义 Deflate）
-        for img_no, (name, data) in enumerate(sorted(image_sources.items())):
-            ext = os.path.splitext(name)[1].lower().lstrip(".")
-            compress = zipfile.ZIP_STORED if ext in ("jpg", "jpeg", "png", "webp") else zipfile.ZIP_DEFLATED
-            arc = "OEBPS/%s/%s" % (layout.image_dir, name)
-            if data is None:
-                z.write(os.path.join(workspace.images_dir, name), arc, compress_type=compress)
-            else:
-                z.writestr(_zinfo(arc), data, compress_type=compress)
-            manifest.append('<item id="img_%04d" href="%s/%s" media-type="%s"/>'
-                            % (img_no, layout.image_dir, _xe(name), _IMAGE_MIME[ext]))
+            # 图片（已压缩格式直接 STORED，避免无意义 Deflate）
+            for img_no, (name, data) in enumerate(sorted(image_sources.items())):
+                ext = os.path.splitext(name)[1].lower().lstrip(".")
+                compress = zipfile.ZIP_STORED if ext in ("jpg", "jpeg", "png", "webp") else zipfile.ZIP_DEFLATED
+                arc = "OEBPS/%s/%s" % (layout.image_dir, name)
+                if data is None:
+                    z.write(os.path.join(workspace.images_dir, name), arc, compress_type=compress)
+                else:
+                    z.writestr(_zinfo(arc), data, compress_type=compress)
+                manifest.append('<item id="img_%04d" href="%s/%s" media-type="%s"/>'
+                                % (img_no, layout.image_dir, _xe(name), _IMAGE_MIME[ext]))
 
-        if cover_href:
-            z.writestr(_zinfo("OEBPS/%s/%s" % (layout.image_dir, cover_href)), cover_data,
-                       compress_type=zipfile.ZIP_STORED)
-            manifest.append('<item id="cover-image" href="%s/%s" media-type="%s" properties="cover-image"/>'
-                            % (layout.image_dir, cover_href, cover_mime))
+            if cover_href:
+                z.writestr(_zinfo("OEBPS/%s/%s" % (layout.image_dir, cover_href)), cover_data,
+                           compress_type=zipfile.ZIP_STORED)
+                manifest.append('<item id="cover-image" href="%s/%s" media-type="%s" properties="cover-image"/>'
+                                % (layout.image_dir, cover_href, cover_mime))
 
-        if cover_page:
-            w, h = _image_dimensions(cover_data)
-            img_rel = layout.rel("%s/%s" % (layout.image_dir, cover_href), layout.cover_page_href)
-            z.writestr(_zinfo("OEBPS/" + layout.cover_page_href), _svg_cover_page(img_rel, w, h, lang).encode("utf-8"),
-                       compress_type=zipfile.ZIP_DEFLATED)
-            manifest.append('<item id="cover-page" href="%s" media-type="application/xhtml+xml" properties="svg"/>'
-                            % layout.cover_page_href)
-            spine.append('<itemref idref="cover-page"/>')
+            if cover_page:
+                w, h = _image_dimensions(cover_data)
+                img_rel = layout.rel("%s/%s" % (layout.image_dir, cover_href), layout.cover_page_href)
+                z.writestr(_zinfo("OEBPS/" + layout.cover_page_href), _svg_cover_page(img_rel, w, h, lang).encode("utf-8"),
+                           compress_type=zipfile.ZIP_DEFLATED)
+                manifest.append('<item id="cover-page" href="%s" media-type="application/xhtml+xml" properties="svg"/>'
+                                % layout.cover_page_href)
+                spine.append('<itemref idref="cover-page"/>')
 
-        for i, ch in enumerate(chapters, 1):
-            if i == skip_index:
-                continue
-            href = layout.chapter_href(i)
-            css_rel = layout.rel(css_files[css_index[i - 1]][0], href)
-            body = docs[i - 1]
-            z.writestr(_zinfo("OEBPS/" + href), _chapter_doc(ch.title, css_rel, body, lang),
-                       compress_type=zipfile.ZIP_DEFLATED)
-            cid = "chapter_%03d" % i
-            props = ' properties="svg"' if re.search(r"<svg\b", body, flags=re.I) else ""
-            manifest.append('<item id="%s" href="%s" media-type="application/xhtml+xml"%s/>' % (cid, href, props))
-            spine.append('<itemref idref="%s"/>' % cid)
-
-        # 导航：目录 + landmarks（封面 / 正文起点）
-        nav_rel = lambda h: layout.rel(h, layout.nav_href)  # noqa: E731
-        cover_target = layout.cover_page_href if cover_page else (
-            layout.chapter_href(1) if n and _is_explicit_cover_chapter(chapters[0].title) else "")
-        start_target = ""
-        if meta.start_chapter_uid:
             for i, ch in enumerate(chapters, 1):
-                if str(ch.uid) == meta.start_chapter_uid and i != skip_index:
-                    start_target = layout.chapter_href(i)
-                    break
-        landmarks = []
-        if cover_target:
-            landmarks.append('<li><a epub:type="cover" href="%s">封面</a></li>' % nav_rel(cover_target))
-        # 注意：不放指向 nav 自身的 toc 条目——nav 不在书脊里，epubcheck 会报 RSC-011
-        if start_target:
-            landmarks.append('<li><a epub:type="bodymatter" href="%s">正文</a></li>' % nav_rel(start_target))
-        nav = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<!DOCTYPE html>\n'
-            '<html xmlns="http://www.w3.org/1999/xhtml" '
-            'xmlns:epub="http://www.idpf.org/2007/ops" lang="%s" xml:lang="%s">\n'
-            '<head><meta charset="utf-8"/><title>目录</title>'
-            '<link rel="stylesheet" type="text/css" href="%s"/></head>\n'
-            '<body>\n<nav epub:type="toc" id="toc">\n  <h2>目录</h2>\n  <ol>\n' % (lang, lang, nav_rel(css_files[0][0]))
-            + _nav_items(tree, href_of=lambda i: nav_rel(href_of(i))) +
-            '\n  </ol>\n</nav>\n'
-            + (('<nav epub:type="landmarks" id="landmarks" hidden="hidden">\n  <h2>导航</h2>\n  <ol>\n    '
-                + "\n    ".join(landmarks) + '\n  </ol>\n</nav>\n') if landmarks else '')
-            + '</body>\n</html>\n'
-        )
-        z.writestr(_zinfo("OEBPS/" + layout.nav_href), nav.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+                if i == skip_index:
+                    continue
+                href = layout.chapter_href(i)
+                css_rel = layout.rel(css_files[css_index[i - 1]][0], href)
+                body = docs[i - 1]
+                z.writestr(_zinfo("OEBPS/" + href), _chapter_doc(ch.title, css_rel, body, lang),
+                           compress_type=zipfile.ZIP_DEFLATED)
+                cid = "chapter_%03d" % i
+                props = ' properties="svg"' if re.search(r"<svg\b", body, flags=re.I) else ""
+                manifest.append('<item id="%s" href="%s" media-type="application/xhtml+xml"%s/>' % (cid, href, props))
+                spine.append('<itemref idref="%s"/>' % cid)
 
-        ncx = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
-            "  <head>\n"
-            '    <meta name="dtb:uid" content="%s"/>\n'
-            '    <meta name="dtb:depth" content="1"/>\n'
-            '    <meta name="dtb:totalPageCount" content="0"/>\n'
-            '    <meta name="dtb:maxPageNumber" content="0"/>\n'
-            "  </head>\n"
-            "  <docTitle><text>%s</text></docTitle>\n"
-            "  <navMap>\n%s\n  </navMap>\n</ncx>\n"
-        ) % (_xe(book_uuid), _xe(meta.title), _ncx_points(tree, [0], href_of=href_of))
-        z.writestr(_zinfo("OEBPS/toc.ncx"), ncx.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+            # 导航：目录 + landmarks（封面 / 正文起点）
+            nav_rel = lambda h: layout.rel(h, layout.nav_href)  # noqa: E731
+            cover_target = layout.cover_page_href if cover_page else (
+                layout.chapter_href(1) if n and _is_explicit_cover_chapter(chapters[0].title) else "")
+            start_target = ""
+            if meta.start_chapter_uid:
+                for i, ch in enumerate(chapters, 1):
+                    if str(ch.uid) == meta.start_chapter_uid and i != skip_index:
+                        start_target = layout.chapter_href(i)
+                        break
+            landmarks = []
+            if cover_target:
+                landmarks.append('<li><a epub:type="cover" href="%s">封面</a></li>' % nav_rel(cover_target))
+            # 注意：不放指向 nav 自身的 toc 条目——nav 不在书脊里，epubcheck 会报 RSC-011
+            if start_target:
+                landmarks.append('<li><a epub:type="bodymatter" href="%s">正文</a></li>' % nav_rel(start_target))
+            nav = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<!DOCTYPE html>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" '
+                'xmlns:epub="http://www.idpf.org/2007/ops" lang="%s" xml:lang="%s">\n'
+                '<head><meta charset="utf-8"/><title>目录</title>'
+                '<link rel="stylesheet" type="text/css" href="%s"/></head>\n'
+                '<body>\n<nav epub:type="toc" id="toc">\n  <h2>目录</h2>\n  <ol>\n' % (lang, lang, nav_rel(css_files[0][0]))
+                + _nav_items(tree, href_of=lambda i: nav_rel(href_of(i))) +
+                '\n  </ol>\n</nav>\n'
+                + (('<nav epub:type="landmarks" id="landmarks" hidden="hidden">\n  <h2>导航</h2>\n  <ol>\n    '
+                    + "\n    ".join(landmarks) + '\n  </ol>\n</nav>\n') if landmarks else '')
+                + '</body>\n</html>\n'
+            )
+            z.writestr(_zinfo("OEBPS/" + layout.nav_href), nav.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
 
-        guide = []
-        if cover_target:
-            guide.append('<reference type="cover" title="封面" href="%s"/>' % cover_target)
-        guide.append('<reference type="toc" title="目录" href="%s"/>' % layout.nav_href)
-        if start_target:
-            guide.append('<reference type="text" title="正文" href="%s"/>' % start_target)
-        opf = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
-            'unique-identifier="bookid" xml:lang="%s">\n'
-            '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
-            "%s"
-            "  </metadata>\n  <manifest>\n    %s\n  </manifest>\n"
-            '  <spine toc="toc">\n    %s\n  </spine>\n'
-            "  <guide>\n    %s\n  </guide>\n</package>\n"
-        ) % (
-            lang,
-            opf_metadata_xml(meta, book_uuid, book_url, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                             bool(cover_href)),
-            "\n    ".join(manifest), "\n    ".join(spine), "\n    ".join(guide),
-        )
-        z.writestr(_zinfo("OEBPS/content.opf"), opf.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+            ncx = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
+                "  <head>\n"
+                '    <meta name="dtb:uid" content="%s"/>\n'
+                '    <meta name="dtb:depth" content="1"/>\n'
+                '    <meta name="dtb:totalPageCount" content="0"/>\n'
+                '    <meta name="dtb:maxPageNumber" content="0"/>\n'
+                "  </head>\n"
+                "  <docTitle><text>%s</text></docTitle>\n"
+                "  <navMap>\n%s\n  </navMap>\n</ncx>\n"
+            ) % (_xe(book_uuid), _xe(meta.title), _ncx_points(tree, [0], href_of=href_of))
+            z.writestr(_zinfo("OEBPS/toc.ncx"), ncx.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+
+            guide = []
+            if cover_target:
+                guide.append('<reference type="cover" title="封面" href="%s"/>' % cover_target)
+            guide.append('<reference type="toc" title="目录" href="%s"/>' % layout.nav_href)
+            if start_target:
+                guide.append('<reference type="text" title="正文" href="%s"/>' % start_target)
+            opf = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
+                'unique-identifier="bookid" xml:lang="%s">\n'
+                '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+                "%s"
+                "  </metadata>\n  <manifest>\n    %s\n  </manifest>\n"
+                '  <spine toc="toc">\n    %s\n  </spine>\n'
+                "  <guide>\n    %s\n  </guide>\n</package>\n"
+            ) % (
+                lang,
+                opf_metadata_xml(meta, book_uuid, book_url, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                 bool(cover_href)),
+                "\n    ".join(manifest), "\n    ".join(spine), "\n    ".join(guide),
+            )
+            z.writestr(_zinfo("OEBPS/content.opf"), opf.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    except BaseException:
+        # v4.20：写到一半出错（磁盘满、图片被删……）时不留下半个 .tmp 文件
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
     if fixed_cross_links:
         log.info("  [link] 已修复跨章节链接: %d 处" % fixed_cross_links)
@@ -740,9 +764,17 @@ def build_epub(out_path: str, meta: BookMetadata, book_id: str, book_url: str,
             log.info("  [sigil] 已生成封面页 %s%s" % (layout.cover_page_href,
                                                  "（取代原“封面”章）" if skip_index else ""))
 
-    os.replace(tmp, out_path)
-    problems, warnings = validate_epub_report(out_path)
-    return PackResult(out_path, problems, pack_warnings + warnings)
+    # v4.20：先自检临时文件；有问题且原来已有同一本书的成品时，不覆盖原来的好文件，
+    # 新文件另存为“书名 (自检有问题).epub”，方便对比。
+    problems, warnings = validate_epub_report(tmp)
+    final = out_path
+    if problems and os.path.isfile(out_path):
+        stem, ext = os.path.splitext(out_path)
+        final = stem + " (自检有问题)" + ext
+        pack_warnings.append("新打包的文件自检有问题，没有覆盖原来的 %s；新文件另存为 %s"
+                             % (os.path.basename(out_path), os.path.basename(final)))
+    os.replace(tmp, final)
+    return PackResult(final, problems, pack_warnings + warnings)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -845,11 +877,16 @@ def validate_epub_report(path: str) -> Tuple[List[str], List[str]]:
             if re.search(r'\bsrc\s*=\s*["\'][^"\']*frontcover[^"\']*["\']', txt, flags=re.I):
                 problems.append("%s 仍引用未重写的 frontcover 封面占位图" % n.filename)
             aset = set()
+            dup_ids = []
             for elem in root.iter():
                 for key in ("id", "name", "{http://www.w3.org/XML/1998/namespace}id"):
                     val = elem.attrib.get(key)
                     if val:
+                        if key != "name" and val in aset and val not in dup_ids:
+                            dup_ids.append(val)
                         aset.add(val)
+            if dup_ids:
+                problems.append("%s 有重复的 id：%s" % (n.filename, "、".join(dup_ids[:5])))
             anchors[n.filename] = aset
 
         remote: Dict[str, List[str]] = {}

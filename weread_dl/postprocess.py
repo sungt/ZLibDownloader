@@ -331,21 +331,33 @@ def replace_reader_builtin_images(xhtml: str) -> str:
             </ol>
     返回 (转换后 xhtml, 章末注释块 HTML 或 "")。
     """
-    notes: List[str] = []
+    notes: List[Tuple[int, str]] = []
+    # v4.20：编号避开本章已有的 note_N / noteref_N（以前可能与原书 id 重复）
+    taken = {int(x) for x in re.findall(r'\bid=["\'](?:note|noteref)_(\d+)["\']', xhtml)}
+    counter = [0]
+
+    def _next_n() -> int:
+        counter[0] += 1
+        while counter[0] in taken:
+            counter[0] += 1
+        return counter[0]
 
     def _rep(m: "re.Match[str]") -> str:
-        attrs = m.group(1) + m.group(2)
-        alt_m = re.search(r'alt="([^"]*)"', attrs)
-        note_text = html.unescape(alt_m.group(1)).strip() if alt_m else ""
-        notes.append(note_text)
-        n = len(notes)
+        tag = m.group(0)
+        attrs = {am.group(1).lower(): am.group(2)[1:-1] for am in _ATTR_RE.finditer(tag)}
+        if "qqreader-footnote" not in attrs.get("class", "").split():
+            return tag
+        # v4.20：属性顺序、单双引号都不影响识别（以前要求 class 写在 src 前面）
+        note_text = html.unescape(attrs.get("alt", "")).strip()
+        n = _next_n()
+        notes.append((n, note_text))
         return (
             '<sup><a epub:type="noteref" class="duokan-footnote" '
             'href="#note_%d" id="noteref_%d">'
             '<img alt="" src="../images/note.png"/></a></sup>'
             % (n, n))
 
-    body = _FOOTNOTE_IMG_RE.sub(_rep, xhtml)
+    body = re.sub(r"<img\b[^>]*>", _rep, xhtml, flags=re.I)
 
     if not notes:
         return body, ""
@@ -353,7 +365,7 @@ def replace_reader_builtin_images(xhtml: str) -> str:
         '  <li class="duokan-footnote-item" id="note_%d">'
         '<p class="footnote"><a href="#noteref_%d">◎</a>%s</p></li>'
         % (i, i, html.escape(t))
-        for i, t in enumerate(notes, 1))
+        for i, t in notes)
     return body, '<ol class="duokan-footnote-content">\n%s\n</ol>' % items
 
 
@@ -413,16 +425,21 @@ def convert_numeric_footnotes(xhtml: str) -> str:
     # ② 替换正文引用（按出现顺序编号）
     referenced = set()
 
+    ref_count: Dict[str, int] = {}
+
     def _rep_ref(m: "re.Match[str]") -> str:
         note_hash, _ref_hash, num = m.groups()
         if note_hash not in defs:
             return m.group(0)
         n = _seq(note_hash)
         referenced.add(note_hash)
+        # v4.20：同一条注被正文引用多次时，第二处起 id 加后缀，避免重复 id（epubcheck 报错）
+        ref_count[note_hash] = ref_count.get(note_hash, 0) + 1
+        rid = "noteref_%d" % n if ref_count[note_hash] == 1 else "noteref_%d_%d" % (n, ref_count[note_hash])
         return (
             '<sup><a epub:type="noteref" class="duokan-footnote" '
-            'href="#note_%d" id="noteref_%d">[%s]</a></sup>'
-            % (n, n, num))
+            'href="#note_%d" id="%s">[%s]</a></sup>'
+            % (n, rid, num))
 
     body = _NUM_NOTEREF_RE.sub(_rep_ref, xhtml)
 

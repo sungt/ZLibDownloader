@@ -40,9 +40,24 @@ def image_extension_and_type(data: bytes) -> Tuple[str, str]:
     return "", ""
 
 
+_NOTE_ASSET_RE = re.compile(r"(?:cb_[0-9a-z]+_)?note\.png", re.I)
+
+
 def _is_note_asset_name(name: str) -> bool:
-    """微信读书角标图通常形如 CB_25790440_note.png，统一识别为 note.png。"""
-    return "note.png" in posixpath.basename(name or "").lower()
+    """微信读书角标图形如 CB_25790440_note.png / note.png，统一识别为 note.png。
+
+    v4.20：只认这两种完整文件名。以前“文件名含 note.png”就算，footnote.png、keynote.png
+    这类正文插图会被存成 note.png，插图丢失、全书脚注图标也被换掉。
+    """
+    return bool(_NOTE_ASSET_RE.fullmatch(posixpath.basename(name or "")))
+
+
+def _write_atomic(path: str, data: bytes) -> None:
+    """先写临时文件再替换：中途崩溃不会留下截断的图片（续传时会被当成好图打包）。"""
+    tmp = path + ".part"
+    with open(tmp, "wb") as fp:
+        fp.write(data)
+    os.replace(tmp, path)
 
 
 def save_image(images_dir: str, stem: str, data: bytes,
@@ -60,14 +75,19 @@ def save_image(images_dir: str, stem: str, data: bytes,
     # EPUB 正文/转换后的 noteref 固定引用 ../images/note.png，故统一归一化。
     filename = "note.png" if is_note else original_filename
     digest = md5_hex(data)
+    # v4.20：Windows 文件名不区分大小写，a.PNG 与 a.png 会互相覆盖；按不区分大小写比对已有文件
+    if filename not in written:
+        for existing in written:
+            if existing.lower() == filename.lower():
+                filename = existing
+                break
 
     if filename in written:
         if is_note:
             # 角标始终保持唯一 canonical 文件名 note.png。即使不同章节携带的
             # 图标内容略有差异，也直接更新 note.png，绝不生成 note_xxxxx.png。
             if written[filename] != digest:
-                with open(os.path.join(images_dir, filename), "wb") as fp:
-                    fp.write(data)
+                _write_atomic(os.path.join(images_dir, filename), data)
                 written[filename] = digest
         elif written[filename] != digest:
             filename = "%s_%s%s" % (os.path.splitext(filename)[0], digest[:8], ext)
@@ -79,8 +99,7 @@ def save_image(images_dir: str, stem: str, data: bytes,
             return href
 
     if filename not in written:
-        with open(os.path.join(images_dir, filename), "wb") as fp:
-            fp.write(data)
+        _write_atomic(os.path.join(images_dir, filename), data)
         written[filename] = digest
 
     href = "images/" + filename

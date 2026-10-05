@@ -9,16 +9,37 @@ import re
 import unicodedata
 from typing import List
 
+from .t2s import to_simplified
+
 
 def _normalize_match_text(value: str) -> str:
-    value = unicodedata.normalize("NFKC", html.unescape(str(value or ""))).lower()
+    # v4.20：繁体转简体后再比较（《槍炮、病菌與鋼鐵》=《枪炮、病菌与钢铁》）
+    value = to_simplified(unicodedata.normalize("NFKC", html.unescape(str(value or "")))).lower()
     return re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", value)
 
 
-def _title_core(value: str) -> str:
+_SUBTITLE_SPLIT_RE = re.compile(r"\s*(?:[:：]|——|—|–|\s-\s|·\s)\s*")
+_TRAILING_BRACKET_RE = re.compile(r"\s*[（(【\[〔][^（()）【】\[\]〔〕]{0,40}[）)】\]〕]\s*$")
+
+
+def title_core_raw(value: str) -> str:
+    """书名主干（未归一化）：去掉副标题（： —— — –）和末尾的括号说明（插图版、精装、丛书名、卷次……）。
+
+    v4.20：以前只按“：”和少数版本词切分，《万历十五年——中国明朝的衰落》《活着（精装版）》都对不上原书名。
+    卷次另由 volume_token() 单独比较，这里一并去掉不影响“上/下册不能互配”。
+    """
     value = unicodedata.normalize("NFKC", str(value or "")).strip()
-    parts = re.split(r"\s*[:：]\s*|\s*[（(]\s*(?:第?\d+版|修订版|新版|全\d+册).*", value, maxsplit=1)
-    return _normalize_match_text(parts[0] if parts else value)
+    core = _SUBTITLE_SPLIT_RE.split(value, maxsplit=1)[0].strip() or value
+    for _ in range(3):
+        stripped = _TRAILING_BRACKET_RE.sub("", core).strip()
+        if not stripped or stripped == core:
+            break
+        core = stripped
+    return core
+
+
+def _title_core(value: str) -> str:
+    return _normalize_match_text(title_core_raw(value))
 
 
 def _similarity(a: str, b: str) -> float:

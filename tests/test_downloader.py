@@ -255,6 +255,59 @@ class CircuitBreakerTest(TempEnvTestCase):
     def test_auth_error_stops_immediately(self):
         from weread_dl.errors import AuthError
         srv, msg = self.run_with(AuthError)
-        self.assertEqual(srv.calls["e_0"], 1)
+        self.assertEqual(srv.calls["e_0"], 2)          # 续期后重试一次，仍失效就停止整本
         self.assertIn("Cookie", msg)
+
+
+class NetworkDetailTest(unittest.TestCase):
+    """v4.20 网络细节。"""
+
+    def test_json_error_from_content_endpoint(self):
+        from weread_dl.errors import ApiError, AuthError
+        from weread_dl.reader import _raise_for_json_error
+        with self.assertRaises(AuthError):
+            _raise_for_json_error("e_0", '{"errCode":-2012,"errMsg":"登录超时"}')
+        with self.assertRaises(ApiError):
+            _raise_for_json_error("e_0", '{"errCode":-1,"errMsg":"系统繁忙"}')
+        _raise_for_json_error("e_0", '{"bookId":"1","chapterUid":2}')      # TXT 书元数据：不是错误
+        _raise_for_json_error("e_0", "ABCDEF0123")                           # 正常分片
+
+    def test_txt_preview_detected(self):
+        from weread_dl.reader import is_txt_preview
+        preview = "第一章\n" + "无权限时服务器返回的试读文字。" * 12 + "..."
+        self.assertTrue(is_txt_preview(preview, 3000))
+        self.assertFalse(is_txt_preview(preview, 150))               # 本来就是短章
+        self.assertFalse(is_txt_preview("正文" * 300 + "...", 3000))   # 内容够长
+        self.assertFalse(is_txt_preview("短章结束。", 3000))           # 没有省略号
+
+    def test_retry_after(self):
+        from weread_dl.netutil import _retry_delay
+        self.assertEqual(_retry_delay(1, "5"), 5.0)
+        self.assertEqual(_retry_delay(1, "600"), 120.0)             # 以前超过 120 秒就被忽略
+        import email.utils
+        import time
+        future = email.utils.formatdate(time.time() + 30, usegmt=True)
+        self.assertTrue(20 <= _retry_delay(1, future) <= 31)
+
+    def test_login_redirect_is_auth_error(self):
+        from weread_dl.client import _check_login_redirect
+        from weread_dl.errors import AuthError
+
+        class R:
+            def __init__(self, u):
+                self.u = u
+
+            def geturl(self):
+                return self.u
+        with self.assertRaises(AuthError):
+            _check_login_redirect("https://weread.qq.com/web/reader/abc", R("https://weread.qq.com/web/login?x=1"))
+        with self.assertRaises(AuthError):
+            _check_login_redirect("https://weread.qq.com/web/reader/abc", R("https://weread.qq.com/"))
+        _check_login_redirect("https://weread.qq.com/web/reader/abc", R("https://weread.qq.com/web/reader/abc"))
+
+    def test_bad_initial_state_is_parse_error(self):
+        from weread_dl.errors import ParseError
+        from weread_dl.reader import extract_initial_state
+        with self.assertRaises(ParseError):
+            extract_initial_state("<script>window.__INITIAL_STATE__={bad json};(function(){})</script>")
 

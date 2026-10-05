@@ -110,6 +110,7 @@ class _Ctx:
         self.lock_renew_tried = False         # 遇到试读片段时只续期重试一次
         self.asset_lock = threading.Lock()    # 图片落盘与 src_map
         self.net_fail_streak = 0              # 连续因网络失败的章节数
+        self.auth_renew_tried = False         # 登录失效时整本书只续期重试一次
 
 
 def download_book(config: DownloadConfig, reporter: Optional[DownloadReporter] = None,
@@ -280,7 +281,8 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
         return result
 
     # 打包前从磁盘重新全量校验（防外部删文件/checkpoint 损坏）
-    missing = [gi for gi, c in enumerate(chapters, 1) if c in selected and not ws.chapter_valid(gi, c)]
+    selected_ids = {id(c) for c in selected}       # v4.20：按对象身份查找，避免大书 O(n²) 比较
+    missing = [gi for gi, c in enumerate(chapters, 1) if id(c) in selected_ids and not ws.chapter_valid(gi, c)]
     if missing:
         log.info("\n  ⚠️ 磁盘校验发现 %d 章不完整: %s，请重跑续传" % (len(missing), missing[:10]))
         result.code = 2
@@ -449,7 +451,23 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
             except Exception as renew_exc:
                 log.info("    ↻ Cookie 续期失败：%s" % str(renew_exc)[:100])
             continue
-        except (AuthError, RateLimitError):
+        except AuthError as auth_exc:
+            # 登录失效：整本书只续期重试一次；仍失效就交给上层熔断（停止本书）
+            with ctx.lock:
+                tried = ctx.auth_renew_tried
+                ctx.auth_renew_tried = True
+            if tried:
+                raise
+            log.info("    ⚠ %s；续期 Cookie 后重试一次" % str(auth_exc)[:120])
+            try:
+                if not client.renew():
+                    raise auth_exc
+            except AuthError:
+                raise
+            except Exception:
+                raise auth_exc
+            continue
+        except RateLimitError:
             raise                       # 重试同一章无济于事，交给上层熔断
         except Exception as attempt_exc:
             last_reason = str(attempt_exc)[:240]
@@ -586,7 +604,8 @@ class _PackView:
 
     def __init__(self, ws: Workspace, chapters_all: List[Chapter], subset: List[Chapter]) -> None:
         self._ws = ws
-        self._map: Dict[int, int] = {i: chapters_all.index(c) + 1 for i, c in enumerate(subset, 1)}
+        pos = {id(c): k for k, c in enumerate(chapters_all, 1)}
+        self._map: Dict[int, int] = {i: pos[id(c)] for i, c in enumerate(subset, 1)}
         self.images_dir = ws.images_dir
 
     def chapter_path(self, i: int) -> str:

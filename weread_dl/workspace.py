@@ -39,6 +39,12 @@ class Workspace:
         self.written: Dict[str, str] = {}
         # 已有图片重建 src_map（供恢复时继续重写 URL）
         for name in os.listdir(self.images_dir):
+            if name.endswith(".part"):        # 上次写到一半的图片：丢弃，需要时会重新下载
+                try:
+                    os.remove(os.path.join(self.images_dir, name))
+                except OSError:
+                    pass
+                continue
             stem = os.path.splitext(name)[0]
             self.src_map[stem] = "../images/" + name
             self.src_map[name] = "../images/" + name

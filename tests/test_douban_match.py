@@ -72,9 +72,10 @@ if __name__ == "__main__":
 class VolumeMatchTest(unittest.TestCase):
     """v4.19.1：卷次不同的书绝不能自动匹配（曾把《明朝那些事儿（上）》配成（下））。"""
 
-    def run_match(self, douban_title, weread_titles, author="当年明月"):
-        rows = [{"book_id": str(100 + i), "title": t, "author": author, "publisher": "",
-                 "web_url": "https://weread.qq.com/web/bookDetail/x%d" % i}
+    def run_match(self, douban_title, weread_titles, author="当年明月", mode="balanced",
+                  weread_author=None, translator=""):
+        rows = [{"book_id": str(100 + i), "title": t, "author": weread_author or author, "publisher": "",
+                 "translator": translator, "web_url": "https://weread.qq.com/web/bookDetail/x%d" % i}
                 for i, t in enumerate(weread_titles)]
         orig_s, orig_p = DB._weread_search_candidates, DB._probe_weread_readability_batch
         DB._weread_search_candidates = lambda client, q, limit=8: [dict(r) for r in rows]
@@ -82,7 +83,7 @@ class VolumeMatchTest(unittest.TestCase):
             str(b): {"state": "readable", "label": "可读", "chapter_count": 20, "word_count": 90000}
             for b in books}
         try:
-            return DB._match_one_douban_book(None, {"title": douban_title, "author": author}, {"mode": "balanced"})
+            return DB._match_one_douban_book(None, {"title": douban_title, "author": author}, {"mode": mode})
         finally:
             DB._weread_search_candidates, DB._probe_weread_readability_batch = orig_s, orig_p
 
@@ -114,3 +115,122 @@ class VolumeMatchTest(unittest.TestCase):
     def test_one_side_volume_goes_to_review(self):
         r = self.run_match("明朝那些事儿（上）", ["明朝那些事儿"])
         self.assertNotEqual(r["match_status"], "matched")
+
+
+class SubtitleAndVariantTest(VolumeMatchTest):
+    """v4.20：副标题、版本后缀、繁简、译者。"""
+
+    def test_title_core(self):
+        from weread_dl.sources.textmatch import title_core_raw
+        self.assertEqual(title_core_raw("万历十五年——中国明朝的衰落"), "万历十五年")
+        self.assertEqual(title_core_raw("活着（精装版）"), "活着")
+        self.assertEqual(title_core_raw("帝王总统（小阿瑟·M.施莱辛格史学经典）"), "帝王总统")
+        self.assertEqual(title_core_raw("士变：近代中国的思想转折"), "士变")
+        self.assertEqual(title_core_raw("哈利·波特与魔法石"), "哈利·波特与魔法石")
+        self.assertEqual(title_core_raw("（无题）"), "(无题)")
+
+    def test_subtitle_and_edition_matched(self):
+        for d, w, a in (("万历十五年", "万历十五年——中国明朝的衰落", "黄仁宇"),
+                        ("活着", "活着（精装版）", "余华"),
+                        ("中国史纲", "中国史纲（插图版）", "张荫麟")):
+            r = self.run_match(d, [w], author=a)
+            self.assertEqual(r["match_status"], "matched", (d, w, r.get("match_score")))
+
+    def test_traditional_title_matched(self):
+        r = self.run_match("槍炮、病菌與鋼鐵", ["枪炮、病菌与钢铁"], author="賈雷德·戴蒙德",
+                           weread_author="贾雷德·戴蒙德")
+        self.assertEqual(r["match_status"], "matched", r.get("match_score"))
+
+    def test_translator_counts_in_strict_mode(self):
+        r = self.run_match("枪炮、病菌与钢铁", ["枪炮、病菌与钢铁"], author="[美] 贾雷德·戴蒙德 / 谢延光",
+                           weread_author="贾雷德·戴蒙德", translator="谢延光", mode="strict")
+        self.assertEqual(r["match_status"], "matched", r.get("match_score"))
+
+    def test_short_containment_still_not_auto(self):
+        r = self.run_match("秋园", ["秋园杂佩"], author="杨本芬", weread_author="陈从周")
+        self.assertNotEqual(r["match_status"], "matched")
+
+    def test_publisher_and_date_classification(self):
+        k = DB._douban_biblio_part_kind
+        for p in ("商务印书馆", "生活·读书·新知三联书店", "岳麓书社", "中信出版集团", "Springer"):
+            self.assertEqual(k(p), "publisher", p)
+        for d in ("2015-5-1", "2008年10月", "2008.10", "1998"):
+            self.assertEqual(k(d), "year", d)
+        for b in ("68.00", "精装", "45.00元"):
+            self.assertEqual(k(b), "biblio", b)
+        self.assertEqual(k("黄仁宇"), "person")
+
+
+
+class DoubanNetworkTest(unittest.TestCase):
+    """v4.20：豆瓣反爬页、403 不重试、请求间隔、搜索缓存。"""
+
+    def test_block_page_detected(self):
+        from weread_dl.sources.web import DoubanBlockedError, _check_douban_block
+        with self.assertRaises(DoubanBlockedError):
+            _check_douban_block("https://book.douban.com/series/1?page=3", "https://sec.douban.com/b?r=x", b"")
+        with self.assertRaises(DoubanBlockedError):
+            _check_douban_block("https://book.douban.com/series/1", "https://book.douban.com/series/1",
+                                "<html>检测到有异常请求从你的 IP 发出</html>".encode("utf-8"))
+        _check_douban_block("https://book.douban.com/series/1", "https://book.douban.com/series/1",
+                            "<html><a href='/subject/1/'>书</a></html>".encode("utf-8"))
+
+    def test_403_not_retried(self):
+        import io
+        import urllib.error
+        import weread_dl.sources.web as W
+        calls = []
+
+        def fake_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+        orig_open, orig_throttle = W.urllib.request.urlopen, W.throttle
+        W.urllib.request.urlopen, W.throttle = fake_urlopen, lambda url: 0.0
+        try:
+            with self.assertRaises(W.DoubanBlockedError):
+                W._external_request("https://book.douban.com/series/1")
+        finally:
+            W.urllib.request.urlopen, W.throttle = orig_open, orig_throttle
+        self.assertEqual(len(calls), 1)
+
+    def test_douban_interval_has_jitter(self):
+        from weread_dl.netutil import limiter_for
+        lim = limiter_for("https://book.douban.com/x")
+        self.assertGreaterEqual(lim.min_interval, 1.5)
+        self.assertGreater(lim.jitter, 0)
+
+    def test_cache_recovers_from_corruption(self):
+        import os
+        import tempfile
+        from weread_dl.cache import SearchCache
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "cache.sqlite3")
+        c = SearchCache(path)
+        c.put("k", 8, [{"title": "a"}])
+        self.assertEqual(c.get("k", 8), [{"title": "a"}])
+        with open(path, "wb") as fp:
+            fp.write(b"garbage" * 100)
+        self.assertIsNone(c.get("k", 8))               # 损坏：不报错，重建
+        c.put("k", 8, [{"title": "b"}])
+        self.assertEqual(c.get("k", 8), [{"title": "b"}])
+
+    def test_html_fallback_results_not_cached(self):
+        import weread_dl.sources.search as S
+        puts = []
+
+        class FakeCache:
+            def get(self, k, n):
+                return None
+
+            def put(self, k, n, rows):
+                puts.append(rows)
+        orig_cache, orig_online = S.search_cache, S._weread_search_candidates_online
+        S.search_cache = lambda: FakeCache()
+        try:
+            S._weread_search_candidates_online = lambda c, k, n: [{"title": "x", "search_source": "html"}]
+            S._weread_search_candidates(None, "x")
+            S._weread_search_candidates_online = lambda c, k, n: [{"title": "x", "search_source": "json"}]
+            S._weread_search_candidates(None, "x")
+        finally:
+            S.search_cache, S._weread_search_candidates_online = orig_cache, orig_online
+        self.assertEqual(len(puts), 1)

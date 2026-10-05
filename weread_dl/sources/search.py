@@ -158,7 +158,8 @@ def _weread_search_candidates(client: WeReadClient, keyword: str, limit: int = 8
         if cached is not None:
             return cached
     rows = _weread_search_candidates_online(client, keyword, limit)
-    if use_cache and rows:
+    # v4.20：只缓存 JSON 通道的完整结果；HTML 兜底结果缺出版社/ISBN，缓存 3 天会长期拉低匹配质量
+    if use_cache and rows and all(str(r.get("search_source") or "json") == "json" for r in rows):
         search_cache().put(keyword, limit, rows)
     return rows
 
@@ -216,6 +217,7 @@ def _weread_search_candidates_online(client: WeReadClient, keyword: str, limit: 
                 "book_id": bid,
                 "title": str(info.get("title") or "").strip(),
                 "author": str(info.get("author") or "").strip(),
+                "translator": str(info.get("translator") or "").strip(),
                 "publisher": str(info.get("publisher") or info.get("publisherName") or "").strip(),
                 "isbn": str(info.get("isbn") or info.get("isbn13") or "").strip(),
                 "cover": str(info.get("cover") or "").strip(),

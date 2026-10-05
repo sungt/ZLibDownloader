@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Tuple
 
 from .config import ROOT
 from .errors import ApiError, AuthError, ChapterError, LockedChapterError, ParseError
+from .control import interruptible_sleep
 from .logs import log
 from .protocol import decode_content_shards, make_content_params, reader_url_for, txt_to_xhtml
 
@@ -47,13 +48,56 @@ def is_preview_payload(decoded: str) -> bool:
     return bool(text) and not _ANY_TAG_RE.search(text)
 
 
+_AUTH_ERR_CODES = {-2010, -2012, -2013, -2041}
+
+
+def _raise_for_json_error(endpoint: str, text: str) -> None:
+    """正文接口返回错误 JSON 时（如 {"errCode":-2012,"errMsg":"登录超时"}）给出真实原因。
+
+    以前这种响应会被当成分片去解码，报“分片 MD5 校验失败”，用户看不出是登录问题。
+    """
+    head = text.lstrip()[:1]
+    if head != "{":
+        return
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return
+    if not isinstance(obj, dict):
+        return
+    code = obj.get("errCode", obj.get("errcode"))
+    if code in (None, 0, "0"):
+        return
+    msg = str(obj.get("errMsg") or obj.get("errmsg") or "")
+    try:
+        icode = int(code)
+    except (TypeError, ValueError):
+        icode = 0
+    if icode in _AUTH_ERR_CODES or "登录" in msg:
+        raise AuthError("正文接口 %s 返回 errCode=%s %s：登录状态已失效" % (endpoint, code, msg))
+    raise ApiError("正文接口 %s 返回错误 errCode=%s %s" % (endpoint, code, msg))
+
+
+def is_txt_preview(text: str, expected_words: int) -> bool:
+    """TXT 书无权限时同样只回约 200 字、以省略号结尾的试读片段。"""
+    body = (text or "").strip()
+    if not body or len(body) > 400:
+        return False
+    if not body.endswith(("...", "…", "……")):
+        return False
+    return int(expected_words or 0) >= max(300, len(body) * 2)
+
+
 def extract_initial_state(reader_html: str) -> Dict[str, Any]:
     match = re.search(
         r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;\s*\(function",
         reader_html, flags=re.S)
     if not match:
         raise ParseError("Reader 页面缺少 window.__INITIAL_STATE__（页面结构可能已变）")
-    return json.loads(match.group(1))
+    try:
+        return json.loads(match.group(1))
+    except ValueError as exc:
+        raise ParseError("Reader 页面状态无法解析（页面结构可能已变）：%s" % str(exc)[:80]) from exc
 
 
 def read_reader_state(reader_html: str) -> ReaderState:
@@ -229,8 +273,9 @@ def fetch_chapter_xhtml(client: WeReadClient, book_id: str, chapter: Chapter,
                                 data=params, referer=referer).decode("utf-8", "replace")
         if result == "{}":
             raise FetchError("%s 返回空对象（chapterUid=%s，可能无权限）" % (endpoint, chapter.uid))
+        _raise_for_json_error(endpoint, result)
         if sleep_s:
-            time.sleep(sleep_s)
+            interruptible_sleep(sleep_s)
         return result
 
     def fetch_txt() -> str:
@@ -239,20 +284,28 @@ def fetch_chapter_xhtml(client: WeReadClient, book_id: str, chapter: Chapter,
             t1 = post("/web/book/chapter/t_1")
         except FetchError:
             t1 = ""
-        return txt_to_xhtml(decode_content_shards(t0, t1))
+        text = decode_content_shards(t0, t1)
+        if is_txt_preview(text, chapter.words):
+            raise LockedChapterError(
+                "服务器只返回了 %d 字试读片段（无此章阅读权限）" % len(text.strip()), len(text.strip()))
+        return txt_to_xhtml(text)
 
     if content_format[0] == "txt":
         return fetch_txt(), ""
 
     # ② 先打 e_0；若返回 JSON 元数据（含 "bookId"）说明这是 TXT 书
     e0 = post("/web/book/chapter/e_0")
-    if e0.startswith("{") and '"bookId"' in e0:
+    if e0.lstrip().startswith("{") and '"bookId"' in e0:   # 错误 JSON 已在 post() 里拦下
         content_format[0] = "txt"
         return fetch_txt(), ""
 
     content_format[0] = "epub"
     e1 = post("/web/book/chapter/e_1")
     e3 = post("/web/book/chapter/e_3")
+    # v4.20：三个分片缺一个就是不完整的响应（以前空分片被悄悄跳过，长章可能只剩一部分）
+    for name, shard in (("e_0", e0), ("e_1", e1), ("e_3", e3)):
+        if not shard.strip():
+            raise FetchError("%s 分片为空（chapterUid=%s），正文不完整" % (name, chapter.uid))
     xhtml = decode_content_shards(e0, e1, e3)
     if is_preview_payload(xhtml):
         # 无权限时服务器不报错，而是返回约 200 字的纯文本试读片段（无任何标签，以“...”结尾）。

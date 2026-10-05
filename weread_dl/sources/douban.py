@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import AuthError, PermissionDeniedError, SearchServiceError
 from .search import _probe_weread_readability_batch, _weread_search_candidates
-from .textmatch import _author_coverage, _author_similarity, _normalize_match_text, _similarity, _title_core, volume_relation
+from .textmatch import _author_coverage, _author_similarity, _normalize_match_text, _similarity, _title_core, title_core_raw, volume_relation
 from .web import _strip_html_text
 
 from typing import TYPE_CHECKING
@@ -65,11 +65,16 @@ def _douban_biblio_part_kind(part: str) -> str:
     text = str(part or "").strip()
     if not text:
         return "empty"
-    if re.search(r"(?:出版社|出版公司|书局|Press|Publishing|出版社)", text, flags=re.I):
+    # v4.20：补上商务印书馆、三联书店、岳麓书社、中信出版集团、Springer 等写法
+    if re.search(r"(?:出版社|出版公司|出版集团|出版传媒|书局|书店|书社|印书馆|文库|Press|Publishing|"
+                 r"Publisher|Books|Springer|Wiley|Routledge)", text, flags=re.I):
         return "publisher"
-    if re.fullmatch(r"(?:19|20)\d{2}(?:[-./年]\d{1,2})?", text):
+    # 日期：2015、2015-5、2015-5-1、2008年10月、2008.10
+    if re.fullmatch(r"(?:1[5-9]|20)\d{2}(?:\s*[-./年]\s*\d{1,2}(?:\s*[-./月]\s*\d{1,2}\s*日?)?\s*月?)?", text):
         return "year"
-    if re.search(r"(?:元|CNY|RMB|定价|页|装帧|ISBN)", text, flags=re.I):
+    if re.search(r"(?:元|CNY|RMB|USD|\$|定价|页|装帧|ISBN|精装|平装|简装)", text, flags=re.I):
+        return "biblio"
+    if re.fullmatch(r"[\d.,\s]+", text):        # 只有数字：多半是价格
         return "biblio"
     return "person"
 
@@ -223,7 +228,7 @@ def _douban_collection_item_to_book(item: Dict[str, Any], rank: int) -> Optional
 
 
 READABILITY_VERSION = 4
-DOUBAN_MATCH_VERSION = 3   # v4.19.1：卷次冲突不再自动匹配（旧缓存需重算）
+DOUBAN_MATCH_VERSION = 4   # v4.20：副标题/版本后缀、繁简、译者（旧缓存需重算）
 
 
 def _douban_match_cache_stale(meta: Optional[Dict[str, Any]]) -> bool:
@@ -297,6 +302,10 @@ def _score_douban_weread_match(dbook: Dict[str, str], wbook: Dict[str, str],
     opt = _normalize_douban_match_options(options)
     dt, wt = str(dbook.get("title") or ""), str(wbook.get("title") or "")
     da, wa = str(dbook.get("author") or ""), str(wbook.get("author") or "")
+    # v4.20：豆瓣作者栏常把译者一起列出；微信读书的译者单独一栏，比较时合在一起
+    w_translator = str(wbook.get("translator") or "").strip()
+    if w_translator and w_translator not in wa:
+        wa = (wa + " / " + w_translator) if wa else w_translator
     dp, wp = str(dbook.get("publisher") or ""), str(wbook.get("publisher") or "")
     di = re.sub(r"\D", "", str(dbook.get("isbn") or ""))
     wi = re.sub(r"\D", "", str(wbook.get("isbn") or ""))
@@ -383,7 +392,7 @@ def _match_one_douban_book(client: WeReadClient, book: Dict[str, str],
     isbn = str(book.get("isbn") or "").strip()
     queries: List[str] = []
     if title:
-        core_raw = re.split(r"\s*[:：]\s*", title, maxsplit=1)[0].strip()
+        core_raw = title_core_raw(title)
         first_author = re.split(
             r"\s*(?:/|／|、|,|，|;|；)\s*", author, maxsplit=1
         )[0].strip() if author else ""

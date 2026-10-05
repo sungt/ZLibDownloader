@@ -71,7 +71,7 @@ def to_duokan(body: str) -> str:
 
 
 _DK_REF_RE = re.compile(
-    r'<sup><a epub:type="noteref" class="duokan-footnote" href="#note_(\d+)" id="noteref_(\d+)">'
+    r'<sup><a epub:type="noteref" class="duokan-footnote" href="#note_(\d+)" id="noteref_(\d+(?:_\d+)?)">'
     r'(.*?)</a></sup>', flags=re.S)
 _DK_BLOCK_RE = re.compile(r'<ol class="duokan-footnote-content">(.*?)</ol>', flags=re.S)
 _DK_ITEM_RE = re.compile(
@@ -91,7 +91,7 @@ def _aside_notes(body: str, aria: bool) -> str:
         markers[n] = marker
         role = ' role="doc-noteref"' if aria else ""
         return ('<sup><a class="noteref" epub:type="noteref"%s href="#note_%s" id="noteref_%s">%s</a></sup>'
-                % (role, n, n, marker))
+                % (role, n, m.group(2), marker))
 
     body = _DK_REF_RE.sub(_ref, body)
 

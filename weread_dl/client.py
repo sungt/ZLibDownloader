@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -150,6 +151,23 @@ def load_cookie_jar(jar: Any, path: str) -> None:
                             % (str(first_exc)[:80], path)) from first_exc
 
 
+# v4.20：单次请求超时由 60 秒降到 25 秒——点“停止”时最多等这么久（重试之间随时可停）
+REQUEST_TIMEOUT_S = 25
+
+
+def _check_login_redirect(url: str, resp: Any) -> None:
+    """请求被重定向到登录页 = 登录失效。以前会被误报成“不是有效 JSON / 页面结构变了”。"""
+    try:
+        final = str(resp.geturl() or "")
+    except Exception:
+        return
+    if final and final != url:
+        import urllib.parse as _up
+        path = _up.urlsplit(final).path.lower()
+        if "/login" in path or (path in ("", "/", "/web", "/web/") and "/web/reader/" in url):
+            raise AuthError("请求被跳转到登录页（%s），Cookie 已失效，请重新导出或粘贴 Cookie。" % final[:80])
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 3. HTTP 客户端（urllib + Netscape cookie jar，零第三方依赖）
 # ══════════════════════════════════════════════════════════════════════
@@ -223,7 +241,8 @@ class WeReadClient:
             throttle(url)
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
-                with self.opener.open(req, timeout=60) as resp:
+                with self.opener.open(req, timeout=REQUEST_TIMEOUT_S) as resp:
+                    _check_login_redirect(url, resp)
                     if max_bytes is None:
                         return resp.read()
                     out = resp.read(max_bytes + 1)
@@ -255,7 +274,9 @@ class WeReadClient:
                 log.info("  [network] HTTP %d，%.1fs 后自动重试 %d/%d" % (
                     exc.code, wait_s, attempt + 1, NETWORK_MAX_ATTEMPTS))
                 interruptible_sleep(wait_s)
-            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError) as exc:
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError,
+                    http.client.HTTPException) as exc:
+                # v4.20：IncompleteRead / BadStatusLine 等（连接中途被断开）也按网络错误重试
                 last_exc = exc
                 if attempt >= NETWORK_MAX_ATTEMPTS:
                     reason = getattr(exc, "reason", exc)
