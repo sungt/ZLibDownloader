@@ -27,9 +27,9 @@ def _write_netscape_cookie_file(cookie_header: str, path: str) -> int:
             ".weread.qq.com", "TRUE", "/", "FALSE", "",
             morsel.key, morsel.value,
         ]))
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fp:
-        fp.write("\n".join(lines) + "\n")
+    from .client import cookie_file_lock, write_text_atomic
+    with cookie_file_lock(path):
+        write_text_atomic(path, "\n".join(lines) + "\n")
     return len(simple)
 
 

@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 import socket
+import tempfile
 import threading
+import time
 import urllib.request
 from http.cookies import SimpleCookie
 from typing import Any, Dict, Optional
@@ -16,6 +18,137 @@ from .control import _check_gui_cancel, interruptible_sleep
 from .errors import AuthError, NetworkError, ParseError, PermissionDeniedError, RateLimitError
 from .logs import log
 from .netutil import _retry_delay, throttle
+
+# ══════════════════════════════════════════════════════════════════════
+# v4.19.1：Cookie 文件读写
+#   - 按文件路径共用一把锁：下载线程、登录检查、豆瓣匹配、书架可能同时续期并回写同一个文件；
+#   - 写：先写临时文件再原子替换（MozillaCookieJar.save 是“先清空再写”，撞车或中途退出会留下空文件）；
+#   - 读：格式不对时给出明确说明；兼容缺少 Netscape 头的文件、带 BOM 的文件、Cookie-Editor 导出的 JSON。
+# ══════════════════════════════════════════════════════════════════════
+_COOKIE_LOCKS: Dict[str, threading.Lock] = {}
+_COOKIE_LOCKS_GUARD = threading.Lock()
+
+
+def cookie_file_lock(path: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(path or ""))
+    with _COOKIE_LOCKS_GUARD:
+        lock = _COOKIE_LOCKS.get(key)
+        if lock is None:
+            lock = _COOKIE_LOCKS[key] = threading.Lock()
+        return lock
+
+
+def write_text_atomic(path: str, text: str) -> None:
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cookies-", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        _replace_retry(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _replace_retry(src: str, dst: str) -> None:
+    for attempt in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def save_cookie_jar(jar: Any, path: str) -> None:
+    """原子地把 cookie jar 写成 Netscape 文件。"""
+    with cookie_file_lock(path):
+        folder = os.path.dirname(os.path.abspath(path))
+        os.makedirs(folder, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".cookies-", suffix=".tmp", dir=folder)
+        os.close(fd)
+        try:
+            jar.save(tmp, ignore_discard=True, ignore_expires=True)
+            _replace_retry(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+
+_NETSCAPE_HEADER = "# Netscape HTTP Cookie File\n"
+
+
+def _netscape_from_json(text: str) -> str:
+    """Cookie-Editor / EditThisCookie 导出的 JSON 数组 → Netscape 文本。"""
+    rows = json.loads(text)
+    if isinstance(rows, dict):
+        rows = rows.get("cookies") or []
+    lines = [_NETSCAPE_HEADER.rstrip("\n")]
+    for c in rows if isinstance(rows, list) else []:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        domain = str(c.get("domain") or ".weread.qq.com")
+        exp = c.get("expirationDate") or c.get("expires") or ""
+        try:
+            exp = str(int(float(exp))) if exp and not c.get("session") else ""
+        except (TypeError, ValueError):
+            exp = ""
+        lines.append("\t".join([
+            domain, "TRUE" if domain.startswith(".") else "FALSE", str(c.get("path") or "/"),
+            "TRUE" if c.get("secure") else "FALSE", exp, str(c["name"]), str(c.get("value") or "")]))
+    return "\n".join(lines) + "\n"
+
+
+def load_cookie_jar(jar: Any, path: str) -> None:
+    """读取 Cookie 文件；格式不对时抛出能看懂的 AuthError。"""
+    import http.cookiejar
+    with cookie_file_lock(path):
+        try:
+            jar.load(path, ignore_discard=True, ignore_expires=True)
+            return
+        except (http.cookiejar.LoadError, UnicodeDecodeError, ValueError) as first_exc:
+            try:
+                with open(path, encoding="utf-8-sig") as fp:
+                    text = fp.read()
+            except (OSError, UnicodeDecodeError):
+                text = ""
+            fixed = ""
+            stripped = text.strip()
+            try:
+                if stripped.startswith(("[", "{")):
+                    fixed = _netscape_from_json(stripped)
+                elif any(len(ln.split("\t")) == 7 for ln in stripped.splitlines()):
+                    fixed = _NETSCAPE_HEADER + text           # 只是缺了第一行的文件头
+            except ValueError:
+                fixed = ""
+            if fixed:
+                fd, tmp = tempfile.mkstemp(suffix=".txt")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                        fp.write(fixed)
+                    jar.load(tmp, ignore_discard=True, ignore_expires=True)
+                    return
+                except (http.cookiejar.LoadError, ValueError):
+                    pass
+                finally:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+            raise AuthError("Cookie 文件格式不对，无法读取（%s）。请在“下载环境”点“粘贴…”重新粘贴浏览器 Cookie，"
+                            "或用浏览器扩展按 Netscape 格式导出后再选择：%s"
+                            % (str(first_exc)[:80], path)) from first_exc
+
 
 # ══════════════════════════════════════════════════════════════════════
 # 3. HTTP 客户端（urllib + Netscape cookie jar，零第三方依赖）
@@ -28,7 +161,7 @@ class WeReadClient:
         self.save_cookies = save_cookies or cookie_file
 
         if cookie_file and os.path.isfile(cookie_file):
-            self.cookie_jar.load(cookie_file, ignore_discard=True, ignore_expires=True)
+            load_cookie_jar(self.cookie_jar, cookie_file)
             # Netscape 文件里 expiry=0 会被 Python CookieJar 视为“1970 年已过期”，
             # 即使 load(ignore_expires=True) 能加载，真正发请求时仍不会发送。
             # 将这类条目恢复为 session cookie，兼容浏览器导出的会话 Cookie。
@@ -60,8 +193,7 @@ class WeReadClient:
         if not self.save_cookies:
             return
         with self._persist_lock:
-            os.makedirs(os.path.dirname(os.path.abspath(self.save_cookies)), exist_ok=True)
-            self.cookie_jar.save(self.save_cookies, ignore_discard=True, ignore_expires=True)
+            save_cookie_jar(self.cookie_jar, self.save_cookies)
 
     def request(self, url: str, *, method: str = "GET",
                 data: Optional[Dict[str, Any]] = None,
@@ -162,5 +294,6 @@ class WeReadClient:
         else:
             self.last_renew_result = {"raw": str(result)[:80]}
         if ok:
+            self.renewed = True
             self.persist_cookies()
         return ok

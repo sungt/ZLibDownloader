@@ -160,7 +160,8 @@ def inspect_cookie_file(path: str) -> CookieStatus:
     st.exists = True
     jar = http.cookiejar.MozillaCookieJar()
     try:
-        jar.load(path, ignore_discard=True, ignore_expires=True)
+        from .client import load_cookie_jar
+        load_cookie_jar(jar, path)
     except Exception as exc:
         st.problems.append("不是有效的 Netscape Cookie 文件（%s）" % str(exc)[:80])
         return st

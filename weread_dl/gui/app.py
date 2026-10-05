@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from ..config import APP_VERSION
@@ -14,13 +15,13 @@ from ..cookies import default_cookie_path, migrate_cookie_file
 from ..logs import QueueLogHandler, log
 from ..presets import DEFAULT_PRESET, normalize_preset, preset_choices, preset_label
 from ..sources.douban import DOUBAN_MATCH_PROFILES
-from ..storage import BooklistShortcutStore, DownloadHistory, PersistentDownloadQueue, SavedResultStore, _booklist_shortcuts_path, _download_history_path, _download_queue_path, _load_gui_settings, _program_dir, _save_gui_settings, _saved_results_dir
+from ..storage import BooklistShortcutStore, DownloadHistory, PersistentDownloadQueue, SavedResultStore, _booklist_shortcuts_path, _download_history_path, _download_queue_path, _load_gui_settings, _program_dir, _save_gui_settings, _saved_results_dir, pop_storage_notes
 from .booklist_nav import BooklistNavMixin
 from .category_view import CategoryMixin
 from .douban_view import DoubanMixin
 from .input_view import InputMixin
 from .jobs import JobsMixin
-from .platform import APP_ICON_ICO, _WindowsTrayIcon, _apply_window_icon, _resource_path, _set_windows_app_identity
+from .platform import fit_geometry, fit_minsize, APP_ICON_ICO, _WindowsTrayIcon, _apply_window_icon, _resource_path, _set_windows_app_identity
 from .queue_view import QueueViewMixin
 from .saved_results_view import SavedResultsMixin
 from .shelf_view import ShelfMixin
@@ -43,10 +44,11 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         }
         self.root.title("微信读书 EPUB 下载器 v%s" % APP_VERSION)
         geometry = str(self.saved_settings.get("window_geometry") or "1180x900")
-        if not re.match(r"^\d+x\d+(?:[+-]\d+[+-]\d+)?$", geometry):
+        if not re.match(r"^\d+x\d+(?:[+-]-?\d+[+-]-?\d+)?$", geometry):
             geometry = "1180x900"
-        self.root.geometry(geometry)
-        self.root.minsize(980, 720)
+        # v4.19.1：按屏幕可用区域收窄（1366×768 笔记本上底部的暂停/停止按钮曾跑到屏幕外）
+        fit_geometry(self.root, geometry, "1180x900")
+        fit_minsize(self.root, 900, 560)
         # v3.1：标题设置/主题初始化后再次应用统一图标，防止 Windows/Tk 回退为默认图标。
         _apply_window_icon(self.root)
 
@@ -104,7 +106,8 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.skip_var = tk.StringVar(value=str(self.saved_settings.get("skip") or "0"))
         self.sleep_var = tk.StringVar(value=str(self.saved_settings.get("sleep") or "0.3"))
         self.chapter_sleep_var = tk.StringVar(value=str(self.saved_settings.get("chapter_sleep") or "0.8"))
-        self.fresh_var = tk.BooleanVar(value=bool(self.saved_settings.get("fresh", False)))
+        # v4.19.1：“全部重下”不再记住——以前勾过一次，之后每次启动都会悄悄从头重下所有书
+        self.fresh_var = tk.BooleanVar(value=False)
         self.no_renew_var = tk.BooleanVar(value=bool(self.saved_settings.get("no_renew", False)))
         self.keep_workspace_var = tk.BooleanVar(value=bool(self.saved_settings.get("keep_workspace", False)))
         self.dump_meta_var = tk.BooleanVar(value=bool(self.saved_settings.get("dump_meta", False)))
@@ -223,6 +226,8 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                 self.tray_icon = None
 
         self.root.after(100, self._poll_queue)
+        # v4.19.1：本地文件损坏/从备份恢复时，启动后明确告诉用户（不再静默清空）
+        self.root.after(800, self._show_storage_notes)
         # v4.18.2：启动时若监听已开启，先记下剪贴板现状作为基准——启动前复制的内容不入队。
         if self.clipboard_watch_var.get():
             self._reset_clipboard_baseline()
@@ -244,7 +249,6 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
                 "skip": self.skip_var.get().strip(),
                 "sleep": self.sleep_var.get().strip(),
                 "chapter_sleep": self.chapter_sleep_var.get().strip(),
-                "fresh": bool(self.fresh_var.get()),
                 "no_renew": bool(self.no_renew_var.get()),
                 "keep_workspace": bool(self.keep_workspace_var.get()),
                 "dump_meta": bool(self.dump_meta_var.get()),
@@ -418,7 +422,12 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         ttk.Entry(opts, width=7, textvariable=self.sleep_var).grid(row=0, column=5, padx=(4, 12))
         ttk.Label(opts, text="章节间隔(s)").grid(row=0, column=6, sticky="w")
         ttk.Entry(opts, width=7, textvariable=self.chapter_sleep_var).grid(row=0, column=7, sticky="w", padx=(4, 0))
-        ttk.Checkbutton(opts, text="全部重下（忽略断点）", variable=self.fresh_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        try:
+            ttk.Style(self.root).configure("Danger.TCheckbutton", foreground="#b00020")
+        except Exception:
+            pass
+        ttk.Checkbutton(opts, text="全部重下（忽略断点，仅本次有效）", variable=self.fresh_var,
+                        style="Danger.TCheckbutton").grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(opts, text="跳过 Cookie 续期", variable=self.no_renew_var).grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(opts, text="保留 .resume 工作区", variable=self.keep_workspace_var).grid(row=1, column=4, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(opts, text="导出 meta.json", variable=self.dump_meta_var).grid(row=1, column=6, columnspan=2, sticky="w", pady=(8, 0))
@@ -541,6 +550,11 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self._queue_drag = None
         self._queue_refresh_deferred = False
         self.download_queue_tree.bind("<Shift-F10>", self._queue_context_right_click)
+        # v4.19.1：Delete 剔除所选（多项先确认），Ctrl+Z 撤销最近一次剔除
+        self.download_queue_tree.bind("<Delete>", self._delete_key_remove)
+        self.download_queue_tree.bind("<Control-z>", self._undo_queue_remove)
+        self.download_queue_tree.bind("<Control-Z>", self._undo_queue_remove)
+        self._queue_undo = None
         # 菜单项在右键时按选中项动态生成（见 queue_view._build_queue_context_menu）
         self.queue_context_menu = tk.Menu(self.root, tearoff=0)
 
@@ -697,8 +711,65 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         except Exception:
             pass
 
-    def _on_close(self) -> None:
-        """关闭程序并可靠移除系统托盘图标。"""
+    def _show_storage_notes(self) -> None:
+        notes = pop_storage_notes()
+        if not notes:
+            return
+        for n in notes:
+            self._append_log("[本地数据] %s\n" % n)
+        try:
+            from tkinter import messagebox
+            messagebox.showwarning("本地数据已自动恢复", "\n\n".join(notes) +
+                                   "\n\n文件位置：%s" % os.path.dirname(_download_queue_path()),
+                                   parent=self.root)
+        except Exception:
+            pass
+
+    CLOSE_WAIT_S = 12.0
+
+    def _on_close(self, force: bool = False) -> None:
+        """关闭程序。v4.19.1：下载中先确认，再请求停止并等后台线程收尾（最多约 12 秒），
+        避免把正在写的 EPUB / 断点 / Cookie 文件写到一半就杀掉。"""
+        if getattr(self, "_closing", False):
+            return
+        worker = getattr(self, "worker", None)
+        busy = bool(worker and worker.is_alive())
+        if busy and not force:
+            from tkinter import messagebox
+            if not messagebox.askyesno(
+                    "正在下载",
+                    "还有书正在下载。\n\n退出会停止下载；已下载的章节保留在断点里，下次打开后可以继续。\n\n确定退出吗？",
+                    parent=self.root):
+                return
+        self._closing = True
+        try:
+            self.cancel_event.set()
+            self.pause_event.clear()          # 暂停中也要让后台线程走到检查点、看到停止信号
+        except Exception:
+            pass
+        if busy:
+            try:
+                self.status_var.set("正在停止下载并保存……")
+                self._append_log("[control] 正在退出：等待当前请求结束、保存断点……\n")
+            except Exception:
+                pass
+            self._close_deadline = time.time() + self.CLOSE_WAIT_S
+            self._wait_worker_then_close()
+            return
+        self._finish_close()
+
+    def _wait_worker_then_close(self) -> None:
+        worker = getattr(self, "worker", None)
+        if worker and worker.is_alive() and time.time() < self._close_deadline:
+            try:
+                self.root.update_idletasks()
+            except Exception:
+                pass
+            self.root.after(150, self._wait_worker_then_close)
+            return
+        self._finish_close()
+
+    def _finish_close(self) -> None:
         self._save_settings()
         try:
             log.removeHandler(self._log_handler)

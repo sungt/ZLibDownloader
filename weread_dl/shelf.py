@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import NETWORK_MAX_ATTEMPTS, RETRYABLE_HTTP_CODES, ROOT, UA
+from .client import load_cookie_jar, save_cookie_jar
 from .control import _check_gui_cancel
 from .errors import ApiError, AuthError, NetworkError, ParseError, PermissionDeniedError, RateLimitError
 from .netutil import _retry_delay, throttle
@@ -38,7 +39,7 @@ def _load_cookie_jar_dict(cookie_file: str):
     if not cookie_file or not os.path.isfile(cookie_file):
         raise FileNotFoundError("Cookie 文件不存在：%s" % cookie_file)
     jar = http.cookiejar.MozillaCookieJar()
-    jar.load(cookie_file, ignore_discard=True, ignore_expires=True)
+    load_cookie_jar(jar, cookie_file)
     result: Dict[str, str] = {}
     for cookie in jar:
         # 兼容旧版曾写出的 expiry=0：加载虽成功，但真正发请求时会被视为过期。
@@ -286,7 +287,7 @@ def _renew_web_cookie_jar(jar, cookie_file: str) -> None:
         payload = _read_json_response(opener, req, timeout=20.0)
         if isinstance(payload, dict) and payload.get("succ"):
             try:
-                jar.save(cookie_file, ignore_discard=True, ignore_expires=True)
+                save_cookie_jar(jar, cookie_file)
             except Exception:
                 pass
     except Exception:

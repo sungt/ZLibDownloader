@@ -7,12 +7,110 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import DOUBAN_BUILTIN_SHORTCUTS, HERE, WEREAD_BUILTIN_SHORTCUTS
 from .protocol import parse_book_ref
+
+# ══════════════════════════════════════════════════════════════════════
+# v4.19.1：可靠的 JSON 读写
+#   写：唯一临时文件 → flush + fsync → 旧文件轮换为 .bak → 原子替换。断电/崩溃不会留下半个文件。
+#   读：文件损坏时改名为 .corrupt-时间戳 保留现场，自动改读 .bak；结果记入 STORAGE_NOTES，
+#       由界面在启动时提示，绝不再“静默清空”。
+# ══════════════════════════════════════════════════════════════════════
+STORAGE_NOTES: List[str] = []
+_NOTES_LOCK = threading.Lock()
+
+
+def _note(text: str) -> None:
+    with _NOTES_LOCK:
+        STORAGE_NOTES.append(text)
+
+
+def pop_storage_notes() -> List[str]:
+    with _NOTES_LOCK:
+        notes = list(STORAGE_NOTES)
+        STORAGE_NOTES.clear()
+    return notes
+
+
+def _replace_with_retry(src: str, dst: str) -> None:
+    # Windows 上杀毒软件/索引服务偶尔短暂占用文件，替换会报 PermissionError，稍等重试
+    for attempt in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def atomic_write_json(path: str, payload: Any, *, backup: bool = True, **dump_kw: Any) -> None:
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    dump_kw.setdefault("ensure_ascii", False)
+    dump_kw.setdefault("indent", 2)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, **dump_kw)
+            fp.flush()
+            os.fsync(fp.fileno())
+        if backup and os.path.isfile(path) and os.path.getsize(path) > 0:
+            try:
+                _replace_with_retry(path, path + ".bak")
+            except OSError:
+                pass
+        _replace_with_retry(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def load_json_file(path: str, label: str) -> Any:
+    """读 JSON；不存在返回 None；损坏时保留坏文件并尝试 .bak，结果写进 STORAGE_NOTES。"""
+    bak = path + ".bak"
+
+    def _read(p: str) -> Any:
+        with open(p, encoding="utf-8") as fp:
+            return json.load(fp)
+
+    if not os.path.exists(path):
+        if os.path.isfile(bak):          # 崩溃恰好发生在“轮换 .bak”与“替换新文件”之间
+            try:
+                data = _read(bak)
+                _note("%s 主文件缺失，已从备份恢复。" % label)
+                return data
+            except (OSError, ValueError):
+                return None
+        return None
+    try:
+        return _read(path)
+    except (ValueError, UnicodeDecodeError) as exc:
+        corrupt = "%s.corrupt-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        try:
+            os.replace(path, corrupt)
+            kept = "坏文件已另存为 %s" % os.path.basename(corrupt)
+        except OSError:
+            kept = "坏文件无法改名"
+        try:
+            data = _read(bak)
+            _note("%s 文件损坏（%s），已从上一次的备份恢复；%s。" % (label, str(exc)[:60], kept))
+            return data
+        except (OSError, ValueError):
+            _note("%s 文件损坏且没有可用备份，本次从空白开始；%s，可交给开发者尝试恢复。" % (label, kept))
+            return None
+    except OSError:
+        return None
+
 
 # ══════════════════════════════════════════════════════════════════════
 # 12. Windows 桌面 GUI（Tkinter，标准库，无额外运行依赖）
@@ -34,23 +132,12 @@ def _settings_file_path() -> str:
 
 
 def _load_gui_settings() -> Dict[str, Any]:
-    path = _settings_file_path()
-    try:
-        with open(path, encoding="utf-8") as fp:
-            data = json.load(fp)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError, TypeError):
-        return {}
+    data = load_json_file(_settings_file_path(), "界面设置（settings.json）")
+    return data if isinstance(data, dict) else {}
 
 
 def _save_gui_settings(data: Dict[str, Any]) -> None:
-    path = _settings_file_path()
-    folder = os.path.dirname(path)
-    os.makedirs(folder, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fp:
-        json.dump(data, fp, ensure_ascii=False, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    atomic_write_json(_settings_file_path(), data, sort_keys=True)
 
 
 def _download_queue_path() -> str:
@@ -83,8 +170,7 @@ class BooklistShortcutStore:
 
     def _load(self) -> None:
         try:
-            with open(self.path, encoding="utf-8") as fp:
-                obj = json.load(fp)
+            obj = load_json_file(self.path, "书单快捷入口（booklist_shortcuts.json）")
             if not isinstance(obj, dict):
                 return
             for kind in ("weread", "douban"):
@@ -120,10 +206,7 @@ class BooklistShortcutStore:
             "weread": [{k: r.get(k) for k in ("id", "name", "url", "group")} for r in self.custom["weread"]],
             "douban": [{k: r.get(k) for k in ("id", "name", "url", "group")} for r in self.custom["douban"]],
         }
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fp:
-            json.dump(payload, fp, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, payload)
 
     def rows(self, kind: str) -> List[Dict[str, Any]]:
         kind = "douban" if kind == "douban" else "weread"
@@ -236,10 +319,7 @@ class SavedResultStore:
             "options": dict(options or {}),
             "data": data,
         }
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fp:
-            json.dump(payload, fp, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        atomic_write_json(path, payload, backup=False)
         return path
 
     def list(self) -> List[Dict[str, Any]]:
@@ -310,13 +390,9 @@ class PersistentDownloadQueue:
         return str(parsed or raw).strip()
 
     def _load(self) -> None:
-        try:
-            with open(self.path, encoding="utf-8") as fp:
-                payload = json.load(fp)
-            items = payload.get("items") if isinstance(payload, dict) else []
-            if not isinstance(items, list):
-                items = []
-        except (OSError, ValueError, TypeError):
+        payload = load_json_file(self.path, "下载队列（download_queue.json）")
+        items = payload.get("items") if isinstance(payload, dict) else []
+        if not isinstance(items, list):
             items = []
 
         normalized: List[Dict[str, Any]] = []
@@ -358,17 +434,12 @@ class PersistentDownloadQueue:
             self.save()
 
     def save(self) -> None:
-        folder = os.path.dirname(self.path)
-        os.makedirs(folder, exist_ok=True)
-        tmp = self.path + ".tmp"
         payload = {
             "version": 1,
             "saved_at": int(time.time()),
             "items": self.items,
         }
-        with open(tmp, "w", encoding="utf-8") as fp:
-            json.dump(payload, fp, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, payload)
 
     def get(self, book_id: str) -> Optional[Dict[str, Any]]:
         bid = self._book_id(book_id)
@@ -534,6 +605,28 @@ class PersistentDownloadQueue:
             self.save()
         return removed
 
+    def snapshot(self, book_ids: Iterable[str]) -> List[Tuple[int, Dict[str, Any]]]:
+        """记下这些任务当前的位置和内容（供“撤销剔除”）。"""
+        ids = {self._book_id(x) for x in book_ids}
+        return [(i, dict(row)) for i, row in enumerate(self.items) if row.get("book_id") in ids]
+
+    def restore(self, rows: List[Tuple[int, Dict[str, Any]]]) -> int:
+        """把 snapshot() 记下的任务放回原来的位置；已经在队列里的跳过。"""
+        present = {str(x.get("book_id")) for x in self.items}
+        restored = 0
+        for index, row in sorted(rows, key=lambda r: r[0]):
+            if str(row.get("book_id")) in present:
+                continue
+            row = dict(row)
+            if row.get("status") == "running":
+                row["status"] = "queued"
+            self.items.insert(min(index, len(self.items)), row)
+            present.add(str(row.get("book_id")))
+            restored += 1
+        if restored:
+            self.save()
+        return restored
+
     def clear_completed(self) -> int:
         before = len(self.items)
         self.items = [x for x in self.items if x.get("status") != "completed"]
@@ -575,21 +668,12 @@ class DownloadHistory:
         self._load()
 
     def _load(self) -> None:
-        try:
-            with open(self.path, encoding="utf-8") as fp:
-                payload = json.load(fp)
-            rows = payload.get("items") if isinstance(payload, dict) else []
-            self.items = [x for x in (rows or []) if isinstance(x, dict)][-self.max_items:]
-        except (OSError, ValueError, TypeError):
-            self.items = []
+        payload = load_json_file(self.path, "下载历史（download_history.json）")
+        rows = payload.get("items") if isinstance(payload, dict) else []
+        self.items = [x for x in (rows or []) if isinstance(x, dict)][-self.max_items:]
 
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fp:
-            json.dump({"version": 1, "items": self.items[-self.max_items:]}, fp,
-                      ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, {"version": 1, "items": self.items[-self.max_items:]})
 
     def add(self, book_id: str, title: str, source: str, status: str,
             code: Any = None, error: str = "") -> None:

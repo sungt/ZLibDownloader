@@ -424,6 +424,77 @@ class GuiTest(TempEnvTestCase):
         self.assertEqual(self.order(), [self.C, self.A, self.B])
         self.assertEqual([self.app.download_queue_item_map[i] for i in tree.selection()], [self.C])
 
+    def test_multi_selection_block_drag_with_real_mouse(self):
+        """v4.19.1：多选后按住其中一行拖动，整块一起移动（以前按下时选择被收成一行）。"""
+        self.root.geometry("1200x800")
+        self.root.deiconify(); self.root.update()
+        D = "4"
+        self.app._enqueue_download_refs([self.A, self.B, self.C, D], source="测试")
+        tree = self.app.download_queue_tree
+        iid = {v: k for k, v in self.app.download_queue_item_map.items()}
+        tree.selection_set([iid[self.A], iid[self.B]])
+        self.root.update()
+        y0, y1 = self.row_y(self.A), self.row_y(D) + 4
+        tree.event_generate("<ButtonPress-1>", x=60, y=y0)
+        for y in range(y0, y1 + 1, 5):
+            tree.event_generate("<B1-Motion>", x=60, y=y, state=0x100)
+        tree.event_generate("<ButtonRelease-1>", x=60, y=y1)
+        self.root.update()
+        self.assertEqual(self.order(), [self.C, D, self.A, self.B])
+
+    def test_click_on_multi_selection_without_drag_selects_one(self):
+        self.root.geometry("1200x800")
+        self.root.deiconify(); self.root.update()
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        tree = self.app.download_queue_tree
+        iid = {v: k for k, v in self.app.download_queue_item_map.items()}
+        tree.selection_set([iid[self.A], iid[self.B]])
+        self.root.update()
+        y = self.row_y(self.B)
+        tree.event_generate("<ButtonPress-1>", x=60, y=y)
+        tree.event_generate("<ButtonRelease-1>", x=60, y=y)
+        self.root.update()
+        self.assertEqual([self.app.download_queue_item_map[i] for i in tree.selection()], [self.B])
+        self.assertEqual(self.order(), [self.A, self.B, self.C])
+
+    def test_remove_confirm_and_undo(self):
+        from tkinter import messagebox
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        tree = self.app.download_queue_tree
+        iid = {v: k for k, v in self.app.download_queue_item_map.items()}
+        answers = [False]
+        self.patch(messagebox, "askyesno", lambda *a, **k: answers.pop(0))
+        tree.selection_set([iid[self.A], iid[self.C]])
+        self.app._exclude_selected_queue_tasks()           # 多项：先确认；这次选“否”
+        self.assertEqual(self.order(), [self.A, self.B, self.C])
+        answers.append(True)
+        self.app._exclude_selected_queue_tasks()
+        self.assertEqual(self.order(), [self.B])
+        self.app._undo_queue_remove()
+        self.assertEqual(self.order(), [self.A, self.B, self.C])   # 回到原来的位置
+        # 单项剔除不弹确认，直接用 Delete 键
+        iid = {v: k for k, v in self.app.download_queue_item_map.items()}
+        tree.selection_set([iid[self.B]])
+        self.app._delete_key_remove()
+        self.assertEqual(self.order(), [self.A, self.C])
+
+    def test_close_while_downloading_asks_and_waits(self):
+        from tkinter import messagebox
+        self.srv.request_delay = 0.05
+        answers = [False, True]
+        self.patch(messagebox, "askyesno", lambda *a, **k: answers.pop(0))
+        self.app._start_batch(["695233"], source="测试")
+        self.pump_until(lambda: self.app.worker is not None and self.app.worker.is_alive())
+        self.app._on_close()                          # 选“否”：什么都不发生
+        self.assertFalse(getattr(self.app, "_closing", False))
+        self.assertTrue(self.app.worker.is_alive())
+        destroyed = []
+        self.patch(self.app, "_finish_close", lambda: destroyed.append(True))
+        self.app._on_close()                          # 选“是”：请求停止并等后台线程结束
+        self.assertTrue(self.app.cancel_event.is_set())
+        self.pump_until(lambda: bool(destroyed), timeout=15)
+        self.assertFalse(self.app.worker.is_alive())
+
     def test_small_mouse_move_is_a_click_not_a_drag(self):
         from types import SimpleNamespace as E
         self.root.geometry("1200x800"); self.root.update()

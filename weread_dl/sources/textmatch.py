@@ -92,3 +92,82 @@ def _author_coverage(a: str, b: str) -> float:
         if best >= 0.72:
             matched += 1
     return matched / float(len(aa)) if aa else 0.0
+
+
+# ── v4.19.1：分卷识别（上/中/下、第一卷、卷二、第3册、Ⅱ、（2））────────────
+# 豆瓣《明朝那些事儿（上）》曾被自动匹配到微信读书《……（下）》：两者相似度很高，
+# 必须把“卷次”当作身份信息单独比较。
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+_ROMAN = {"Ⅰ": 1, "Ⅱ": 2, "Ⅲ": 3, "Ⅳ": 4, "Ⅴ": 5, "Ⅵ": 6, "Ⅶ": 7, "Ⅷ": 8, "Ⅸ": 9, "Ⅹ": 10, "Ⅺ": 11, "Ⅻ": 12}
+_UPPER_LOWER = {"上": "上", "中": "中", "下": "下"}
+_NUM = r"[0-9零〇一二两三四五六七八九十百]+"
+_VOLUME_PATTERNS = [
+    re.compile(r"第\s*(%s)\s*[卷册部辑编集]" % _NUM),
+    re.compile(r"[卷册]\s*(%s)(?![0-9零〇一二两三四五六七八九十百])" % _NUM),
+    re.compile(r"(?<![全共])(?<![全共][0-9零〇一二两三四五六七八九十百])(%s)\s*[卷册](?![子数])" % _NUM),
+    re.compile(r"[（(【\[]\s*(%s)\s*[）)】\]]" % _NUM),
+]
+_UL_PATTERNS = [
+    re.compile(r"[（(【\[]\s*([上中下])\s*(?:[卷册部编集])?\s*[）)】\]]"),
+    re.compile(r"([上中下])\s*[卷册部编集](?![子])"),
+    re.compile(r"[·・\s]([上中下])\s*$"),
+]
+
+
+def _cn_number(text: str) -> int:
+    text = text.strip()
+    if text.isdigit():
+        return int(text)
+    total, cur = 0, 0
+    for ch in text:
+        if ch in _CN_DIGITS:
+            cur = _CN_DIGITS[ch]
+        elif ch == "十":
+            total += (cur or 1) * 10
+            cur = 0
+        elif ch == "百":
+            total += (cur or 1) * 100
+            cur = 0
+    return total + cur
+
+
+def volume_token(title: str) -> str:
+    """从书名里取出卷次标识：'上'/'中'/'下' 或 '1'、'2'……；没有返回空串。"""
+    raw = value_or_empty(title)
+    for ch, n in _ROMAN.items():
+        if ch in raw:
+            return str(n)
+    value = unicodedata.normalize("NFKC", raw)
+    if re.search(r"[全共]\s*%s\s*[卷册]" % _NUM, value) and not re.search(r"第\s*%s\s*[卷册]" % _NUM, value):
+        value = re.sub(r"[（(]?\s*[全共]\s*%s\s*[卷册]\s*[）)]?" % _NUM, "", value)
+    for pat in _UL_PATTERNS:
+        m = pat.search(value)
+        if m:
+            return _UPPER_LOWER[m.group(1)]
+    for pat in _VOLUME_PATTERNS:
+        m = pat.search(value)
+        if m:
+            n = _cn_number(m.group(1))
+            if 0 < n < 1000:
+                return str(n)
+    return ""
+
+
+def value_or_empty(value) -> str:
+    return "" if value is None else str(value)
+
+
+
+def volume_relation(a: str, b: str) -> str:
+    """比较两个书名的卷次：none（都没有）/ same / conflict（明确不同）/ uncertain（只有一边有，或写法不可比）。"""
+    va, vb = volume_token(a), volume_token(b)
+    if not va and not vb:
+        return "none"
+    if not va or not vb:
+        return "uncertain"
+    if va == vb:
+        return "same"
+    if va.isdigit() == vb.isdigit():
+        return "conflict"
+    return "uncertain"          # 上/下 与 数字卷次无法确定对应

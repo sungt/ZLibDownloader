@@ -226,3 +226,35 @@ class ParallelTest(TempEnvTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CircuitBreakerTest(TempEnvTestCase):
+    """v4.19.1：断网/限流/登录失效时整本书尽快停下，而不是每章空转 4 轮重试。"""
+
+    def run_with(self, err):
+        srv = FakeServer(chapters=default_chapters(10))
+        srv.content_error = err
+        self.install_server(srv)
+        with self.assertRaises(err) as cm:
+            download_book(self.config())
+        return srv, str(cm.exception)
+
+    def test_network_down_stops_after_three_chapters(self):
+        from weread_dl.errors import NetworkError
+        srv, msg = self.run_with(NetworkError)
+        self.assertIn("连续 3 章", msg)
+        self.assertLessEqual(srv.calls["e_0"], 3 * 4)       # 3 章 × 每章 4 次，之后不再请求
+        self.assertTrue(os.path.isdir(os.path.join(self.out, ".resume-695233")))
+
+    def test_rate_limit_stops_immediately(self):
+        from weread_dl.errors import RateLimitError
+        srv, msg = self.run_with(RateLimitError)
+        self.assertEqual(srv.calls["e_0"], 1)
+        self.assertIn("限流", msg)
+
+    def test_auth_error_stops_immediately(self):
+        from weread_dl.errors import AuthError
+        srv, msg = self.run_with(AuthError)
+        self.assertEqual(srv.calls["e_0"], 1)
+        self.assertIn("Cookie", msg)
+

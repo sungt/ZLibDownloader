@@ -67,3 +67,50 @@ class ReadabilityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VolumeMatchTest(unittest.TestCase):
+    """v4.19.1：卷次不同的书绝不能自动匹配（曾把《明朝那些事儿（上）》配成（下））。"""
+
+    def run_match(self, douban_title, weread_titles, author="当年明月"):
+        rows = [{"book_id": str(100 + i), "title": t, "author": author, "publisher": "",
+                 "web_url": "https://weread.qq.com/web/bookDetail/x%d" % i}
+                for i, t in enumerate(weread_titles)]
+        orig_s, orig_p = DB._weread_search_candidates, DB._probe_weread_readability_batch
+        DB._weread_search_candidates = lambda client, q, limit=8: [dict(r) for r in rows]
+        DB._probe_weread_readability_batch = lambda client, books, **kw: {
+            str(b): {"state": "readable", "label": "可读", "chapter_count": 20, "word_count": 90000}
+            for b in books}
+        try:
+            return DB._match_one_douban_book(None, {"title": douban_title, "author": author}, {"mode": "balanced"})
+        finally:
+            DB._weread_search_candidates, DB._probe_weread_readability_batch = orig_s, orig_p
+
+    def test_volume_tokens(self):
+        from weread_dl.sources.textmatch import volume_relation, volume_token
+        self.assertEqual(volume_token("明朝那些事儿（上）"), "上")
+        self.assertEqual(volume_token("明朝那些事儿·第六卷"), "6")
+        self.assertEqual(volume_token("资治通鉴（第一册）"), "1")
+        self.assertEqual(volume_token("罗马帝国衰亡史Ⅱ"), "2")
+        self.assertEqual(volume_token("史记（全十册）"), "")
+        for t in ("天下", "上海史", "1984", "卷首语", "百年孤独"):
+            self.assertEqual(volume_token(t), "", t)
+        self.assertEqual(volume_relation("A（上）", "A（下）"), "conflict")
+        self.assertEqual(volume_relation("A第1卷", "A（第一卷）"), "same")
+        self.assertEqual(volume_relation("A（上）", "A"), "uncertain")
+
+    def test_wrong_volume_never_auto_matched(self):
+        for d, w in (("明朝那些事儿（上）", "明朝那些事儿（下）"),
+                     ("明朝那些事儿·第一卷", "明朝那些事儿·第六卷"),
+                     ("明朝那些事儿 第1卷", "明朝那些事儿 第7卷")):
+            r = self.run_match(d, [w])
+            self.assertNotEqual(r["match_status"], "matched", (d, w, r.get("match_score")))
+
+    def test_right_volume_still_matched(self):
+        r = self.run_match("明朝那些事儿（下）", ["明朝那些事儿（上）", "明朝那些事儿（下）"])
+        self.assertEqual(r["match_status"], "matched")
+        self.assertEqual(r["weread_title"], "明朝那些事儿（下）")
+
+    def test_one_side_volume_goes_to_review(self):
+        r = self.run_match("明朝那些事儿（上）", ["明朝那些事儿"])
+        self.assertNotEqual(r["match_status"], "matched")

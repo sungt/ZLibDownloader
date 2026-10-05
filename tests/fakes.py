@@ -103,6 +103,7 @@ class FakeServer:
         self.book_flags = {}              # 写进 bookInfo 的 paid/free/soldout/maxFreeChapter
         self.book_info_extra = {}         # v4.19：写进 bookInfo 的出版社/ISBN/简介等
         self.css_by_uid = {}              # v4.19：个别章节返回不同的 CSS（uid → css）
+        self.content_error = None         # v4.19.1：正文分片请求抛出的异常类（模拟断网/限流/登录失效）
         self._pos = {c.uid: i for i, c in enumerate(self.chapters, 1)}
 
     def accessible(self, ch) -> bool:
@@ -290,6 +291,10 @@ class FakeClient:
                                   else {"bookId": "695233", "book": {}}).encode()
             return json.dumps({"errCode": -2010, "errMsg": "用户不存在"}).encode()
         if tail in ("e_0", "e_1", "e_2", "e_3"):
+            err = getattr(self.srv, "content_error", None)
+            if err is not None:
+                self.srv._count(tail)
+                raise err("模拟：%s 请求失败" % tail)
             return self.srv.shard(tail, data or {})
         if tail.endswith((".png", ".jpg")):
             self.srv._count("image")

@@ -19,7 +19,7 @@ from ..reader import extract_initial_state
 from ..sources.category import _normalize_category_url
 from ..sources.douban import _normalize_douban_booklist_url
 from ..sources.search import _decode_json_string_fragment
-from .platform import _apply_window_icon
+from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class QueueViewMixin:
 
@@ -226,9 +226,22 @@ class QueueViewMixin:
                 running.append(bid)
             else:
                 removable.append(bid)
+        # v4.19.1：多项或包含正在下载的书时先确认（以前 Ctrl+A 再剔除会立刻清空整个队列）
+        if len(ids) > 1 or running:
+            names = [str((self.download_tasks.get(b) or {}).get("title") or b) for b in ids[:5]]
+            text = "从下载队列剔除 %d 本书？\n\n%s%s" % (
+                len(ids), "\n".join("· %s" % n for n in names), "\n……" if len(ids) > 5 else "")
+            if running:
+                text += "\n\n其中正在下载的书会先停止（断点保留）。"
+            text += "\n\n剔除后可按 Ctrl+Z 撤销。"
+            if not messagebox.askyesno("确认剔除", text, parent=self.root):
+                return
         if removable and self._download_running():
             self.batch_excluded_ids.update(removable)
+        undo = self.download_tasks.snapshot(removable) if removable else []
         removed = self.download_tasks.remove(removable) if removable else 0
+        if removed:
+            self._queue_undo = undo
         if running:
             if not self.batch_mode:
                 messagebox.showinfo("当前任务正在运行", "当前单本下载不能直接删除；可先点击停止。", parent=self.root)
@@ -237,8 +250,34 @@ class QueueViewMixin:
                 self.skip_event.set()
                 self._append_log("[queue] 已请求跳过并剔除当前下载项：%s\n" % "、".join(running))
         if removed:
-            self._append_log("[queue] 已从正在运行的批次中剔除 %d 个尚未开始的任务。\n" % removed)
+            self._append_log("[queue] 已剔除 %d 项（在队列里按 Ctrl+Z 可撤销）。\n" % removed)
+            try:
+                self.status_var.set("已剔除 %d 项 · Ctrl+Z 撤销" % removed)
+            except Exception:
+                pass
         self._refresh_download_queue_ui()
+
+    def _undo_queue_remove(self, _event=None):
+        """撤销最近一次剔除（v4.19.1）。"""
+        undo = getattr(self, "_queue_undo", None)
+        self._queue_undo = None
+        if not undo:
+            return "break"
+        restored = self.download_tasks.restore(undo)
+        for _i, row in undo:
+            self.batch_excluded_ids.discard(str(row.get("book_id")))
+        if restored:
+            self._append_log("[queue] 已撤销剔除，恢复 %d 项。\n" % restored)
+            try:
+                self.status_var.set("已恢复 %d 项" % restored)
+            except Exception:
+                pass
+        self._refresh_download_queue_ui()
+        return "break"
+
+    def _delete_key_remove(self, _event=None):
+        self._exclude_selected_queue_tasks()
+        return "break"
 
     def _add_input_to_queue(self) -> None:
         """把主输入框中的单本/多本加入统一队列；分类页进入选书流程。"""
@@ -274,8 +313,8 @@ class QueueViewMixin:
         from tkinter import messagebox
         win = tk.Toplevel(self.root)
         win.title("下载历史 - WeReadDownloader")
-        win.geometry("1050x620")
-        win.minsize(820, 480)
+        fit_geometry(win, "1050x620")
+        fit_minsize(win, 820, 480)
         win.transient(self.root)
         _apply_window_icon(win)
         frm = ttk.Frame(win, padding=10)
@@ -674,7 +713,15 @@ class QueueViewMixin:
             return
         iid = tree.identify_row(event.y)
         if iid:
-            self._queue_drag = {"iid": iid, "y": event.y, "moving": False, "block": []}
+            self._queue_drag = {"iid": iid, "y": event.y, "moving": False, "block": [], "keep_sel": False}
+            sel = tree.selection()
+            if iid in sel and len(sel) > 1:
+                # v4.19.1：按在已多选的行上时，阻止 Treeview 默认把选择收成一行，
+                # 这样才能整块拖动；松开时如果没拖动，再按普通单击处理。
+                self._queue_drag["keep_sel"] = True
+                tree.focus(iid)
+                return "break"
+        return None
 
     def _queue_drag_motion(self, event):
         drag = getattr(self, "_queue_drag", None)
@@ -726,6 +773,11 @@ class QueueViewMixin:
             tree.configure(cursor="")
         except Exception:
             pass
+        if drag and not drag.get("moving") and drag.get("keep_sel"):
+            try:
+                tree.selection_set(drag["iid"])        # 没拖动：等同普通单击
+            except Exception:
+                pass
         if not drag or not drag.get("moving"):
             if getattr(self, "_queue_refresh_deferred", False):
                 self._queue_refresh_deferred = False

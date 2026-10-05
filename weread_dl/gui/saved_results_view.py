@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..sources.category import _category_cache_needs_refresh
 from ..sources.douban import _douban_match_cache_stale, _douban_match_profile_label
-from .platform import _apply_window_icon
+from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class SavedResultsMixin:
 
@@ -27,8 +27,8 @@ class SavedResultsMixin:
         win = tk.Toplevel(self.root)
         self._saved_results_window = win
         win.title("已保存的榜单 / 书单结果")
-        win.geometry("1380x720")
-        win.minsize(980, 540)
+        fit_geometry(win, "1380x720")
+        fit_minsize(win, 980, 540)
         win.transient(self.root)
         _apply_window_icon(win)
 

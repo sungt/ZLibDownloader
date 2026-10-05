@@ -16,7 +16,7 @@ from ..errors import ParseError
 from ..inputs import _parse_index_ranges
 from ..protocol import weread_book_detail_url
 from ..sources.category import CATEGORY_RESULT_VERSION, _category_api_page_to_books, _category_api_url, _category_key_from_url, _category_row_is_malformed, _merge_category_html_metadata, _normalize_category_url, _parse_category_books_html
-from .platform import _apply_window_icon
+from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class CategoryMixin:
 
@@ -32,7 +32,7 @@ class CategoryMixin:
         win = tk.Toplevel(self.root); self._category_selector_window = win
         win.title("微信读书榜单 / 分类选书")
         self._apply_workspace_geometry("weread", win, "1180x760")
-        win.minsize(900, 600); win.transient(self.root); _apply_window_icon(win)
+        fit_minsize(win, 900, 600); win.transient(self.root); _apply_window_icon(win)
         win.protocol("WM_DELETE_WINDOW", self._close_category_selector)
         pane = ttk.Panedwindow(win, orient="horizontal"); pane.pack(fill="both", expand=True, padx=10, pady=10)
         nav = ttk.Frame(pane, width=260, padding=(0, 0, 8, 0)); right = ttk.Frame(pane, padding=(12, 20))
@@ -293,7 +293,7 @@ class CategoryMixin:
         self._category_selector_window = win
         win.title("微信读书榜单 / 分类选书 - %s" % page_title)
         self._apply_workspace_geometry("weread", win, "1380x800")
-        win.minsize(1040, 620); win.transient(self.root)
+        fit_minsize(win, 1040, 620); win.transient(self.root)
         win.protocol("WM_DELETE_WINDOW", self._close_category_selector); _apply_window_icon(win)
 
         pane = ttk.Panedwindow(win, orient="horizontal")

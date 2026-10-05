@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import AuthError, PermissionDeniedError, SearchServiceError
 from .search import _probe_weread_readability_batch, _weread_search_candidates
-from .textmatch import _author_coverage, _author_similarity, _normalize_match_text, _similarity, _title_core
+from .textmatch import _author_coverage, _author_similarity, _normalize_match_text, _similarity, _title_core, volume_relation
 from .web import _strip_html_text
 
 from typing import TYPE_CHECKING
@@ -223,7 +223,7 @@ def _douban_collection_item_to_book(item: Dict[str, Any], rank: int) -> Optional
 
 
 READABILITY_VERSION = 4
-DOUBAN_MATCH_VERSION = 2
+DOUBAN_MATCH_VERSION = 3   # v4.19.1：卷次冲突不再自动匹配（旧缓存需重算）
 
 
 def _douban_match_cache_stale(meta: Optional[Dict[str, Any]]) -> bool:
@@ -354,7 +354,16 @@ def _score_douban_weread_match(dbook: Dict[str, str], wbook: Dict[str, str],
     if author_conflict and exact_title and str(opt.get("mode")) != "title_only":
         score -= 10.0
 
+    # v4.19.1：卷次是身份信息。上≠下、第一卷≠第六卷：大幅降分；只有一边标了卷次：轻微降分。
+    volume = volume_relation(dt, wt)
+    if volume == "conflict":
+        score -= 45.0
+    elif volume == "uncertain":
+        score -= 6.0
+
     return max(0.0, min(100.0, score)), {
+        "volume_conflict": float(volume == "conflict"),
+        "volume_uncertain": float(volume == "uncertain"),
         "title": t_ratio, "author": a_ratio, "author_coverage": a_coverage, "publisher": p_ratio,
         "exact_title": float(exact_title), "core_equal": float(core_equal),
         "title_contains": float(title_contains),
@@ -592,7 +601,10 @@ def _match_one_douban_book(client: WeReadClient, book: Dict[str, str],
         and content_title_ok and author_ok and publisher_ok
         and not hard_author_conflict
     )
-    auto_ok = bool(metadata_auto_ok or content_confirmed_ok)
+    volume_conflict = bool(parts.get("volume_conflict"))
+    volume_uncertain = bool(parts.get("volume_uncertain"))
+    # 卷次冲突或无法确认时一律不自动匹配，留给人工复核
+    auto_ok = bool(metadata_auto_ok or content_confirmed_ok) and not volume_conflict and not volume_uncertain
     if auto_ok:
         status, label = "matched", "已匹配"
     elif top_score >= review_threshold:
@@ -620,6 +632,10 @@ def _match_one_douban_book(client: WeReadClient, book: Dict[str, str],
         notes.append("候选分差 %.1f" % gap)
         if readability == "readable":
             notes.append("有正文，但书目身份仍存在冲突")
+        if volume_conflict:
+            notes.append("卷次不同（如上/下册、第几卷），禁止自动匹配")
+        elif volume_uncertain:
+            notes.append("只有一边标注了卷次，请确认是哪一册")
         if hard_author_conflict:
             notes.append("作者明显不一致，禁止自动匹配")
         elif not author_ok:

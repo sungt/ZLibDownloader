@@ -396,3 +396,64 @@ class _WindowsTrayIcon:
                     pass
             self.hwnd = None
             self._ready.set()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# v4.19.1：窗口尺寸适配屏幕（1366×768 笔记本也能看到底部的按钮）
+# ══════════════════════════════════════════════════════════════════════
+def screen_work_area(win):
+    """返回可用工作区 (x, y, w, h)：Windows 上去掉任务栏；其它系统用整个屏幕并预留标题栏。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                scale = 1.0
+                try:
+                    # 工作区是物理像素；Tk 坐标在 DPI 感知后也是物理像素
+                    scale = 1.0
+                except Exception:
+                    pass
+                w, h = int((rect.right - rect.left) * scale), int((rect.bottom - rect.top) * scale)
+                if w > 200 and h > 200:
+                    return rect.left, rect.top, w, h - 32          # 再扣掉窗口标题栏
+        except Exception:
+            pass
+    try:
+        return 0, 0, int(win.winfo_screenwidth()), int(win.winfo_screenheight()) - 72
+    except Exception:
+        return 0, 0, 1366, 696
+
+
+def fit_geometry(win, geometry: str, default: str = "1180x760") -> str:
+    """把 'WxH' 或 'WxH+X+Y' 收进屏幕可用区域；位置超出屏幕时重新居中。返回实际使用的几何字符串。"""
+    import re
+    m = re.match(r"^(\d+)x(\d+)(?:([+-]-?\d+)([+-]-?\d+))?$", str(geometry or "").strip())
+    if not m:
+        m = re.match(r"^(\d+)x(\d+)$", default)
+    ax, ay, aw, ah = screen_work_area(win)
+    w, h = min(int(m.group(1)), aw), min(int(m.group(2)), ah)
+    if m.lastindex and m.lastindex >= 4 and m.group(3):
+        x, y = int(m.group(3).replace("+-", "-")), int(m.group(4).replace("+-", "-"))
+    else:
+        x, y = ax + (aw - w) // 2, ay + (ah - h) // 2
+    if x < ax or x + w > ax + aw:
+        x = ax + max(0, (aw - w) // 2)
+    if y < ay or y + h > ay + ah:
+        y = ay + max(0, (ah - h) // 2)
+    geo = "%dx%d+%d+%d" % (w, h, x, y)
+    try:
+        win.geometry(geo)
+    except Exception:
+        pass
+    return geo
+
+
+def fit_minsize(win, width: int, height: int) -> None:
+    """最小尺寸不能超过屏幕可用区域，否则窗口根本放不下。"""
+    _x, _y, aw, ah = screen_work_area(win)
+    try:
+        win.minsize(min(width, aw), min(height, ah))
+    except Exception:
+        pass

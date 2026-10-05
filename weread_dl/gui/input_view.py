@@ -10,6 +10,7 @@ from ..inputs import _extract_clipboard_reader_refs, _parse_batch_book_refs, _wr
 from ..sources.category import _normalize_category_url
 from ..sources.douban import _normalize_douban_booklist_url
 from ..storage import _program_dir
+from .platform import fit_geometry, fit_minsize
 from ..cookies import LoginCheck, check_login_online, inspect_cookie_file, is_in_program_folder, migrate_cookie_file, user_cookie_path
 
 def _clipboard_sequence_number():
@@ -330,8 +331,8 @@ class InputMixin:
         win = tk.Toplevel(self.root)
         self._batch_dialog_window = win
         win.title("批量下载（待批量 %d 本）" % len(self.batch_pending_refs))
-        win.geometry("820x560")
-        win.minsize(680, 440)
+        fit_geometry(win, "820x560")
+        fit_minsize(win, 680, 440)
         win.transient(self.root)
         frm = ttk.Frame(win, padding=12)
         frm.pack(fill="both", expand=True)

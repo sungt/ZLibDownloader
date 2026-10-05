@@ -20,7 +20,7 @@ from ..sources.douban import DOUBAN_MATCH_PROFILES, DOUBAN_MATCH_VERSION, READAB
 from ..sources.search import _weread_search_candidates
 from ..sources.textmatch import _normalize_match_text
 from ..sources.web import _external_request, _strip_html_text
-from .platform import _apply_window_icon
+from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class DoubanMixin:
 
@@ -35,7 +35,7 @@ class DoubanMixin:
         win = tk.Toplevel(self.root); self._douban_selector_window = win
         win.title("豆瓣书单 → 微信读书匹配")
         self._apply_workspace_geometry("douban", win, "1180x760")
-        win.minsize(900, 600); win.transient(self.root); _apply_window_icon(win)
+        fit_minsize(win, 900, 600); win.transient(self.root); _apply_window_icon(win)
         win.protocol("WM_DELETE_WINDOW", lambda: self._close_douban_selector(force=True))
         pane = ttk.Panedwindow(win, orient="horizontal"); pane.pack(fill="both", expand=True, padx=10, pady=10)
         nav = ttk.Frame(pane, width=260, padding=(0, 0, 8, 0)); right = ttk.Frame(pane, padding=(12, 20))
@@ -441,7 +441,7 @@ class DoubanMixin:
         self._douban_selector_window = win
         win.title("豆瓣书单 → 微信读书匹配 - %s" % page_title)
         self._apply_workspace_geometry("douban", win, "1500x860")
-        win.minsize(1120, 680)
+        fit_minsize(win, 1120, 680)
         win.transient(self.root)
         win.protocol("WM_DELETE_WINDOW", lambda: self._request_close_douban_selector(source_url, page_title, open_origin))
         _apply_window_icon(win)

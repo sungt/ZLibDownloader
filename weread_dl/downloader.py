@@ -31,7 +31,7 @@ from .cookies import api_login_state, default_cookie_path, log_cookie_status
 from .cover import _image_dimensions, normalize_cover_url, select_cover_data
 from .epub import PackOptions, build_epub, choose_epub_output_path
 from .epubcheck import EpubcheckReport, run_epubcheck
-from .errors import EpubBuildError, LockedChapterError, ParseError, PermissionDeniedError, WeReadError
+from .errors import AuthError, EpubBuildError, LockedChapterError, NetworkError, ParseError, PermissionDeniedError, RateLimitError, WeReadError
 from .events import CH_CACHED, CH_DONE, CH_FAILED, CH_START, BookMeta, ChapterEvent, DownloadReporter, EpubBuilt
 from .logs import log
 from .metadata import BookMetadata
@@ -42,6 +42,8 @@ from .reader import Chapter, FetchError, fetch_catalog, fetch_chapter_xhtml, ope
 from .workspace import Workspace
 
 MAX_CHAPTER_ATTEMPTS = 4
+# v4.19.1：连续这么多章都因网络失败，就判定网络中断，停止本书（不再每章空转 4 轮重试）
+NETWORK_FAIL_ABORT = 3
 MAX_WORKERS = 3
 CSS_MAX_TRIES = 3
 
@@ -107,6 +109,7 @@ class _Ctx:
         self.locked = False                   # 已发现无权限章节：其余未下章节不再请求
         self.lock_renew_tried = False         # 遇到试读片段时只续期重试一次
         self.asset_lock = threading.Lock()    # 图片落盘与 src_map
+        self.net_fail_streak = 0              # 连续因网络失败的章节数
 
 
 def download_book(config: DownloadConfig, reporter: Optional[DownloadReporter] = None,
@@ -223,12 +226,29 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
             return True
         except Exception as e:
             reason = str(e)[:160]
+            fatal = _fatal_cause(e)
             with ctx.lock:
                 result.failed_chapters.append((gi, chapter.title, reason))
+                if isinstance(fatal, NetworkError) and not isinstance(fatal, RateLimitError):
+                    ctx.net_fail_streak += 1
+                streak = ctx.net_fail_streak
             log.info("  ✗ %s — %s" % (label, reason))
             reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_FAILED, reason))
+            # v4.19.1 熔断：登录失效、被限流时其余章节注定失败，立即停止本书（已下载章节保留）；
+            # 连续多章网络失败视为断网，同样停止，免得每章空转重试几个小时。
+            if isinstance(fatal, AuthError):
+                raise AuthError("%s。已停止本书，已下载的章节保留在断点里；请重新导出 Cookie 后重试续传。"
+                                % str(fatal)[:200]) from e
+            if isinstance(fatal, RateLimitError):
+                raise RateLimitError("被微信读书限流（%s）。已停止本书，已下载的章节保留在断点里；"
+                                     "请过一段时间再重试续传，或把分片/章节间隔调大。" % str(fatal)[:120]) from e
+            if streak >= NETWORK_FAIL_ABORT:
+                raise NetworkError("连续 %d 章因网络问题失败，判定网络已中断，已停止本书（已下载的章节保留）。"
+                                   "请检查网络或代理后重试续传。最后一次错误：%s"
+                                   % (streak, str(fatal)[:160])) from e
             return True
         with ctx.lock:
+            ctx.net_fail_streak = 0
             result.downloaded += 1
         log.info("  ✓ %s（%s）" % (label, detail))
         reporter.chapter(ChapterEvent(gi, len(chapters), chapter.title, CH_DONE, detail))
@@ -328,7 +348,10 @@ def _download_book(config: DownloadConfig, reporter: DownloadReporter) -> Downlo
     if config.epubcheck:
         result.epubcheck = _run_epubcheck(out_path, config.epubcheck_path)
 
-    client.persist_cookies()
+    # v4.19.1：只有本次确实续期成功才回写（续期时已写过一次）；不再无条件覆盖，
+    # 免得把别处（另一个窗口/登录检查）刚更新过的凭据写回旧值。
+    if getattr(client, "renewed", False):
+        client.persist_cookies()
     return result
 
 
@@ -426,6 +449,8 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
             except Exception as renew_exc:
                 log.info("    ↻ Cookie 续期失败：%s" % str(renew_exc)[:100])
             continue
+        except (AuthError, RateLimitError):
+            raise                       # 重试同一章无济于事，交给上层熔断
         except Exception as attempt_exc:
             last_reason = str(attempt_exc)[:240]
             if attempt >= MAX_CHAPTER_ATTEMPTS:
@@ -442,6 +467,9 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
         if attempt > 1:
             log.info("    ↻ 第 %d 次抓取恢复完整：可见正文 %d / 目录 %d 字" % (attempt, visible_chars, expected_words))
         break
+    else:
+        # 所有尝试都用完却没有成功（例如最后一次恰好是试读片段续期重试）：不能拿上一次的残缺正文继续
+        raise FetchError("连续 %d 次抓取均未成功：%s" % (MAX_CHAPTER_ATTEMPTS, last_reason or "原因未知"))
 
     # 图片必须先于脚注结构转换：原始角标常形如 CB_xxx_note.png，先本地化（统一命名为 images/note.png），
     # 再把 qqreader-footnote 转成标准 noteref。图片落盘与 src_map 共享，并发时串行化。
@@ -461,6 +489,18 @@ def _download_chapter(ctx: _Ctx, gi: int, chapter: Chapter) -> str:
     imgs = (" / 图 %d+%d" % (n_tar, n_remote)) if (n_tar or n_remote) else ""
     quality = ("正文 %d/%d" % (visible_final, expected_final)) if expected_final > 0 else "结构章"
     return quality + imgs
+
+
+def _fatal_cause(exc: BaseException) -> BaseException:
+    """沿异常链找出真正的原因（章节重试会把网络/登录异常包成 FetchError）。"""
+    seen = 0
+    cur: Optional[BaseException] = exc
+    while cur is not None and seen < 8:
+        if isinstance(cur, (AuthError, NetworkError)):
+            return cur
+        cur = cur.__cause__ or cur.__context__
+        seen += 1
+    return exc
 
 
 def _store_chapter_css(ctx: _Ctx, raw_css: str) -> str:

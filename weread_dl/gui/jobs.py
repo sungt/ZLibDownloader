@@ -14,7 +14,7 @@ from ..client import WeReadClient
 from ..config import ROOT
 from ..control import JobControl, SkipCurrentBook, _check_gui_cancel, _clear_gui_thread_control, _set_gui_thread_control
 from ..downloader import DownloadConfig, download_book
-from ..errors import WeReadError
+from ..errors import RateLimitError, WeReadError
 from ..events import CH_CACHED, CH_DONE, CH_FAILED, CH_START, DownloadReporter
 from ..inputs import _parse_batch_book_refs
 from ..presets import normalize_preset
@@ -49,6 +49,9 @@ class _GuiReporter(DownloadReporter):
 
 
 _CHAPTER_STATUS_TEXT = {CH_START: "当前", CH_DONE: "已完成", CH_CACHED: "断点跳过", CH_FAILED: "失败"}
+
+
+RATE_LIMIT_COOLDOWN_S = 300
 
 
 class JobsMixin:
@@ -397,6 +400,7 @@ class JobsMixin:
                 code = 1
                 skipped_current = False
                 error_text = ""
+                rate_limited = False
                 try:
                     code = download_book(config, reporter).code
                 except SkipCurrentBook:
@@ -420,6 +424,7 @@ class JobsMixin:
                 except WeReadError as exc:
                     self._post_log("\n[batch] 本书失败 [%s]：%s\n" % (exc.category, str(exc)))
                     error_text = "[%s] %s" % (exc.category, str(exc))
+                    rate_limited = isinstance(exc, RateLimitError)
                     code = 1
                 except Exception:
                     self._post_log("\n[batch] 本书发生内部异常：\n" + traceback.format_exc() + "\n")
@@ -460,6 +465,11 @@ class JobsMixin:
                     more = bool(self._batch_pending)
                 if more:
                     wait_s = max(1.0, float(common[5] or 0.0))
+                    if rate_limited:
+                        # v4.19.1：被限流时不要马上下载下一本（只会继续被拒、甚至延长限流）
+                        wait_s = RATE_LIMIT_COOLDOWN_S
+                        self._post_log("[batch] 被微信读书限流，暂停 %d 分钟后再继续下一本（可随时点“停止”）。\n"
+                                       % (wait_s // 60))
                     deadline = time.time() + wait_s
                     while time.time() < deadline:
                         if self.skip_event.is_set():

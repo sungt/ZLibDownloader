@@ -146,3 +146,63 @@ class ArchitectureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StorageRobustnessTest(unittest.TestCase):
+    """v4.19.1：本地 JSON 损坏时不再静默清空。"""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        from weread_dl import storage
+        storage.pop_storage_notes()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_corrupt_queue_recovered_from_backup(self):
+        import os
+        from weread_dl.storage import PersistentDownloadQueue, pop_storage_notes
+        path = os.path.join(self.dir, "download_queue.json")
+        q = PersistentDownloadQueue(path)
+        for bid in ("101", "102"):
+            q.add(bid, title="书%s" % bid, source="t")      # 第二次保存时第一次的内容轮换成 .bak
+        q.add("103", title="书103", source="t")
+        with open(path, "r+", encoding="utf-8") as fp:      # 模拟断电写坏
+            fp.truncate(40)
+        q2 = PersistentDownloadQueue(path)
+        self.assertEqual([r["book_id"] for r in q2.items], ["101", "102"])
+        notes = pop_storage_notes()
+        self.assertTrue(notes and "备份恢复" in notes[0], notes)
+        self.assertTrue([f for f in os.listdir(self.dir) if ".corrupt-" in f])
+
+    def test_corrupt_without_backup_keeps_bad_file_and_reports(self):
+        import os
+        from weread_dl.storage import DownloadHistory, pop_storage_notes
+        path = os.path.join(self.dir, "download_history.json")
+        with open(path, "w", encoding="utf-8") as fp:
+            fp.write('{"items": [{"book_id"')
+        h = DownloadHistory(path)
+        self.assertEqual(h.items, [])
+        self.assertIn("没有可用备份", pop_storage_notes()[0])
+        self.assertTrue([f for f in os.listdir(self.dir) if ".corrupt-" in f])
+
+    def test_atomic_write_leaves_no_temp_files(self):
+        import os
+        from weread_dl.storage import atomic_write_json, load_json_file
+        path = os.path.join(self.dir, "x.json")
+        for i in range(3):
+            atomic_write_json(path, {"n": i})
+        self.assertEqual(load_json_file(path, "x"), {"n": 2})
+        self.assertEqual(sorted(os.listdir(self.dir)), ["x.json", "x.json.bak"])
+
+    def test_fresh_option_not_persisted(self):
+        import re
+        import os
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "weread_dl", "gui", "app.py"), encoding="utf-8") as fp:
+            src = fp.read()
+        self.assertNotIn('"fresh": bool(self.fresh_var.get())', src)
+        self.assertTrue(re.search(r"self\.fresh_var = tk\.BooleanVar\(value=False\)", src))
+

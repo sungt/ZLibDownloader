@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from ..sources.category import CATEGORY_RESULT_VERSION, _category_cache_needs_refresh, _normalize_category_url
 from ..sources.douban import _douban_match_cache_stale, _normalize_douban_booklist_url
-from .platform import _apply_window_icon
+from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class BooklistNavMixin:
 
@@ -29,7 +29,7 @@ class BooklistNavMixin:
         geo = str(getattr(self, "_workspace_geometry", {}).get(kind) or "")
         if re.match(r"^\d+x\d+[+-]\d+[+-]\d+$", geo):
             try:
-                win.geometry(geo)
+                geo = fit_geometry(win, geo)
                 try:
                     win.after_idle(lambda g=geo, w=win: w.geometry(g) if w.winfo_exists() else None)
                 except Exception:
@@ -45,9 +45,9 @@ class BooklistNavMixin:
             rw, rh = max(1, self.root.winfo_width()), max(1, self.root.winfo_height())
             x = max(0, rx + (rw - w) // 2)
             y = max(0, ry + (rh - h) // 2)
-            win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            fit_geometry(win, "%dx%d+%d+%d" % (w, h, x, y))
         except Exception:
-            win.geometry(default_size)
+            fit_geometry(win, default_size)
 
     def _shortcut_editor_dialog(self, kind: str, parent, *,
                                 default_name: str = "",

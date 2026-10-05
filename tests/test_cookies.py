@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Cookie 存放位置、迁移、离线状态与联网登录检查。"""
+import unittest
 import io
 import logging
 import os
@@ -145,3 +146,76 @@ class CookieTest(TempEnvTestCase):
             log.removeHandler(h)
         self.assertIn("[cookie] 账号尾号 880", buf.getvalue())
         self.assertNotIn(SECRET_SKEY, buf.getvalue())
+
+
+class CookieFileRobustnessTest(unittest.TestCase):
+    """v4.19.1：Cookie 文件原子写入、多线程同时写、兼容常见导出格式、格式错误说人话。"""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def jar_from(self, text, name="c.txt"):
+        import http.cookiejar
+        import os
+        from weread_dl.client import load_cookie_jar
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8") as fp:
+            fp.write(text)
+        jar = http.cookiejar.MozillaCookieJar()
+        load_cookie_jar(jar, path)
+        return {c.name: c.value for c in jar}
+
+    def test_concurrent_saves_never_leave_broken_file(self):
+        import http.cookiejar
+        import os
+        import threading
+        from weread_dl.client import load_cookie_jar, save_cookie_jar
+        path = os.path.join(self.dir, "weread.qq.com_cookies.txt")
+        jar = http.cookiejar.MozillaCookieJar()
+        for i in range(200):
+            jar.set_cookie(http.cookiejar.Cookie(0, "k%d" % i, "v" * 50, None, False, ".weread.qq.com", True, True,
+                                                 "/", True, False, None, True, None, None, {}))
+        errors = []
+
+        def work():
+            try:
+                for _ in range(10):
+                    save_cookie_jar(jar, path)
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=work) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        check = http.cookiejar.MozillaCookieJar()
+        load_cookie_jar(check, path)
+        self.assertEqual(len(list(check)), 200)
+        self.assertEqual([f for f in os.listdir(self.dir) if f.endswith(".tmp")], [])
+
+    def test_missing_header_and_bom_accepted(self):
+        line = ".weread.qq.com\tTRUE\t/\tFALSE\t\twr_vid\t12345678\n"
+        self.assertEqual(self.jar_from(line)["wr_vid"], "12345678")
+        self.assertEqual(self.jar_from("\ufeff# Netscape HTTP Cookie File\n" + line, "b.txt")["wr_vid"], "12345678")
+
+    def test_cookie_editor_json_accepted(self):
+        import json
+        text = json.dumps([{"domain": ".weread.qq.com", "name": "wr_skey", "value": "abc", "path": "/",
+                            "secure": False, "session": True},
+                           {"domain": ".weread.qq.com", "name": "wr_vid", "value": "999", "path": "/",
+                            "expirationDate": 4102444800.5}])
+        got = self.jar_from(text)
+        self.assertEqual((got["wr_skey"], got["wr_vid"]), ("abc", "999"))
+
+    def test_garbage_gives_clear_auth_error(self):
+        from weread_dl.errors import AuthError
+        with self.assertRaises(AuthError) as cm:
+            self.jar_from("这不是 Cookie 文件")
+        self.assertIn("Cookie 文件格式不对", str(cm.exception))
+
