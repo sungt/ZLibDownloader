@@ -503,6 +503,18 @@ class PersistentDownloadQueue:
             self.save()
         return refs
 
+    def reorder(self, book_ids: Iterable[str]) -> None:
+        """v4.18.8：按给定 bookId 顺序重排（拖动排序）；未列出的任务保持原相对顺序排在后面。"""
+        rank = {}
+        for b in book_ids:
+            rank.setdefault(self._book_id(b), len(rank))
+        indexed = list(enumerate(self.items))
+        indexed.sort(key=lambda t: (rank.get(t[1].get("book_id"), len(rank) + t[0])))
+        new_items = [row for _i, row in indexed]
+        if new_items != self.items:
+            self.items = new_items
+            self.save()
+
     def move_to_front(self, book_id: str) -> bool:
         """v4.18.6：把任务移到队列最前（插队/设为下一本时调整显示与下次运行的顺序）。"""
         row = self.get(book_id)

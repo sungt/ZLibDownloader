@@ -361,9 +361,17 @@ class QueueViewMixin:
     def _refresh_download_queue_ui(self) -> None:
         """刷新队列表格与所有依赖队列数量的按钮/状态。"""
         self.batch_pending_refs = self.download_tasks.refs(("queued",))
+        # v4.18.8：队列表格顺序 = 下载顺序；任何变动后都同步给正在运行的批量下载
+        self._sync_batch_pending()
         tree = getattr(self, "download_queue_tree", None)
+        drag = getattr(self, "_queue_drag", None)
+        if tree is not None and drag and drag.get("moving"):
+            self._queue_refresh_deferred = True      # 拖动中不重建表格，松开后再刷新
+            tree = None
         if tree is not None:
             try:
+                keep = {self.download_queue_item_map.get(i, "") for i in tree.selection()}
+                focus_bid = self.download_queue_item_map.get(tree.focus(), "")
                 for iid in tree.get_children(""):
                     tree.delete(iid)
                 self.download_queue_item_map.clear()
@@ -381,6 +389,13 @@ class QueueViewMixin:
                         self._queue_status_text(str(row.get("status") or "")),
                         title, bid, str(row.get("source") or ""), detail,
                     ))
+                # 刷新后恢复原来的选中项
+                reselect = [i for i, b in self.download_queue_item_map.items() if b in keep]
+                if reselect:
+                    tree.selection_set(reselect)
+                for i, b in self.download_queue_item_map.items():
+                    if b and b == focus_bid:
+                        tree.focus(i)
             except Exception:
                 pass
         counts = self.download_tasks.counts()
@@ -647,6 +662,87 @@ class QueueViewMixin:
             reveal_in_file_manager(out_dir)
 
 
+    # ── 拖动排序（v4.18.8）──
+    DRAG_THRESHOLD = 6          # 鼠标纵向移动超过 6 像素才算拖动，避免误触普通点击
+
+    def _queue_drag_start(self, event) -> None:
+        tree = self.download_queue_tree
+        self._queue_drag = None
+        if event.state & 0x0005:            # 按着 Shift / Ctrl：普通多选，不拖动
+            return
+        if tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return
+        iid = tree.identify_row(event.y)
+        if iid:
+            self._queue_drag = {"iid": iid, "y": event.y, "moving": False, "block": []}
+
+    def _queue_drag_motion(self, event):
+        drag = getattr(self, "_queue_drag", None)
+        if not drag:
+            return None
+        tree = self.download_queue_tree
+        if not drag["moving"]:
+            if abs(event.y - drag["y"]) < self.DRAG_THRESHOLD:
+                return None
+            sel = set(tree.selection())
+            children = list(tree.get_children(""))
+            # 拖动的是已选中的行：整块一起移动（保持相对顺序）；否则只移动这一行
+            block = [c for c in children if c in sel] if drag["iid"] in sel else [drag["iid"]]
+            drag.update(moving=True, block=block)
+            tree.selection_set(block)
+            try:
+                tree.configure(cursor="sb_v_double_arrow")
+            except Exception:
+                pass
+        children = list(tree.get_children(""))
+        block = drag["block"]
+        target = tree.identify_row(event.y)
+        if not target:
+            # 拖到最后一行下方：移到末尾；拖到表头上方：移到开头
+            if children and event.y > 0:
+                target, after = children[-1], True
+            elif children:
+                target, after = children[0], False
+            else:
+                return "break"
+        else:
+            after = children.index(target) > children.index(block[0])
+        if target in block:
+            return "break"
+        rest = [c for c in children if c not in block]
+        pos = rest.index(target) + (1 if after else 0)
+        new_order = rest[:pos] + block + rest[pos:]
+        if new_order != children:
+            for index, c in enumerate(new_order):
+                tree.move(c, "", index)
+            tree.see(block[0])
+        return "break"
+
+    def _queue_drag_end(self, _event=None) -> None:
+        drag = getattr(self, "_queue_drag", None)
+        self._queue_drag = None
+        tree = self.download_queue_tree
+        try:
+            tree.configure(cursor="")
+        except Exception:
+            pass
+        if not drag or not drag.get("moving"):
+            if getattr(self, "_queue_refresh_deferred", False):
+                self._queue_refresh_deferred = False
+                self._refresh_download_queue_ui()
+            return
+        order = [self.download_queue_item_map.get(c, "") for c in tree.get_children("")]
+        before = [str(r.get("book_id")) for r in self.download_tasks.items]
+        self.download_tasks.reorder([b for b in order if b])
+        self._queue_refresh_deferred = False
+        self._refresh_download_queue_ui()            # 同时把新顺序同步给正在运行的下载
+        if [str(r.get("book_id")) for r in self.download_tasks.items] != before:
+            moved = [self.download_queue_item_map.get(c, "") for c in tree.selection()]
+            names = [str((self.download_tasks.get(b) or {}).get("title") or b) for b in moved if b]
+            self._append_log("[queue] 已调整队列顺序：%s%s\n" % (
+                "、".join("《%s》" % n for n in names[:3]), "等" if len(names) > 3 else ""))
+
+
 def reveal_in_file_manager(path: str) -> None:
     """在文件管理器中打开：文件则打开所在文件夹并选中它，目录则直接打开。"""
     import subprocess
@@ -661,4 +757,3 @@ def reveal_in_file_manager(path: str) -> None:
         subprocess.Popen(["open", "-R", path] if is_file else ["open", path])
     else:
         subprocess.Popen(["xdg-open", os.path.dirname(path) if is_file else path])
-

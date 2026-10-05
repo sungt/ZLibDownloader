@@ -376,6 +376,113 @@ class GuiTest(TempEnvTestCase):
         self.pump_until(self.worker_done, timeout=60)
         self.assertEqual(multi.started, [self.A, self.C, self.A, self.B])
 
+    # ── 拖动排序 / 队列顺序即下载顺序（v4.18.8）──
+    def row_y(self, book_id):
+        tree = self.app.download_queue_tree
+        iid = [i for i, b in self.app.download_queue_item_map.items() if b == book_id][0]
+        tree.see(iid)
+        self.root.update()
+        x, y, w, h = tree.bbox(iid)
+        return y + h // 2
+
+    def drag(self, book_id, to_book_id, below=False, state=0):
+        from types import SimpleNamespace as E
+        y0 = self.row_y(book_id)
+        y1 = self.row_y(to_book_id) + (4 if below else -4)
+        self.app._queue_drag_start(E(x=40, y=y0, state=state))
+        for y in (y0 + (8 if y1 > y0 else -8), y1):
+            self.app._queue_drag_motion(E(x=40, y=y, state=state))
+        self.app._queue_drag_end(E(x=40, y=y1, state=state))
+        self.root.update()
+
+    def order(self):
+        return [str(r["book_id"]) for r in self.app.download_tasks.items]
+
+    def test_drag_reorders_and_persists(self):
+        self.root.geometry("1200x800"); self.root.update()
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        self.drag(self.C, self.A)                               # 把丙拖到最上面
+        self.assertEqual(self.order(), [self.C, self.A, self.B])
+        from weread_dl.storage import PersistentDownloadQueue, _download_queue_path
+        self.assertEqual([r["book_id"] for r in PersistentDownloadQueue(_download_queue_path()).items],
+                         [self.C, self.A, self.B])
+        self.drag(self.C, self.B, below=True)                   # 再拖到最下面
+        self.assertEqual(self.order(), [self.A, self.B, self.C])
+
+    def test_drag_with_real_tk_mouse_events(self):
+        """用真实 Tk 鼠标事件（含表格自带的点击选中绑定）验证拖动。"""
+        self.root.geometry("1200x800")
+        self.root.deiconify(); self.root.update()
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        tree = self.app.download_queue_tree
+        y0, y1 = self.row_y(self.C), self.row_y(self.A) - 4
+        tree.event_generate("<ButtonPress-1>", x=60, y=y0)
+        for y in range(y0, y1 - 1, -5):
+            tree.event_generate("<B1-Motion>", x=60, y=y, state=0x100)
+        tree.event_generate("<ButtonRelease-1>", x=60, y=y1)
+        self.root.update()
+        self.assertEqual(self.order(), [self.C, self.A, self.B])
+        self.assertEqual([self.app.download_queue_item_map[i] for i in tree.selection()], [self.C])
+
+    def test_small_mouse_move_is_a_click_not_a_drag(self):
+        from types import SimpleNamespace as E
+        self.root.geometry("1200x800"); self.root.update()
+        self.app._enqueue_download_refs([self.A, self.B, self.C], source="测试")
+        y = self.row_y(self.C)
+        self.app._queue_drag_start(E(x=40, y=y, state=0))
+        self.app._queue_drag_motion(E(x=40, y=y - 3, state=0))
+        self.app._queue_drag_end(E(x=40, y=y - 3, state=0))
+        self.assertEqual(self.order(), [self.A, self.B, self.C])
+
+    def test_drag_multi_selection_as_block(self):
+        self.root.geometry("1200x800"); self.root.update()
+        D = "3300111348"
+        self.app._enqueue_download_refs([self.A, self.B, self.C, D], source="测试")
+        tree = self.app.download_queue_tree
+        sel = [i for i, b in self.app.download_queue_item_map.items() if b in (self.C, D)]
+        tree.selection_set(sel)
+        self.drag(self.C, self.A)
+        self.assertEqual(self.order(), [self.C, D, self.A, self.B])
+        selected = sorted(self.app.download_queue_item_map[i] for i in tree.selection())
+        self.assertEqual(selected, sorted([self.C, D]), "刷新后保持选中")
+
+    def test_drag_during_download_changes_order(self):
+        self.root.geometry("1200x800"); self.root.update()
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B, self.C], source="测试拖动")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.drag(self.C, self.B)                               # 下载中把丙拖到乙前面
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.C, self.B])
+
+    def test_jump_moves_book_to_first_row(self):
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B, self.C], source="测试")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app._queue_jump(self.C, True)
+        self.assertEqual(self.order()[:2], [self.C, self.A], "插队书第一、被打断的书第二")
+        first_iid = self.app.download_queue_tree.get_children("")[0]
+        self.assertEqual(self.app.download_queue_item_map[first_iid], self.C)
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.C, self.A, self.B])
+
+    def test_book_added_during_run_follows_queue_order(self):
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B], source="测试")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app._enqueue_download_refs([self.C], source="剪贴板探测")   # 排在队尾
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.B, self.C], "同一批次内按队列顺序继续")
+
+    def test_removed_during_run_is_not_downloaded(self):
+        multi, _ = self.install_multi()
+        self.app._start_batch([self.A, self.B, self.C], source="测试")
+        self.pump_until(lambda: self.app.current_book_id == self.A and self.chapters_done() >= 1)
+        self.app.download_tasks.remove([self.B])
+        self.app._refresh_download_queue_ui()
+        self.pump_until(self.worker_done, timeout=60)
+        self.assertEqual(multi.started, [self.A, self.C])
+
     def test_event_pump_survives_handler_error(self):
         self.app.queue.put(("dl_chapter", None))          # 处理器会抛异常
         self.app.queue.put(("log", "之后的日志仍应显示\n"))

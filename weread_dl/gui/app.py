@@ -499,6 +499,12 @@ class WeReadDownloaderApp(QueueViewMixin, InputMixin, SavedResultsMixin, ShelfMi
         self.download_queue_tree.bind("<Control-a>", self._select_all_queue_tasks)
         self.download_queue_tree.bind("<Control-A>", self._select_all_queue_tasks)
         self.download_queue_tree.bind("<Button-3>", self._queue_context_right_click)
+        # v4.18.8：左键拖动调整队列顺序（下载按表格顺序进行）
+        self.download_queue_tree.bind("<ButtonPress-1>", self._queue_drag_start, add="+")
+        self.download_queue_tree.bind("<B1-Motion>", self._queue_drag_motion, add="+")
+        self.download_queue_tree.bind("<ButtonRelease-1>", self._queue_drag_end, add="+")
+        self._queue_drag = None
+        self._queue_refresh_deferred = False
         self.download_queue_tree.bind("<Shift-F10>", self._queue_context_right_click)
         # 菜单项在右键时按选中项动态生成（见 queue_view._build_queue_context_menu）
         self.queue_context_menu = tk.Menu(self.root, tearoff=0)

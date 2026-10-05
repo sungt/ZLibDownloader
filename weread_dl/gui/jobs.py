@@ -329,6 +329,7 @@ class JobsMixin:
             daemon=True,
         )
         self.worker.start()
+        self._sync_batch_pending()      # v4.18.8：按下载队列表格的顺序执行
 
     def _worker_run_batch(self, common) -> None:
         """批量/队列下载线程。
@@ -359,6 +360,8 @@ class JobsMixin:
                     if not self._batch_pending:
                         break
                     book, config = self._batch_pending.pop(0)
+                    # 在同一把锁内登记“正在处理”，主线程同步待下载清单时不会把它再加回来
+                    self.active_download_book_id = book
                 bid = _norm_book_id(book)
                 if bid in done_ok:
                     continue
@@ -498,10 +501,36 @@ class JobsMixin:
     def _batch_running(self) -> bool:
         return bool(self.worker and self.worker.is_alive() and self.batch_mode)
 
-    def _queue_jump(self, book_id: str, interrupt: bool) -> None:
-        """让某本书插队。
+    def _sync_batch_pending(self) -> None:
+        """v4.18.8：让正在运行的批量下载始终按“下载队列表格”的顺序取下一本。
 
-        interrupt=True：立即下载——当前书暂停（保留断点）并排在它后面，之后从断点继续；
+        队列表格（持久队列 items 的顺序）是唯一的顺序来源：拖动排序、插队、运行中新加入、
+        删除/剔除、重试失败之后都会调用这里，用当前顺序重建待下载清单。
+        """
+        if not self._batch_running() or self._batch_template is None:
+            return
+        with self._batch_lock:
+            old = {_norm_book_id(b): c for b, c in self._batch_pending}
+            active = _norm_book_id(self.active_download_book_id) if self.active_download_book_id else ""
+            interrupted = self._jump_interrupt_book
+            pending = []
+            for row in self.download_tasks.items:
+                bid = str(row.get("book_id") or "")
+                if not bid or bid in self.batch_excluded_ids:
+                    continue
+                if bid == interrupted:
+                    # 被插队打断的书：排在插队书之后，从断点续传（不“全部重下”）
+                    base = self._batch_current_config or self._batch_template
+                    pending.append((bid, dataclasses.replace(base, book=bid, fresh=False)))
+                elif row.get("status") == "queued" and bid != active:
+                    cfg = old.get(bid) or dataclasses.replace(self._batch_template, book=bid)
+                    pending.append((bid, cfg))
+            self._batch_pending = pending
+
+    def _queue_jump(self, book_id: str, interrupt: bool) -> None:
+        """让某本书插队：移到队列第一位。
+
+        interrupt=True：立即下载——当前书暂停（保留断点）并排在第二位，之后从断点继续；
         interrupt=False：设为下一本——当前书下完后先下这本。
         未在运行时：移到队首；interrupt=True 时立即开始队列。
         """
@@ -511,9 +540,9 @@ class JobsMixin:
             return
         if row.get("status") in ("failed", "stopped", "completed"):
             self.download_tasks.mark(bid, "queued")
-        self.download_tasks.move_to_front(bid)
         title = str(row.get("title") or bid)
         if not self._batch_running():
+            self.download_tasks.move_to_front(bid)
             self._refresh_download_queue_ui()
             if interrupt and not (self.worker and self.worker.is_alive()):
                 self._append_log("[queue] 立即下载：《%s》排到队首并开始队列。\n" % title)
@@ -523,24 +552,13 @@ class JobsMixin:
             return
         cur = self.active_download_book_id
         cur_id = _norm_book_id(cur) if cur else ""
-        with self._batch_lock:
-            pending = self._batch_pending
-            entry = None
-            for i, (b, _c) in enumerate(pending):
-                if _norm_book_id(b) == bid:
-                    entry = pending.pop(i)
-                    break
-            if entry is None:      # 运行中新加入、不在本批的书
-                entry = (bid, dataclasses.replace(self._batch_template, book=bid))
-                self.batch_total += 1
-            pending.insert(0, entry)
-            do_interrupt = bool(interrupt and cur_id and cur_id != bid)
-            if do_interrupt:
-                base = self._batch_current_config or self._batch_template
-                # 被打断的书稍后续传：强制不“全部重下”，保留断点
-                pending.insert(1, (cur, dataclasses.replace(base, book=cur, fresh=False)))
+        do_interrupt = bool(interrupt and cur_id and cur_id != bid)
+        if do_interrupt:
+            with self._batch_lock:
                 self._jump_interrupt_book = cur_id
-        self._refresh_download_queue_ui()
+            self.download_tasks.move_to_front(cur_id)      # 被打断的书排第二
+        self.download_tasks.move_to_front(bid)             # 插队书排第一
+        self._refresh_download_queue_ui()                  # 刷新表格并同步待下载清单
         if do_interrupt:
             # 若处于暂停，先放行，使跳过信号能在检查点生效
             self.pause_event.clear()
