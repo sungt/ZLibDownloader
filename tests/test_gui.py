@@ -874,6 +874,43 @@ class GuiTest(TempEnvTestCase):
         app._render_task_board()
         self.assertEqual(app._task_board_lines(), ["豆瓣书单：X（等待选择）｜匹配统计：已匹配 32"])
 
+    # ── v4.24 微信榜单重新获取：与上次比较 ──
+    def test_category_refetch_marks_new_and_removed(self):
+        url = "https://weread.qq.com/web/category/hot_search"
+        old = [{"rank": 1, "title": "甲", "author": "a", "book_id": "101", "reader_url": ""},
+               {"rank": 2, "title": "乙", "author": "b", "book_id": "102", "reader_url": ""},
+               {"rank": 3, "title": "丙", "author": "c", "book_id": "103", "reader_url": ""}]
+        self.app.saved_results.save("weread_category", url, "热搜榜", old, meta={})
+        new = [{"rank": 1, "title": "丙", "author": "c", "book_id": "103", "reader_url": ""},
+               {"rank": 2, "title": "丁", "author": "d", "book_id": "104", "reader_url": ""},
+               {"rank": 3, "title": "甲", "author": "a", "book_id": "101", "reader_url": ""}]
+        self.app._evt_category_books({"books": new, "title": "热搜榜", "url": url, "meta": {"complete": True}})
+        self.root.update()
+        log_text = self.app.log.get("1.0", "end")
+        self.assertIn("新上榜 1 本，移出 1 本", log_text)
+        self.assertIn("+ 《丁》", log_text)
+        self.assertIn("− 《乙》（原第 2 名）", log_text)
+        win = self.app._category_selector_window
+        trees = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                if c.winfo_class() == "Treeview" and "done" in c.cget("columns"):
+                    trees.append(c)
+                walk(c)
+        walk(win)
+        tree = trees[0]
+        ranks = [tree.item(i, "values")[0] for i in tree.get_children("")]
+        self.assertEqual(ranks, ["1 ↑2", "2 新", "3"])
+        self.assertIn("newentry", tree.item(tree.get_children("")[1], "tags"))
+        self.app._category_select_new()
+        self.assertEqual(tree.selection(), (tree.get_children("")[1],))
+        # 新结果已覆盖保存，并记录了差异
+        saved = self.app.saved_results.load(self.app.saved_results._path("weread_category", url))
+        self.assertEqual([b["book_id"] for b in saved["data"]], ["103", "104", "101"])
+        self.assertEqual(saved["meta"]["diff"]["added"], ["104"])
+        win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

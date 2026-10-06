@@ -474,8 +474,27 @@ class BooklistNavMixin:
             self._close_douban_selector(force=True)
             self._start_douban_fetch(url, origin="sidebar_rematch")
 
+        def refetch_category_context():
+            """v4.24：右键微信榜单/分类重新联网获取（榜单书目会变化），并标出与上次相比新上榜/移出的书。"""
+            row = row_map.get(context_iid["iid"])
+            if not row:
+                return
+            if self._aux_running("category"):
+                messagebox.showinfo("正在获取", "已有微信榜单/分类在后台读取，请稍候。", parent=top)
+                return
+            url = _normalize_category_url(str(row.get("url") or ""))
+            if not url:
+                messagebox.showwarning("链接无效", "当前榜单链接无法识别。", parent=top)
+                return
+            self._append_log("[category] 右键重新匹配：%s（重新联网获取，完成后与上次结果比较）。\n" % row.get("name"))
+            self._close_category_selector()
+            self._start_category_fetch(url, origin="sidebar_rematch")
+
         if kind == "douban":
             item_menu.add_command(label="重新匹配此书单", command=rematch_context)
+            item_menu.add_separator()
+        else:
+            item_menu.add_command(label="重新匹配此榜单（重新联网获取）", command=refetch_category_context)
             item_menu.add_separator()
         item_menu.add_command(label="修改名称 / 链接…", command=edit_context)
         item_menu.add_command(label="删除此快捷入口", command=delete_context)

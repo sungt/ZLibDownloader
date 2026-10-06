@@ -15,7 +15,7 @@ from ..control import _check_gui_cancel, _clear_gui_thread_control, _set_gui_thr
 from ..errors import ParseError
 from ..inputs import _parse_index_ranges
 from ..protocol import weread_book_detail_url
-from ..sources.category import CATEGORY_RESULT_VERSION, _category_api_page_to_books, _category_api_url, _category_key_from_url, _category_row_is_malformed, _merge_category_html_metadata, _normalize_category_url, _parse_category_books_html
+from ..sources.category import CATEGORY_RESULT_VERSION, category_diff, _category_api_page_to_books, _category_api_url, _category_key_from_url, _category_row_is_malformed, _merge_category_html_metadata, _normalize_category_url, _parse_category_books_html
 from .platform import fit_geometry, fit_minsize, _apply_window_icon
 
 class CategoryMixin:
@@ -315,8 +315,21 @@ class CategoryMixin:
         if total_count: heading += " / 官方报告 %d 本" % total_count
         if source: heading += "｜%s" % source
         if not complete: heading += "（可能未完全加载）"
+        diff = meta.get("diff") if isinstance(meta.get("diff"), dict) else {}
+        added_keys = set(diff.get("added") or [])
+        removed_rows = list(diff.get("removed") or [])
+        up_map = diff.get("up") if isinstance(diff.get("up"), dict) else {}
+        diff_note = ""
+        if diff:
+            when = time.strftime("%m-%d %H:%M", time.localtime(diff.get("prev_saved_at") or 0)) \
+                if diff.get("prev_saved_at") else "上次"
+            diff_note = ("较 %s：新上榜 %d 本，移出 %d 本" % (when, len(added_keys), len(removed_rows))
+                         if (added_keys or removed_rows) else "较 %s：书目没有变化" % when)
         ttk.Label(frm, text=heading, font=("Microsoft YaHei UI", 14, "bold")).grid(row=0,column=0,sticky="w")
-        ttk.Label(frm, text=page_url).grid(row=1,column=0,sticky="w",pady=(2,8))
+        sub = ttk.Frame(frm); sub.grid(row=1,column=0,sticky="ew",pady=(2,8))
+        ttk.Label(sub, text=page_url).pack(side="left")
+        if diff_note:
+            ttk.Label(sub, text="｜" + diff_note, foreground="#1a7f37" if added_keys else "#555").pack(side="left", padx=(8,0))
 
         box=ttk.Frame(frm); box.grid(row=2,column=0,sticky="nsew"); box.columnconfigure(0,weight=1); box.rowconfigure(0,weight=1)
         cols=("rank","done","title","author","bookid","url")
@@ -325,6 +338,7 @@ class CategoryMixin:
         tree.column("rank",width=60,stretch=False,anchor="center"); tree.column("done",width=70,stretch=False,anchor="center")
         tree.column("title",width=390); tree.column("author",width=190)
         tree.tag_configure("downloaded", foreground="#888888")
+        tree.tag_configure("newentry", foreground="#1a7f37")     # v4.24：较上次新上榜
         downloaded = self._downloaded_book_ids()     # v4.21.1：已下载过的书标“已下载”并置灰
         tree.column("bookid",width=125,stretch=False); tree.column("url",width=300)
         vsb=ttk.Scrollbar(box,orient="vertical",command=tree.yview); hsb=ttk.Scrollbar(box,orient="horizontal",command=tree.xview)
@@ -334,8 +348,15 @@ class CategoryMixin:
             iid="wr_%05d"%idx; iid_to_index[iid]=idx
             rank_value = str(book.get("rank") or idx)
             done = str(book.get("book_id") or "") in downloaded
+            bkey = str(book.get("book_id") or "") or "title:" + str(book.get("title") or "")
+            is_new = bkey in added_keys
+            if is_new:
+                rank_value += " 新"
+            elif up_map.get(bkey):
+                rank_value += " ↑%s" % up_map[bkey]
+            tags = ("downloaded",) if done else (("newentry",) if is_new else ())
             tree.insert("","end",iid=iid,values=(rank_value,"✓ 已下载" if done else "",book.get("title",""),book.get("author",""),book.get("book_id",""),book.get("reader_url","")),
-                        tags=("downloaded",) if done else ())
+                        tags=tags)
         done_total = sum(1 for b in books if str(b.get("book_id") or "") in downloaded)
 
         status_var=tk.StringVar(); action_var=tk.StringVar(value="可在当前窗口多次选择并追加到统一下载队列。")
@@ -486,6 +507,21 @@ class CategoryMixin:
         def invert():
             cur=set(tree.selection()); all_iids=list(tree.get_children("")); tree.selection_set([x for x in all_iids if x not in cur]); update_status()
         ttk.Button(tools,text="反选",command=invert).pack(side="left",padx=4)
+        if added_keys:
+            new_iids = [iid for iid, idx in iid_to_index.items()
+                        if (str(books[idx-1].get("book_id") or "") or "title:" + str(books[idx-1].get("title") or "")) in added_keys]
+            def select_new():
+                tree.selection_set(new_iids)
+                if new_iids: tree.see(new_iids[0])
+                update_status()
+            ttk.Button(tools,text="选中新上榜（%d）" % len(new_iids),command=select_new).pack(side="left",padx=4)
+            self._category_select_new = select_new
+        if removed_rows:
+            def show_removed():
+                lines = ["《%s》（原第 %s 名）" % (r.get("title") or r.get("book_id"), r.get("rank")) for r in removed_rows[:60]]
+                if len(removed_rows) > 60: lines.append("……另 %d 本" % (len(removed_rows) - 60))
+                messagebox.showinfo("移出的书", "较上次移出榜单的 %d 本：\n\n%s" % (len(removed_rows), "\n".join(lines)), parent=win)
+            ttk.Button(tools,text="移出的 %d 本…" % len(removed_rows),command=show_removed).pack(side="left",padx=4)
         ttk.Label(tools,text="支持 Ctrl 多选 / Shift 连选 / Ctrl+A").pack(side="left",padx=(12,0))
 
         range_box=ttk.Frame(frm); range_box.grid(row=4,column=0,sticky="ew",pady=(7,0)); ttk.Label(range_box,text="按序号范围：").pack(side="left")
@@ -551,7 +587,20 @@ class CategoryMixin:
         books = payload.get("books") or []
         page_title = str(payload.get("title") or "微信读书分类页")
         page_url = str(payload.get("url") or "")
-        meta = payload.get("meta") or {}
+        meta = dict(payload.get("meta") or {})
+        # v4.24：和上次保存的同一榜单比较，标出新上榜 / 移出的书
+        try:
+            prev_path = self.saved_results._path("weread_category", page_url)
+            if page_url and os.path.isfile(prev_path):
+                prev = self.saved_results.load(prev_path)
+                prev_books = list(prev.get("data") or [])
+                if prev_books:
+                    diff = category_diff(prev_books, books)
+                    diff["prev_saved_at"] = int(prev.get("saved_at") or 0)
+                    meta["diff"] = diff
+                    self._log_category_diff(page_title, books, diff)
+        except Exception as exc:
+            self._append_log("[category] 与上次结果比较失败（不影响使用）：%s\n" % exc)
         try:
             saved_path = self.saved_results.save(
                 "weread_category", page_url, page_title, books, meta=meta)
@@ -576,6 +625,28 @@ class CategoryMixin:
             self._show_category_selector(page_url, page_title, books, meta)
         else:
             self._append_log("[results] 已在后台更新保存的微信书榜/分类；右侧预览已刷新。\n")
+
+    def _log_category_diff(self, page_title: str, books, diff) -> None:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(diff.get("prev_saved_at") or 0)) \
+            if diff.get("prev_saved_at") else "上次"
+        added, removed = diff.get("added") or [], diff.get("removed") or []
+        if not added and not removed:
+            self._append_log("[category] %s：与 %s 的结果相比书目没有变化（%d 本）。\n" % (page_title, when, len(books)))
+            return
+        self._append_log("[category] %s：与 %s 相比，新上榜 %d 本，移出 %d 本。\n" % (
+            page_title, when, len(added), len(removed)))
+        by_key = {}
+        for b in books:
+            by_key.setdefault(str(b.get("book_id") or "") or "title:" + str(b.get("title") or ""), b)
+        for k in added[:30]:
+            b = by_key.get(k) or {}
+            self._append_log("    + 《%s》 %s\n" % (b.get("title") or k, b.get("author") or ""))
+        if len(added) > 30:
+            self._append_log("    + ……另 %d 本\n" % (len(added) - 30))
+        for r in removed[:30]:
+            self._append_log("    − 《%s》（原第 %s 名）\n" % (r.get("title") or r.get("book_id"), r.get("rank")))
+        if len(removed) > 30:
+            self._append_log("    − ……另 %d 本\n" % (len(removed) - 30))
 
     def _evt_category_error(self, payload) -> None:
         if not self._download_running():

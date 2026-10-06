@@ -440,3 +440,35 @@ def _parse_category_books_html(page_html: str, page_url: str) -> Tuple[str, List
         except Exception:
             pass
     return page_title, books
+
+
+def category_diff(prev_books, new_books) -> Dict[str, Any]:
+    """v4.24：同一榜单两次获取的差异。
+
+    返回 {"added": [新上榜的 bookId（按新榜顺序）], "removed": [{"book_id","title","rank"}（移出的，按旧榜顺序）],
+          "up": {bookId: 上升名次}, "prev_count": 旧榜本数}
+    没有 bookId 的条目按书名比较。
+    """
+    def key(b):
+        bid = str((b or {}).get("book_id") or "").strip()
+        return bid or ("title:" + str((b or {}).get("title") or "").strip())
+
+    prev = [b for b in (prev_books or []) if isinstance(b, dict)]
+    new = [b for b in (new_books or []) if isinstance(b, dict)]
+    prev_rank = {}
+    for i, b in enumerate(prev, 1):
+        prev_rank.setdefault(key(b), i)
+    new_keys = set()
+    added, up = [], {}
+    for i, b in enumerate(new, 1):
+        k = key(b)
+        new_keys.add(k)
+        if k not in prev_rank:
+            added.append(k)
+        elif prev_rank[k] > i:
+            up[k] = prev_rank[k] - i
+    removed = [{"book_id": str(b.get("book_id") or ""), "title": str(b.get("title") or ""), "rank": prev_rank[key(b)]}
+               for b in prev if key(b) not in new_keys and prev_rank.get(key(b)) is not None]
+    seen = set()
+    removed = [r for r in removed if not ((r["book_id"] or r["title"]) in seen or seen.add(r["book_id"] or r["title"]))]
+    return {"added": added, "removed": removed, "up": up, "prev_count": len(prev)}

@@ -65,6 +65,20 @@ class ReadabilityTest(unittest.TestCase):
         self.assertEqual(r["state"], "readable")
 
 
+
+class CategoryDiffTest(unittest.TestCase):
+    def test_diff(self):
+        from weread_dl.sources.category import category_diff
+        prev = [{"book_id": "1", "title": "A"}, {"book_id": "2", "title": "B"}, {"book_id": "", "title": "无ID"}]
+        new = [{"book_id": "2", "title": "B"}, {"book_id": "3", "title": "C"}, {"book_id": "", "title": "无ID"}]
+        d = category_diff(prev, new)
+        self.assertEqual(d["added"], ["3"])
+        self.assertEqual(d["removed"], [{"book_id": "1", "title": "A", "rank": 1}])
+        self.assertEqual(d["up"], {"2": 1})
+        self.assertEqual(d["prev_count"], 3)
+        self.assertEqual(category_diff([], new)["added"], ["2", "3", "title:无ID"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
