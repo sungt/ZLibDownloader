@@ -2,7 +2,7 @@
 """错误分类：移植参考项目 errors.go，并补充下载/磁盘/取消。
 
 分类的目的是让上层能正确决策：
-- NetworkError / HTTP 5xx  → 网络重试，不切换账号
+- NetworkError / HTTP 5xx / Cloudflare 52x  → 网络重试，不切换账号
 - AuthError / SessionExpired / QuotaExceeded → 账户问题，切换账号
 - BotProtection / Challenge / DomainError → 域名问题，换域名
 - ParseError / 参数错误 → 不重试、不切换，直接失败
@@ -25,11 +25,37 @@ class NetworkError(ZlibError):
         self.retryable = retryable
 
 
+_STATUS_TEXT = {
+    408: "请求超时",
+    429: "请求过于频繁，被服务器限流",
+    500: "服务器内部错误",
+    502: "网关错误，下载服务器暂时不可用",
+    503: "服务器繁忙或维护中",
+    504: "网关超时，下载服务器响应太慢",
+    520: "下载服务器返回了异常响应",
+    521: "下载服务器已离线",
+    522: "下载服务器连接超时",
+    523: "下载服务器暂时无法访问",
+    524: "下载服务器处理超时",
+    525: "下载服务器安全连接失败",
+    526: "下载服务器证书无效",
+    527: "下载服务器连接中断",
+    530: "下载服务器暂时无法访问",
+}
+
+
+def describe_status(status_code: int) -> str:
+    """HTTP 状态码的中文说明；未知状态码只给数字。"""
+    text = _STATUS_TEXT.get(status_code)
+    if not text:
+        return "HTTP %d" % status_code
+    source = "Cloudflare" if 520 <= status_code <= 530 else "HTTP"
+    return "%s（%s %d）" % (text, source, status_code)
+
+
 class HTTPStatusError(ZlibError):
     def __init__(self, status_code: int, url: str = "") -> None:
-        message = "HTTP %d" % status_code
-        if url:
-            message += " at %s" % url
+        message = describe_status(status_code)
         super().__init__(message)
         self.status_code = status_code
         self.url = url
@@ -201,7 +227,9 @@ def friendly_message(exc: BaseException) -> str:
     if isinstance(exc, NetworkError):
         return "网络异常：%s" % exc
     if isinstance(exc, HTTPStatusError):
-        return "服务端返回 HTTP %d" % exc.status_code
+        if exc.retryable:
+            return "%s：网站端临时故障，与账户和本机网络无关，稍后自动重试" % describe_status(exc.status_code)
+        return "服务端返回 %s" % describe_status(exc.status_code)
     if isinstance(exc, BotProtectionError):
         return "域名被反爬拦截（HTTP %d），请切换域名" % exc.status_code
     if isinstance(exc, ChallengeError):

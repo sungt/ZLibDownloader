@@ -25,6 +25,7 @@ from .. import config
 from .. import errors as error_kinds
 from ..errors import (
     DownloadCancelledError,
+    HTTPStatusError,
     ZlibError,
 )
 from ..logs import log, with_task_logging
@@ -33,6 +34,7 @@ from ..netutil import retry_delay, sleep_cancelable
 from .queue_controls import DownloadControlsMixin
 
 MAX_ACCOUNT_SWITCHES = 3
+SERVER_MIN_RETRIES = 5   # 网站端临时故障至少自动重试的次数
 
 
 def _now() -> str:
@@ -846,11 +848,21 @@ class DownloadManager(DownloadControlsMixin):
         log.warning("任务「%s」出错（%s）：%s", task.title or task.id, kind, message)
 
         if kind in ("network", "incomplete"):
-            if task.retries < settings.max_retries and getattr(exc, "retryable", True):
+            # 网站端临时故障（Cloudflare 52x、网关错误、限流）往往持续几分钟：间隔拉长、至少重试 5 次
+            server = isinstance(exc, HTTPStatusError)
+            budget = max(settings.max_retries, SERVER_MIN_RETRIES) if server else settings.max_retries
+            if task.retries < budget and getattr(exc, "retryable", True):
                 task.retries += 1
+                delay = retry_delay(task.retries, base=config.SERVER_RETRY_BASE, cap=config.SERVER_RETRY_MAX) \
+                    if server else retry_delay(task.retries)
+                if server:
+                    message = "%s（第 %d 次，约 %d 秒后重试）" % (message, task.retries, int(delay))
                 self.queue.update(task.id, status=TaskStatus.WAITING_NETWORK.value, error=message,
-                                  retries=task.retries, speed=0.0, retry_at=time.time() + retry_delay(task.retries))
+                                  retries=task.retries, speed=0.0, retry_at=time.time() + delay)
                 return
+            if server:
+                message = "%s。已自动重试 %d 次仍未恢复，可稍后在队列中右键“重试所指失败任务”" % (
+                    error_kinds.describe_status(exc.status_code), task.retries)
             self.queue.update(task.id, status=TaskStatus.FAILED.value, error=message, speed=0.0)
             return
 

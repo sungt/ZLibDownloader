@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -33,6 +35,7 @@ from .challenge import (
     solve_challenge,
 )
 from .errors import (
+    describe_status,
     AuthError,
     BotProtectionError,
     ChallengeError,
@@ -112,6 +115,18 @@ def _to_text(value: Any) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value).strip()
+
+
+def _body_summary(snippet: str) -> str:
+    """错误响应正文的简短说明：网页只取标题，不把 HTML 源码塞进错误提示。"""
+    text = (snippet or "").strip()
+    if not text:
+        return ""
+    if text.startswith("<") or "<html" in text[:300].lower():
+        match = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+        title = html.unescape(re.sub(r"\s+", " ", match.group(1))).strip() if match else ""
+        return title[:80]
+    return re.sub(r"\s+", " ", text)[:120]
 
 
 def _to_int(value: Any) -> int:
@@ -841,7 +856,8 @@ class ZLibraryClient:
                 raise DownloadError("下载被拒绝（HTTP %d）" % status)
             if status in config.RETRYABLE_STATUS:
                 raise HTTPStatusError(status, url)
-            raise DownloadError("下载失败（HTTP %d）%s" % (status, ("：" + snippet[:120]) if snippet else ""))
+            detail = _body_summary(snippet)
+            raise DownloadError("下载失败（%s）%s" % (describe_status(status), ("：" + detail) if detail else ""))
 
         if status == 200 and offset > 0:
             offset = 0  # 服务器不支持续传，从头写

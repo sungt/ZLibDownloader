@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 APP_NAME = "ZLibraryDownloader"
-APP_VERSION = "1.3.3"
+APP_VERSION = "1.3.4"
 BUILD_DATE = "2026-10-07"
 
 # 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。
@@ -65,9 +65,14 @@ DOWNLOAD_CONNECT_TIMEOUT = 10.0   # 下载连接超时
 DOWNLOAD_READ_TIMEOUT = 60.0      # 下载单次读取超时（长下载按块续期，不是总时长）
 MAX_REDIRECTS = 10                # 参考 client.go maxRedirects
 DOWNLOAD_RETRIES = 3              # 参考 download.go DefaultDownloadRetries
-API_RETRIES = 2                   # API 请求额外重试次数（仅网络错误/502/503/504）
-# 参考 download.go isRetryableStatus：只重试这三种网关错误。
-RETRYABLE_STATUS = frozenset({502, 503, 504})
+API_RETRIES = 2                   # API 请求额外重试次数（仅网络错误/可重试状态码）
+# 服务器临时故障：网关错误，以及 Cloudflare 520–527/530（源站无响应、连接超时等，过一会儿通常恢复）。
+# 429/408 为限流和请求超时。这些错误换个时间再试即可，不切换账户、不判失败。
+CLOUDFLARE_STATUS = frozenset({520, 521, 522, 523, 524, 525, 526, 527, 530})
+RETRYABLE_STATUS = frozenset({408, 429, 502, 503, 504}) | CLOUDFLARE_STATUS   # 500 多为接口错误，不重试
+# 服务器临时故障的任务级重试间隔：30s、60s、120s…封顶 5 分钟（网络断开仍按原来的短间隔）
+SERVER_RETRY_BASE = 30.0
+SERVER_RETRY_MAX = 300.0
 
 # —— JS 挑战（参考 challenge.go / client.go）——
 MAX_CHALLENGE_ATTEMPTS = 10
