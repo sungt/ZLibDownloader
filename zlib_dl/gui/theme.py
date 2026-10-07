@@ -360,11 +360,9 @@ def _paint_brand(canvas):
     canvas.delete("all")
     canvas.configure(background=P["sidebar"])
     if Image is not None:
-        p = _Painter(size, size)
-        p.rounded((0, 0, size, size), size * .26, fill=P["ochre"])
-        m = size * .3
-        p.line([(m, m), (size - m, m), (m, size - m), (size - m, size - m)], P["sidebar_brand"], size * .11)
-        canvas._photo = _photo(canvas, p.done())
+        # 与程序图标同一造型（logo.py）
+        from .logo import render
+        canvas._photo = _photo(canvas, render(size, padding=0.0))
         canvas.create_image(0, 0, anchor="nw", image=canvas._photo)
     else:
         canvas.create_rectangle(0, 0, size, size, fill=P["ochre"], outline="")

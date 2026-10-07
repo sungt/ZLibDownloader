@@ -7,6 +7,42 @@ import os
 import sys
 
 
+def icon_file(name: str) -> str:
+    """程序图标文件：打包后位于运行目录（_internal），源码运行时位于项目根目录。
+
+    ZLibrary 使用自己的 zlib_icon.*；与微信读书版共用的 app_icon.* 不再改动，找不到新图标时才退回。
+    """
+    base = getattr(sys, "_MEIPASS", "") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for candidate in (name, name.replace("zlib_icon", "app_icon")):
+        path = os.path.join(base, candidate)
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def apply_window_icon(window) -> None:
+    """窗口图标：.ico 供 Windows 标题栏/任务栏选尺寸，高清 .png 供 Alt+Tab 等大图；对话框沿用。"""
+    ico = icon_file("zlib_icon.ico")
+    if ico and os.name == "nt":
+        try:
+            window.iconbitmap(default=ico)   # default：之后新开的对话框也用这个图标
+        except Exception:
+            pass
+    png = icon_file("zlib_icon.png")
+    if png:
+        try:
+            import tkinter as tk
+            from PIL import Image, ImageTk
+            images = []
+            with Image.open(png) as source:
+                for size in (256, 64, 48, 32, 16):
+                    images.append(ImageTk.PhotoImage(source.resize((size, size), Image.Resampling.LANCZOS), master=window))
+            window.iconphoto(True, *images)
+            window._zlib_icon_images = images   # 持有引用，避免被回收
+        except Exception:
+            pass
+
+
 def launch_gui(paths=None, *, context=None) -> int:
     """启动桌面界面。返回进程退出码。"""
     import tkinter as tk
@@ -37,13 +73,7 @@ def launch_gui(paths=None, *, context=None) -> int:
         instance.close()
         return 1
 
-    icon = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                        "app_icon.ico")
-    if os.path.exists(icon):
-        try:
-            root.iconbitmap(icon)
-        except Exception:
-            pass
+    apply_window_icon(root)
 
     try:
         ctx = context or AppContext(paths=paths)

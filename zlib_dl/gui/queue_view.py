@@ -241,9 +241,24 @@ class QueueMixin:
             summary['active'], summary['completed'], summary['total'], human_size(summary['speed']),
             human_size(summary['remaining']), summary['unknown'], eta))
 
+    def jump_queue_tasks(self, task_ids=None):
+        """插队优先下载：右键所指 / 勾选的等待中任务排到最前；不打断正在下载的任务。"""
+        ids = list(task_ids) if task_ids is not None else self._selected_task_ids()
+        ids = [i for i in ids if self.ctx.downloads.can_jump(i)]
+        if not ids:
+            self.toast('请先选择尚未开始或已暂停的任务；正在下载的任务无需插队', 'warning')
+            return
+        moved = self.ctx.downloads.jump_queue(ids)
+        self._reload_queue_table()
+        if self.ctx.downloads.free_slots() > 0:
+            self.toast('已插队 %d 本，马上开始下载' % moved, 'success')
+        else:
+            self.toast('已插队 %d 本，当前下载完成后最先开始' % moved, 'success')
+
     def queue_more_menu(self):
         menu = tk.Menu(self.root, tearoff=False)
-        for text, callback in [('从队列移出', self.remove_selected_tasks), ('重试选中失败项（未选时全部）', self.retry_failed_tasks),
+        for text, callback in [('插队优先下载', self.jump_queue_tasks), ('从队列移出', self.remove_selected_tasks),
+            ('重试选中失败项（未选时全部）', self.retry_failed_tasks),
             ('清空已完成', self.clear_finished_tasks), ('修复记录', self.repair_download_records)]:
             menu.add_command(label=text, command=callback)
         x, y = self.root.winfo_pointerxy()

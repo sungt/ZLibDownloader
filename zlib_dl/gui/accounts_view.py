@@ -51,11 +51,15 @@ class AccountsMixin:
             self.account_action_buttons[label] = button
         action_button(toolbar, text="刷新全部", command=lambda: self.refresh_accounts(selected_only=False)).pack(side="left", padx=2)
 
+        # 第一列为序号（原来的图片列只显示一个“户”字，没有信息量）
         self.accounts_table = DataTable(parent, columns=[
-            ("name", "账号", 180), ("status", "状态", 110), ("today", "今日已用", 80),
-            ("remaining", "今日剩余", 80), ("domain", "当前域名", 160), ("last_used", "最近使用", 140),
-            ("email", "邮箱", 180), ("last_error", "最近错误", 240),
-        ], height=18, on_double_click=lambda event: self.test_selected_account())
+            ("no", "序号", 52), ("name", "账号", 180), ("status", "状态", 130), ("today", "今日已用", 92),
+            ("remaining", "今日剩余", 92), ("domain", "当前域名", 160), ("last_used", "最近使用", 150),
+            ("email", "邮箱", 190), ("last_error", "最近错误", 240),
+        ], height=18, on_double_click=lambda event: self.test_selected_account(), show_tree=False)
+        self.accounts_table.tree.column("no", anchor="center")
+        for key in ("today", "remaining"):
+            self.accounts_table.tree.column(key, anchor="center")
         self.accounts_table.frame.pack(fill="both", expand=True)
         self.accounts_table.set_empty_state("还没有账户。\n添加自己的 Z-Library 账户后即可下载，密码不会保存。",
                                             action_text="添加第一个账户", command=self.add_account_dialog, icon="plus")
@@ -93,6 +97,7 @@ class AccountsMixin:
             if not account.record.enabled:
                 tags = tags + ("disabled",)
             table.add((
+                index + 1,
                 account.display_name,
                 account.status.label,
                 today,
@@ -101,7 +106,7 @@ class AccountsMixin:
                 account.record.last_used_at or account.record.last_success_at or "",
                 account.record.email,
                 account.record.last_error,
-            ), iid=iid, tags=tags, text="户")
+            ), iid=iid, tags=tags)
         self.accounts_status_var.set("共 %d 个账户（%d 个启用）" % (
             len(accounts), len([a for a in accounts if a.record.enabled])))
         table.tree.selection_set([i for i in selected if table.exists(i)])

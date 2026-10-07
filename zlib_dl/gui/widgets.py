@@ -99,6 +99,7 @@ def setup_theme(root: tk.Misc, settings=None) -> ttk.Style:
         root._zlib_theme_applied = True
         refresh_buttons(root)
         refresh_widgets(root)
+    current_row_font(root, size)
     if settings is not None:
         root._zlib_two_line_rows = settings.double_line_rows
         scale = float(root.tk.call('tk', 'scaling'))
@@ -340,6 +341,41 @@ class ScrollablePanel(ttk.Frame):
             widget = getattr(widget, 'master', None)
 
 
+class _Tree(ttk.Treeview):
+    """记住“当前点击的行”，其它代码改写该行 tags 时自动保留高亮标记。"""
+
+    _zlib_current = ""
+
+    def item(self, item, option=None, **kw):
+        if "tags" in kw and item == self._zlib_current and self._zlib_current:
+            tags = kw["tags"]
+            tags = (tags,) if isinstance(tags, str) else tuple(tags or ())
+            if CURRENT_TAG not in tags:
+                kw["tags"] = (CURRENT_TAG,) + tags
+        return super().item(item, option, **kw)
+
+
+CURRENT_TAG = "current"
+CURRENT_FONT = "ZlibCurrentRow"
+
+
+def current_row_font(master, size=None) -> str:
+    """当前行使用的粗体（具名字体：字号设置改变时随之更新，已有表格无需重配）。"""
+    from tkinter import font as tkfont
+    root = master.winfo_toplevel()
+    if size is None:
+        try:
+            size = tkfont.nametofont(CURRENT_FONT, root=root).cget("size")
+        except tk.TclError:
+            size = 9
+    try:
+        tkfont.nametofont(CURRENT_FONT, root=root).configure(family=FONT, size=size, weight="bold")
+    except tk.TclError:
+        # 必须保留引用：Font 对象被回收时 Tk 会删除这个具名字体
+        root._zlib_current_font = tkfont.Font(root=root, name=CURRENT_FONT, family=FONT, size=size, weight="bold")
+    return CURRENT_FONT
+
+
 class DataTable:
     """带滚动条与斑马纹的 Treeview 封装；#0 列用于封面/图标。"""
 
@@ -358,7 +394,7 @@ class DataTable:
         self._resize = None
         self._fit_job = None
         keys = [c[0] for c in self.columns]
-        self.tree = ttk.Treeview(self.frame, columns=keys, show=("tree headings" if show_tree else "headings"),
+        self.tree = _Tree(self.frame, columns=keys, show=("tree headings" if show_tree else "headings"),
                                  selectmode=selectmode, height=height)
         if show_tree:
             self.tree.heading("#0", text="")
@@ -388,6 +424,9 @@ class DataTable:
 
     def apply_theme(self):
         """表格行状态色；主题切换时重新设定。"""
+        # “当前点击的行”：必须最先配置——同一属性多个标签冲突时，先配置的标签优先（实测 Tk 8.6）。
+        # 背景用赭石浅色；选中（勾选）时背景会被选中色覆盖，所以另加粗体，勾选的多行里也能认出点的是哪一行。
+        self.tree.tag_configure(CURRENT_TAG, background=P["ochre_soft"], foreground=P["ink"], font=current_row_font(self.tree))
         self.tree.tag_configure("odd", background=P["surface_alt"])
         self.tree.tag_configure("failed", foreground=P["danger"])
         self.tree.tag_configure("completed", foreground=P["success"])
@@ -399,7 +438,27 @@ class DataTable:
         self.tree.tag_configure("queued", foreground=P["accent"])
         self.tree.tag_configure("record_pending", foreground=P["warning"])
 
+    def _mark_current(self, event=None):
+        """把焦点行（最后点击或用方向键移到的行）标为当前行。"""
+        tree = self.tree
+        try:
+            iid = tree.focus()
+            previous = tree._zlib_current
+            if iid == previous:
+                return
+            tree._zlib_current = ""
+            if previous and tree.exists(previous):
+                tree.item(previous, tags=tuple(t for t in tree.item(previous, "tags") if t != CURRENT_TAG))
+            if iid and tree.exists(iid):
+                tree._zlib_current = iid
+                tree.item(iid, tags=tuple(t for t in tree.item(iid, "tags") if t != CURRENT_TAG))
+        except tk.TclError:
+            pass
+
     def _bind_rest(self):
+        for sequence in ("<ButtonRelease-1>", "<<TreeviewSelect>>", "<KeyRelease-Up>", "<KeyRelease-Down>",
+                         "<KeyRelease-Home>", "<KeyRelease-End>", "<KeyRelease-Prior>", "<KeyRelease-Next>"):
+            self.tree.bind(sequence, self._mark_current, add="+")
         self.tree.bind('<ButtonPress-1>', self._resize_begin, add='+')
         self.tree.bind('<B1-Motion>', self._resize_move, add='+')
         self.tree.bind('<ButtonRelease-1>', self._resize_end, add='+')
@@ -640,6 +699,7 @@ class DataTable:
 
     def clear(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        self.tree._zlib_current = ""
         self._update_empty()
 
     def _shows_status(self) -> bool:

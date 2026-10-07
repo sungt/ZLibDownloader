@@ -110,10 +110,6 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.root.geometry("%dx%d" % (width, height))
         self.root.minsize(minimum_width, minimum_height)
         self._restore_window_state(minimum_width, minimum_height)
-        try:
-            self.root.iconbitmap(default="")
-        except Exception:
-            pass
 
     # —— 窗口位置记忆 ——
 

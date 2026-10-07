@@ -206,6 +206,9 @@ class BookActionsMixin:
 
         if table is self.queue_table:
             ids = [row.removeprefix('task-') for row in chosen_rows]
+            jumpable = [i for i in ids if self.ctx.downloads.can_jump(i)]
+            command('插队优先下载' + ('（%d 项）' % len(jumpable) if len(jumpable) > 1 else ''), 'up',
+                    lambda: self.jump_queue_tasks(jumpable), state='normal' if jumpable else 'disabled')
             command('从队列移出', 'minus', lambda: self.remove_selected_tasks(ids))
         else:
             command("加入下载队列", "queue", lambda: self.add_books_to_queue(chosen, source=source))

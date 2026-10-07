@@ -12,7 +12,7 @@ a = Analysis(
     ['ZLibraryDownloader_GUI.py'],
     pathex=[],
     binaries=[],
-    datas=[('app_icon.ico', '.'), ('app_icon.png', '.'), ('docs/使用说明.txt', '.'), ('docs/更新记录.txt', '.'), ('docs/version.json', '.')],
+    datas=[('zlib_icon.ico', '.'), ('zlib_icon.png', '.'), ('docs/使用说明.txt', '.'), ('docs/更新记录.txt', '.'), ('docs/version.json', '.')],
     hiddenimports=['PIL._tkinter_finder', 'socks'],
     hookspath=[],
     hooksconfig={},
@@ -39,7 +39,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['app_icon.ico'],
+    icon=['zlib_icon.ico'],    # ZLibrary 专用图标；app_icon.* 与微信读书版共用，不再改动
 )
 
 coll = COLLECT(

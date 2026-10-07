@@ -46,6 +46,34 @@ class DownloadControlsMixin:
             for index, task in enumerate(movable, 1):
                 self.queue.update(task.id, priority=index)
 
+    JUMPABLE = (TaskStatus.PLANNED.value, TaskStatus.WAITING.value, TaskStatus.PAUSED.value, *CONDITION_STATUSES)
+
+    def can_jump(self, task_id) -> bool:
+        task = self.queue.get(task_id)
+        return bool(task) and task.status in self.JUMPABLE and task.id not in self.queue._running
+
+    def jump_queue(self, task_ids):
+        """插队优先下载：把所选任务排到所有未在下载的任务之前（保持所选顺序），
+        待开始、暂停或等待条件的任务同时改为等待，空出下载位时最先开始。
+        不打断正在下载的任务。返回实际插队的任务数。"""
+        with self.queue._cond:
+            chosen = [self.queue.get(i) for i in dict.fromkeys(task_ids)]
+            chosen = [t for t in chosen if t is not None and t.status in self.JUMPABLE and t.id not in self.queue._running]
+            if not chosen:
+                return 0
+            others = [t.priority for t in self.queue.all() if t.id not in {c.id for c in chosen}]
+            start = min(others, default=1) - len(chosen)
+            for offset, task in enumerate(chosen):
+                self.queue.update(task.id, priority=start + offset, retry_at=0.0)   # 用户明确要现在下载：不再等重试间隔
+                if task.status != TaskStatus.WAITING.value:
+                    self.resume(task.id)
+            self.queue._cond.notify_all()
+        return len(chosen)
+
+    def free_slots(self) -> int:
+        limit = max(1, int(getattr(self.settings, "max_concurrent", 1) or 1))
+        return max(0, limit - len(self.queue.running_ids()))
+
     def wake_conditions(self):
         now = time.time()
         if now - getattr(self, "_last_condition_check", 0.0) < 2.0:
