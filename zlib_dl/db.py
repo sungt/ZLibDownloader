@@ -23,6 +23,12 @@ from .models import HistoryEntry
 SCHEMA_VERSION = 3
 
 
+def _like(text: str) -> str:
+    """把用户输入当作字面文字参与 LIKE：转义 % _ 和转义符本身。"""
+    text = str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + text + "%"
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -220,14 +226,14 @@ class DatabaseManager:
             raise ValueError("起始日期不能晚于结束日期")
         clauses, params = [], []
         if query:
-            clauses.append("(title LIKE ? OR book_id LIKE ? OR author LIKE ?)")
-            params.extend(["%%%s%%" % query] * 3)
+            clauses.append("(title LIKE ? ESCAPE '\\' OR book_id LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')")
+            params.extend([_like(query)] * 3)
         if author:
-            clauses.append("author LIKE ?")
-            params.append("%%%s%%" % author)
+            clauses.append("author LIKE ? ESCAPE '\\'")
+            params.append(_like(author))
         if account:
-            clauses.append("(account_id LIKE ? OR account_name LIKE ?)")
-            params.extend(["%%%s%%" % account] * 2)
+            clauses.append("(account_id LIKE ? ESCAPE '\\' OR account_name LIKE ? ESCAPE '\\')")
+            params.extend([_like(account)] * 2)
         if extension:
             clauses.append("lower(extension)=?")
             params.append(extension.lower())
@@ -247,6 +253,12 @@ class DatabaseManager:
             rows = self._conn.execute(sql, (*params, max(1, int(limit)), max(0, int(offset)))).fetchall()
         return [HistoryEntry.from_dict(dict(row)) for row in rows]
 
+    def history_entry(self, entry_id: int) -> Optional[HistoryEntry]:
+        """按记录 ID 取一条历史（不受分页或条数上限影响）。"""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM history WHERE id=?", (int(entry_id),)).fetchone()
+        return HistoryEntry.from_dict(dict(row)) if row else None
+
     def history_count(self, **filters) -> int:
         where, params = self._history_where(**filters)
         with self._lock:
@@ -255,8 +267,8 @@ class DatabaseManager:
     def library(self, *, query="", extension="", favorite=False, read_state="", limit=100, offset=0):
         clauses, params = [], []
         if query:
-            clauses.append("(title LIKE ? OR author LIKE ? OR tags LIKE ?)")
-            params.extend(["%" + query + "%"] * 3)
+            clauses.append("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
+            params.extend([_like(query)] * 3)
         if extension:
             clauses.append("lower(extension)=?")
             params.append(extension.lower())
@@ -315,6 +327,26 @@ class DatabaseManager:
                 (task_id, str(payload.get("status") or ""), str(payload.get("book_id") or ""),
                  str(payload.get("book_hash") or ""), str(payload.get("title") or ""),
                  json.dumps(payload, ensure_ascii=False), str(payload.get("updated_at") or _now())))
+            self._conn.commit()
+
+    def save_progress(self, task_id: str, downloaded: int, total: int, speed: float = 0.0) -> None:
+        """只更新下载中任务的字节进度。
+
+        不改状态列；任务已完成/取消/移出后此写入自动失效，所以可以在队列锁之外调用，
+        不会用过期的进度覆盖较新的状态。
+        """
+        with self._lock:
+            row = self._conn.execute("SELECT payload FROM tasks WHERE task_id=? AND status='downloading'",
+                                     (str(task_id),)).fetchone()
+            if row is None:
+                return
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                return
+            payload.update(downloaded=int(downloaded or 0), total=int(total or 0), speed=float(speed or 0.0))
+            self._conn.execute("UPDATE tasks SET payload=? WHERE task_id=? AND status='downloading'",
+                               (json.dumps(payload, ensure_ascii=False), str(task_id)))
             self._conn.commit()
 
     def load_tasks(self) -> List[Dict[str, Any]]:

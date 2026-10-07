@@ -36,6 +36,7 @@ def content_range(value):
 
 class ResumeState:
     def __init__(self, part_path, url, expected_size=0):
+        self.part_path = part_path
         self.path = part_path + ".json"
         self.identity = os.path.basename(part_path)
         self.url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -87,3 +88,12 @@ class ResumeState:
             os.remove(self.path)
         except OSError:
             pass
+        # 断点作废时，上一次 MD5 不符的记录也一并作废
+        try:
+            os.remove(md5_mismatch_path(self.part_path))
+        except (OSError, AttributeError):
+            pass
+
+
+def md5_mismatch_path(part_path: str) -> str:
+    return part_path + ".md5-mismatch"

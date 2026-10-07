@@ -107,3 +107,68 @@ def _validate_epub(path: str, *, cancel_event=None, checkpoint=None) -> None:
                     if checkpoint and now - last_check >= 0.25:
                         checkpoint()
                         last_check = now
+
+
+_MD5_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def file_md5(path: str, *, cancel_event=None) -> str:
+    import hashlib
+    digest = hashlib.md5()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("下载取消")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_md5(part_path: str, expected: str, filename: str, *, cancel_event=None) -> None:
+    """网站提供 MD5 时逐字节校验。
+
+    第一次不符：丢弃临时文件并记下这次的 MD5，交由任务重试从头下载。
+    第二次仍不符但与上次完全相同：说明两次拿到的是同一份文件，多半是网站记录有误，
+    保留文件并在日志中警告，避免这本书永远无法下载。两次不同则继续判为损坏。
+    """
+    from .errors import DownloadIncompleteError
+    from .logs import log
+    from .resume import md5_mismatch_path
+
+    expected = str(expected or "").strip().lower()
+    if not _MD5_PATTERN.fullmatch(expected):
+        return
+    actual = file_md5(part_path, cancel_event=cancel_event)
+    marker = md5_mismatch_path(part_path)
+    if actual == expected:
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        log.info("MD5 校验通过：%s", filename)
+        return
+    previous = ""
+    try:
+        with open(marker, "r", encoding="ascii") as handle:
+            previous = handle.read().strip()
+    except OSError:
+        pass
+    if previous == actual:
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        log.warning("MD5 与网站记录不一致，但两次完整下载结果相同，已保留文件：%s（网站 %s，实际 %s）",
+                    filename, expected, actual)
+        return
+    try:
+        with open(marker, "w", encoding="ascii") as handle:
+            handle.write(actual)
+    except OSError:
+        pass
+    for path in (part_path, part_path + ".json"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    raise DownloadIncompleteError("MD5 校验不符（网站 %s，实际 %s），已丢弃临时文件，将从头重新下载"
+                                  % (expected[:8], actual[:8]))

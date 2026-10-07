@@ -68,7 +68,7 @@ from .netutil import (
     unique_path,
 )
 from .domains import normalize_domain
-from .file_validation import reject_webpage, validate_download
+from .file_validation import reject_webpage, validate_download, verify_md5
 
 _TRANSFER_GUARD = threading.RLock()
 _TRANSFER_LOCKS = {}
@@ -745,6 +745,7 @@ class ZLibraryClient:
                         url, part_path, final_path, filename,
                         expected_size=expected_size, progress=progress,
                         cancel_event=cancel_event, resume=resume,
+                        expected_md5=book.md5 if book is not None else "",
                     )
                 except DownloadContentError:
                     # 错误网页或错误格式不能当作断点继续拼接。
@@ -776,7 +777,8 @@ class ZLibraryClient:
         return os.path.join(dest_dir, ".zlib-parts", key + config.PART_SUFFIX)
 
     def _download_attempt(self, url: str, part_path: str, final_path: str, filename: str, *,
-                          expected_size: int, progress, cancel_event, resume: bool) -> Optional[DownloadResult]:
+                          expected_size: int, progress, cancel_event, resume: bool,
+                          expected_md5: str = "") -> Optional[DownloadResult]:
         from .resume import ResumeState, content_range
         state = ResumeState(part_path, url, expected_size)
         offset = 0
@@ -889,6 +891,9 @@ class ZLibraryClient:
                         last_report = now
                         if progress:
                             progress(downloaded, total, speed)
+                # 改名前确保数据真正写到磁盘，避免断电后留下名字正确、内容残缺的成品。
+                handle.flush()
+                os.fsync(handle.fileno())
             if progress:
                 progress(downloaded, total, 0.0)
         except DownloadCancelledError:
@@ -911,6 +916,7 @@ class ZLibraryClient:
             raise DownloadIncompleteError("文件大小校验失败：实际 %d，预期 %d" % (downloaded, expected_size))
         if downloaded <= 0:
             raise DownloadIncompleteError("下载得到空文件")
+        verify_md5(part_path, expected_md5, filename, cancel_event=cancel_event)
 
         return self._finalize(part_path, final_path, filename, downloaded, resumed=offset > 0,
                               cancel_event=cancel_event, progress=progress)

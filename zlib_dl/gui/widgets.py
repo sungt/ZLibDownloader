@@ -328,8 +328,9 @@ class DataTable:
                  *, height: int = 12, selectmode: str = "extended",
                  on_double_click: Optional[Callable] = None,
                  on_right_click: Optional[Callable] = None,
-                 show_tree: bool = True) -> None:
+                 show_tree: bool = True, tree_width: int = 48) -> None:
         self.frame = ttk.Frame(parent)
+        self._tree_width = tree_width
         self.columns = list(columns)
         self._layout_callback = None
         self._default_display = []
@@ -342,7 +343,7 @@ class DataTable:
                                  selectmode=selectmode, height=height)
         if show_tree:
             self.tree.heading("#0", text="")
-            self.tree.column("#0", width=64, minwidth=44, stretch=False, anchor="center")
+            self.tree.column("#0", width=max(64, tree_width), minwidth=min(44, tree_width), stretch=False, anchor="center")
         for key, title, width in self.columns:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, minwidth=80 if key == 'title' else 40, stretch=False)
@@ -395,7 +396,7 @@ class DataTable:
         self._required_columns = [key for key in ("checked", "title") if key in keys]
         widths = {"title": 240, "author": 116, "publisher": 150, "language": 100,
                   "extension": 56, "size": 80, "status": 82 if "progress" in keys else 126,
-                  "checked": 40, "progress": 60, "speed": 76, "error": 144,
+                  "checked": 52, "progress": 60, "speed": 76, "error": 144,
                   "time": 146, "account": 100}
         self._default_widths = {key: widths.get(key, width) for key, _, width in self.columns}
         saved = saved if isinstance(saved, dict) else {}
@@ -416,7 +417,7 @@ class DataTable:
             except (TypeError, ValueError, OverflowError):
                 width = self._default_widths[key]
             self.tree.column(key, width=width, minwidth=80 if key == "title" else 40, stretch=False)
-        self.tree.column("#0", width=48, minwidth=48, stretch=False)
+        self.tree.column("#0", width=self._tree_width, minwidth=self._tree_width, stretch=False)
         self._layout_callback = on_change
         self._schedule_fit_title()
 
@@ -567,7 +568,17 @@ class DataTable:
     def clear(self) -> None:
         self.tree.delete(*self.tree.get_children())
 
+    def _shows_status(self) -> bool:
+        visible = self.tree.cget('displaycolumns')
+        if visible in (('#all',), '#all') or not visible:
+            visible = self.tree['columns']
+        return 'status' in visible
+
     def title_text(self, text):
+        # 有“下载状态”列时书名保持干净，状态只在状态列与行颜色中表示；
+        # 没有状态列的表格（如首页最近收录）保留 ✓ / ! / → 前缀，状态仍有文字提示。
+        if text[:2] in STATUS_PREFIXES and self._shows_status():
+            text = text[2:]
         if not getattr(self.tree.winfo_toplevel(), '_zlib_two_line_rows', False) or '\n' in text:
             return text
         from tkinter.font import Font
@@ -715,6 +726,95 @@ def format_task_row(task: DownloadTask) -> Tuple:
     )
 
 
+# —— 队列进度条：行首图片列显示，按 2% 分档缓存，随主题换色 ——
+
+def _progress_color(task: DownloadTask) -> str:
+    status = task.status
+    if status == TaskStatus.COMPLETED.value or status == TaskStatus.RECORD_PENDING.value:
+        return P["success"]
+    if status == TaskStatus.FAILED.value:
+        return P["danger"]
+    if status == TaskStatus.PAUSED.value:
+        return P["warning"]
+    if status == TaskStatus.DOWNLOADING.value:
+        return P["accent"]
+    return P["faint"]
+
+
+def task_progress_ratio(task: DownloadTask) -> float:
+    if task.status in (TaskStatus.COMPLETED.value, TaskStatus.RECORD_PENDING.value):
+        return 1.0
+    return task.progress
+
+
+def progress_image(master, ratio: float, color: str):
+    """圆角进度条图片；没有 Pillow 时返回 None（只显示文字进度）。"""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    root = master.winfo_toplevel()
+    unit = float(root.tk.call("tk", "scaling")) / (96 / 72)
+    width, height = max(60, round(76 * unit)), max(6, round(7 * unit))
+    step = max(0, min(50, int(round(ratio * 50))))
+    key = ("progress", step, color, P["subtle"], width, height)
+    cache = getattr(root, "_zlib_icon_cache", None)
+    if cache is None:
+        cache = root._zlib_icon_cache = {}
+    if key in cache:
+        return cache[key]
+    factor = 4
+    pad = round(6 * unit)  # 左右留白，避免贴着列边
+    canvas = Image.new("RGBA", ((width + pad * 3) * factor, height * factor), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    radius = height * factor // 2
+
+    def rgba(value):
+        value = value.lstrip("#")
+        return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+
+    left, right = pad * factor, (pad + width) * factor
+    draw.rounded_rectangle((left, 0, right - 1, height * factor - 1), radius=radius, fill=rgba(P["subtle"]))
+    filled = round((right - left) * step / 50)
+    if filled > 0:
+        draw.rounded_rectangle((left, 0, left + max(filled, radius * 2) - 1, height * factor - 1),
+                               radius=radius, fill=rgba(color))
+    import base64
+    import io
+    resampling = getattr(Image, "Resampling", Image)
+    image = canvas.resize((width + pad * 3, height), resampling.LANCZOS)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    photo = tk.PhotoImage(master=root, data=base64.b64encode(buffer.getvalue()).decode("ascii"), format="png")
+    cache[key] = photo
+    return photo
+
+
+def progress_column_width(master) -> int:
+    """图片列宽 = Treeview 缩进（图片从缩进之后开始画）+ 进度条图片宽度。"""
+    root = master.winfo_toplevel()
+    unit = float(root.tk.call("tk", "scaling")) / (96 / 72)
+    try:
+        indent = int(float(ttk.Style(root).lookup("Treeview", "indent") or 20))
+    except (TypeError, ValueError):
+        indent = 20
+    return indent + max(60, round(76 * unit)) + round(6 * unit) * 3 + 2
+
+
+def apply_task_row(table: "DataTable", iid: str, task: DownloadTask, *, add: bool = False) -> None:
+    """统一写入队列行：文字、状态色与行首进度条一起更新。"""
+    values = format_task_row(task)
+    if add or not table.exists(iid):
+        table.add(values, iid=iid, tags=task_tags(task))
+    else:
+        table.set(iid, values)
+        table.tree.item(iid, tags=task_tags(task))
+    if 'tree' in [str(part) for part in table.tree.cget('show')]:
+        photo = progress_image(table.tree, task_progress_ratio(task), _progress_color(task))
+        if photo is not None:
+            table.tree.item(iid, image=photo)
+
+
 def task_tags(task: DownloadTask) -> Tuple[str]:
     try:
         status = TaskStatus(task.status)
@@ -786,6 +886,9 @@ def book_download_status(book: Book, db=None, queue=None) -> str:
         except Exception:
             status = ""
     return status
+
+
+STATUS_PREFIXES = ("✓ ", "! ", "→ ")
 
 
 def book_status_title(book: Book, status: str) -> str:

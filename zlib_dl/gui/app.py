@@ -414,7 +414,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._refresh_queue_rows_live()
             self.update_queue_summary()
             if self.current_page == 'home':
-                self._refresh_home_cards()
+                self._refresh_home_cards(stats)
         except Exception as exc:  # noqa: BLE001
             log.debug("状态栏刷新失败：%s", exc)
         if not self._closing:
@@ -436,9 +436,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                 if task is None:
                     continue
                 if task.status in (TaskStatus.DOWNLOADING.value, TaskStatus.WAITING.value):
-                    from .widgets import format_task_row, task_tags
-                    table.set(iid, format_task_row(task))
-                    table.tree.item(iid, tags=task_tags(task))
+                    from .widgets import apply_task_row
+                    apply_task_row(table, iid, task)
         except Exception:
             pass
 
@@ -450,7 +449,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         if not task_id:
             return
         from ..models import DownloadTask
-        from .widgets import format_task_row, task_tags
+        from .widgets import apply_task_row
         model = DownloadTask.from_dict(task)
         table = getattr(self, "queue_table", None)
         if table is None:
@@ -473,13 +472,13 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             if iid is None or not table.exists(iid):
                 iid = "task-" + task_id
                 self._task_rows[task_id] = iid
-                table.add(format_task_row(model), iid=iid, tags=task_tags(model))
+                apply_task_row(table, iid, model, add=True)
             else:
-                table.set(iid, format_task_row(model))
-                table.tree.item(iid, tags=task_tags(model))
+                apply_task_row(table, iid, model)
         self.queue_checks.sync()
         self.update_queue_summary()
         if kind == "task_updated" and model.status == TaskStatus.COMPLETED.value:
+            self.ctx.invalidate_today_count()
             self._notify_download_complete(model)
             if self.current_page == "history":
                 self.refresh_history()

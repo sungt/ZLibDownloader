@@ -347,6 +347,7 @@ class DownloadManager(DownloadControlsMixin):
             language=book.language,
             extension=book.extension,
             filesize=book.filesize,
+            md5=book.md5,
             total=book.filesize,
             source=source,
             cover=book.cover,
@@ -581,6 +582,7 @@ class DownloadManager(DownloadControlsMixin):
         cancel_event = self._cancel_events[task.id]
 
         def callback(downloaded: int, total: int, speed: float) -> None:
+            persist = None
             with self.queue._cond:
                 if self.queue.get(task.id) is not task or cancel_event.is_set():
                     raise DownloadCancelledError('任务已取消或移出队列')
@@ -598,8 +600,13 @@ class DownloadManager(DownloadControlsMixin):
                     self._emit_progress(task)
                 if now - last_persist[0] >= 5.0:
                     last_persist[0] = now
-                    if self.db is not None:
-                        self.db.save_task(task.to_dict())
+                    persist = (task.downloaded, task.total, task.speed)
+            # 磁盘写入放在队列锁之外：杀毒软件拖慢 SQLite 提交时，界面线程读取队列不会被卡住。
+            if persist is not None and self.db is not None:
+                try:
+                    self.db.save_progress(task.id, *persist)
+                except Exception as exc:  # noqa: BLE001 - 进度只是断点提示，写失败不影响下载
+                    log.debug("保存下载进度失败：%s", exc)
 
         return callback
 
@@ -655,7 +662,9 @@ class DownloadManager(DownloadControlsMixin):
         log.info("使用账户：%s 下载「%s」", account.display_name, task.title or task.book_id)
 
         book = Book(id=task.book_id, hash=task.book_hash, title=task.title, author=task.author,
-                    language=task.language, extension=task.extension, filesize=task.filesize)
+                    language=task.language, extension=task.extension, filesize=task.filesize,
+                    md5=task.md5 if (task.book_id, task.book_hash) == (
+                        task.requested_book_id or task.book_id, task.requested_book_hash or task.book_hash) else "")
         try:
             client = self.accounts.client_for(account)
             # 首选格式：多版本时按用户偏好挑一个

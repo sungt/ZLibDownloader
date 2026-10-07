@@ -53,6 +53,7 @@ def launch_gui(paths=None, *, context=None) -> int:
         instance.close()
         return 1
 
+    crash_log = _install_crash_logging(ctx)
     try:
         app = ZLibraryApp(root, ctx)
         app.instance_lock = instance
@@ -70,4 +71,52 @@ def launch_gui(paths=None, *, context=None) -> int:
             root.destroy()
         except tk.TclError:
             pass
+        _close_crash_logging(crash_log)
     return 0
+
+
+def _install_crash_logging(ctx):
+    """无控制台（pythonw / 打包 EXE）时也留下崩溃线索：
+    - faulthandler：解释器或 Tk 本身崩溃时把各线程调用栈写入 logs/crash.log；
+    - threading.excepthook：后台线程未捕获的异常写入常规日志，而不是悄悄消失。
+    """
+    import faulthandler
+    import threading
+    from ..logs import log
+
+    handle = None
+    try:
+        logs_dir = ctx.paths.logs_dir
+        os.makedirs(logs_dir, exist_ok=True)
+        path = os.path.join(logs_dir, "crash.log")
+        if os.path.exists(path) and os.path.getsize(path) > 1024 * 1024:
+            os.replace(path, path + ".1")
+        handle = open(path, "a", encoding="utf-8")
+        faulthandler.enable(file=handle, all_threads=True)
+    except Exception as exc:  # noqa: BLE001 - 崩溃记录不可用不能影响启动
+        log.debug("崩溃记录未启用：%s", exc)
+        handle = None
+
+    previous = threading.excepthook
+
+    def hook(args):
+        if args.exc_type is SystemExit:
+            return
+        log.error("后台线程 %s 未捕获异常：%s", getattr(args.thread, "name", "?"), args.exc_value,
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        if previous not in (None, threading.__excepthook__):
+            previous(args)
+
+    threading.excepthook = hook
+    return handle
+
+
+def _close_crash_logging(handle):
+    import faulthandler
+    if handle is None:
+        return
+    try:
+        faulthandler.disable()
+        handle.close()
+    except Exception:
+        pass

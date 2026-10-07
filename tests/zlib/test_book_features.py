@@ -173,7 +173,8 @@ class BookFeaturesTest(unittest.TestCase):
         self.root.tk.call(tree.heading("size", "command"))
         self.assertIn("downloaded", tree.item("s-1-a", "tags"))
         self.assertEqual(tree.selection(), ("s-1-a",))
-        self.assertTrue(tree.set("s-1-a", "title").startswith("✓ "))
+        # 搜索表有“下载状态”列：书名不再带 ✓ 前缀，状态由状态列和行颜色表示
+        self.assertEqual(tree.set("s-1-a", "title"), "书一")
         self.click("search", "复制书名")
         self.clipboard.assert_called_with("书一")
         self.app._show_search_results(SearchPage(books=books))

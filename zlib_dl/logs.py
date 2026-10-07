@@ -65,7 +65,7 @@ def setup_file_logging(path: str, level: int = logging.DEBUG) -> RotatingFileHan
             pass
         _file_handler = None
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    handler = RotatingFileHandler(path, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8")
+    handler = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
     handler.setFormatter(_PlainFormatter())
     handler.setLevel(level)
     log.addHandler(handler)

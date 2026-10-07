@@ -1,4 +1,4 @@
-ZLibraryDownloader v1.1.2（Windows x64）
+ZLibraryDownloader v1.2.0（Windows x64）
 构建日期：2026-10-07
 ====================================================
 
@@ -9,7 +9,7 @@ ZLibraryDownloader v1.1.2（Windows x64）
 docs/ZLIB_ANALYSIS.md、docs/ZLIB_ARCHITECTURE.md。
 
 一、启动与分享
-分享版 ZIP 包含独立 EXE，完整解压后双击 ZLibraryDownloader.exe 或“启动ZLibrary.bat”。
+分享版 ZIP 包含 ZLibraryDownloader 文件夹（EXE + _internal 运行环境），完整解压后双击 ZLibraryDownloader.exe 或“启动ZLibrary.bat”。
 无需安装 Python；每个人使用自己的账户，ZIP 不含个人会话、记录和电子书。
 源码目录的启动脚本优先使用同目录独立 EXE，否则使用 Python GUI。
 修改源代码后若使用独立 EXE，需要重新打包；仅 Python 启动时重启程序即可加载修改。
@@ -45,10 +45,10 @@ docs/ZLIB_ANALYSIS.md、docs/ZLIB_ARCHITECTURE.md。
 建议使用隔离的 Python 环境：
     python -m pip install -r requirements-zlib.txt
     python ZLibraryDownloader_GUI.py
-打包：双击 build_zlib_exe.bat，或按其中命令运行。
-构建工作目录 zlib-build，产物 zlib-dist\ZLibraryDownloader.exe；不清理其它程序的通用 build/dist。
-ZLibraryDownloader.spec 将图标及真实说明文件打入 EXE。
-分享包需另外按白名单收集 EXE、启动脚本、说明、版本与许可证；不要直接压缩源码或用户数据目录。
+打包：双击 build_zlib_exe.bat，或按其中命令运行；脚本先运行全部回归测试，失败即停止打包。
+构建工作目录 zlib-build，产物为目录模式的 zlib-dist\ZLibraryDownloader\ 文件夹（ZLibraryDownloader.exe + _internal）；不清理其它程序的通用 build/dist。
+ZLibraryDownloader.spec 将图标及真实说明文件放入 _internal；v1.2.0 起不再使用单文件模式，启动时无需解压运行环境。
+分享包需另外按白名单收集整个 ZLibraryDownloader 文件夹、启动脚本、说明、版本与许可证（不能只拷 EXE）；不要直接压缩源码或用户数据目录。
 交付前必须用新数据目录验证解压 EXE：无 Python 路径、中文含空格目录、窗口存活至少 8 秒、
 窗口句柄/标题有效，并检查 Application Error / WER 无新增崩溃事件。
 
@@ -56,7 +56,7 @@ ZLibraryDownloader.spec 将图标及真实说明文件打入 EXE。
 仅运行本工具的离线测试：
     python -m unittest discover -s tests/zlib -t . -v
 GUI 测试需要可用的 Windows 桌面和 Tk，账户、网络与成品数据均为隔离测试数据。
-v1.1.2 包含 280 项离线回归，覆盖下载内容、续传身份、并发同名任务、队列恢复、记录修复、
+v1.2.0 包含 292 项离线回归（新增深色模式、MD5 校验、进度写入与数据库修复等用例），覆盖下载内容、续传身份、并发同名任务、队列恢复、记录修复、
 DPAPI 迁移、账户最后额度预约、请求串行、过期响应、选择操作、设置校验、备份回滚、
 1000 条以上历史分页、链接验证、缓存限额、单实例和窗口关闭。
 本轮另执行小窗口截图、Tk 125%/150%/200% 模拟缩放及解压独立 EXE 运行验证。

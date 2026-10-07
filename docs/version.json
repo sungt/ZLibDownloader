@@ -1,6 +1,6 @@
 {
   "application": "ZLibraryDownloader",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "build_date": "2026-10-07",
   "platform": "Windows x64",
   "data_schema_version": 3,

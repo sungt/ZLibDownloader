@@ -10,7 +10,7 @@ from tkinter import messagebox, ttk
 from ..logs import log
 from ..models import TaskStatus
 from ..netutil import human_size
-from .widgets import action_button, DataTable, format_task_row, task_tags
+from .widgets import action_button, apply_task_row, DataTable, progress_column_width
 
 
 class QueueMixin:
@@ -53,8 +53,11 @@ class QueueMixin:
             ("extension", "格式", 60), ("size", "大小", 80), ("account", "当前账号", 110),
             ("progress", "进度", 70), ("speed", "速度", 90), ("downloaded", "已下载", 80),
             ("error", "错误信息", 260),
-        ], height=20, on_double_click=self._queue_double_click, show_tree=False)
+        ], height=20, on_double_click=self._queue_double_click, show_tree=True,
+            tree_width=progress_column_width(self.root))
         self.queue_table.frame.pack(fill="both", expand=True)
+        from .theme import on_theme_change
+        on_theme_change(self._recolor_queue_progress)
         self.queue_table.tree.bind("<<TreeviewSelect>>", self._show_task_mode_hint)
         self.queue_hint = tk.StringVar(master=self.root, value="")
         from .table_tools import CheckSelection
@@ -80,7 +83,7 @@ class QueueMixin:
                 continue
             iid = "task-" + task.id
             self._task_rows[task.id] = iid
-            table.add(format_task_row(task), iid=iid, tags=task_tags(task))
+            apply_task_row(table, iid, task, add=True)
         table.tree.selection_set([iid for iid in selected if table.exists(iid)])
         if scroll:
             table.tree.yview_moveto(scroll[0])
@@ -90,6 +93,16 @@ class QueueMixin:
         self.update_queue_summary()
         if hasattr(self, "_refresh_status_now"):
             self._refresh_status_now()
+
+    def _recolor_queue_progress(self) -> None:
+        """主题切换后按新色板重画进度条。"""
+        table = getattr(self, "queue_table", None)
+        if table is None:
+            return
+        current = {t.id: t for t in self.ctx.downloads.queue.all()}
+        for task_id, iid in list(self._task_rows.items()):
+            if task_id in current and table.exists(iid):
+                apply_task_row(table, iid, current[task_id])
 
     # —— 控制 ——
 

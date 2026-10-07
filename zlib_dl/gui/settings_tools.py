@@ -9,6 +9,21 @@ from ..errors import ZlibError
 from .widgets import action_button, setup_theme, ScrollablePanel
 from .theme import THEME_LABELS
 
+# 下拉框显示中文，保存仍用原有英文值（配置文件格式不变）
+CHOICE_LABELS = {
+    'density': {'comfortable': '标准', 'compact': '紧凑'},
+    'selection_click_mode': {'checkbox': '复选框勾选（点击行仅定位）', 'row': '点击整行即勾选'},
+}
+
+
+def choice_label(field, value):
+    return CHOICE_LABELS[field].get(value, value)
+
+
+def choice_value(field, label):
+    return next((key for key, text in CHOICE_LABELS[field].items() if text == label), label)
+
+
 EXTRA_FIELDS = ('font_size', 'density', 'compact_nav', 'selection_click_mode', 'double_line_rows',
     'close_to_background', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days')
 
@@ -126,9 +141,12 @@ def build_settings(host, parent):
     ttk.Label(frame, text='“跟随系统”读取 Windows 设置 → 个性化 → 颜色 → 应用模式；左侧导航底部也可一键切换深浅色。',
               style='Muted.TLabel', wraplength=650).grid(row=1, column=0, columnspan=2, sticky='w', pady=(0, 6))
     field(frame, 2, '字号（9–16，立即应用）', 'font_size', settings.font_size, choices=list(range(9,17)))
-    field(frame, 3, '列表密度', 'density', settings.density, choices=['comfortable', 'compact'])
-    field(frame, 4, '普通点击选择方式', 'selection_click_mode', settings.selection_click_mode, choices=['checkbox', 'row'])
-    ttk.Label(frame, text='checkbox：点击行仅定位，复选框 / 空格勾选；row：整行点击也加入勾选。', wraplength=650).grid(row=5, column=0, columnspan=2, sticky='w', pady=6)
+    field(frame, 3, '列表密度', 'density', choice_label('density', settings.density),
+          choices=list(CHOICE_LABELS['density'].values()))
+    field(frame, 4, '普通点击选择方式', 'selection_click_mode', choice_label('selection_click_mode', settings.selection_click_mode),
+          choices=list(CHOICE_LABELS['selection_click_mode'].values()), width=26)
+    ttk.Label(frame, text='复选框勾选：点击行只定位，用复选框或空格勾选；点击整行即勾选：单击任意位置都会加入勾选。',
+              style='Muted.TLabel', wraplength=650).grid(row=5, column=0, columnspan=2, sticky='w', pady=6)
     switch(frame, 6, '收窄左侧导航', 'compact_nav', settings.compact_nav)
     switch(frame, 7, '双行高度（留出长书名与版本信息空间）', 'double_line_rows', settings.double_line_rows)
     ttk.Label(frame, text='键盘：Ctrl+F 搜索 · 空格勾选 · Shift 范围 · Ctrl+A 全选本页 · Esc 取消选择 · Shift+F10 菜单 · Ctrl+Enter 下载', wraplength=650).grid(row=8, column=0, columnspan=2, sticky='w', pady=8)
@@ -153,7 +171,8 @@ def build_settings(host, parent):
 
 def finish_sync(host):
     for field in EXTRA_FIELDS:
-        getattr(host, 'setting_' + field).set(getattr(host.ctx.settings, field))
+        value = getattr(host.ctx.settings, field)
+        getattr(host, 'setting_' + field).set(choice_label(field, value) if field in CHOICE_LABELS else value)
     host.setting_theme.set(THEME_LABELS[host.ctx.settings.theme])
     host._settings_saved_snapshot = snapshot(host)
     host._settings_dirty = False
@@ -180,7 +199,8 @@ def save_settings(host, *, on_saved=None):
             if parsed.scheme not in ('http', 'https', 'socks5', 'socks5h') or not parsed.hostname or parsed.path not in ('','/') or parsed.query or parsed.fragment:
                 raise ValueError('代理需为 http(s) 或 socks5(h) 地址，例如 http://127.0.0.1:7890')
             parsed.port
-        changes = {key: values[key] for key in EXTRA_FIELDS}
+        changes = {key: (choice_value(key, values[key]) if key in CHOICE_LABELS else values[key])
+                   for key in EXTRA_FIELDS}
         mapping = {'max_concurrent':'max_concurrent', 'timeout':'network_timeout', 'retries':'max_retries', 'cache_ttl':'search_cache_ttl',
             'auto_domain':'auto_detect_domain', 'refresh_quota':'refresh_quota_on_start', 'notify':'notify_on_complete',
             'cache':'cache_enabled', 'resume':'resume_enabled', 'auto_resume':'auto_resume'}

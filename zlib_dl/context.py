@@ -166,12 +166,26 @@ class AppContext:
             "cancelled": counts[TaskStatus.CANCELLED.value],
             "domain": self.current_domain(),
             "network_ok": network["ok"], "network_text": network["text"],
-            "program_today": self.db.history_count(date_from=date.today().isoformat(), date_to=date.today().isoformat()),
+            "program_today": self._program_today(),
             "account_today": sum(a.record.downloads_today for a in self.accounts.enabled_accounts()),
             "quota_refreshed": max((a.record.quota_refreshed_at for a in self.accounts.enabled_accounts()), default="") or "尚未刷新",
             "planned": counts[TaskStatus.PLANNED.value],
             "conditions": sum(counts[s.value] for s in (TaskStatus.WAITING_ACCOUNT, TaskStatus.WAITING_QUOTA, TaskStatus.WAITING_NETWORK)),
         }
+
+    def _program_today(self) -> int:
+        """今日完成数：状态栏每秒刷新，查询结果缓存 10 秒，下载完成时立即失效。"""
+        import time as _time
+        today = date.today().isoformat()
+        cached = getattr(self, "_today_cache", None)
+        if cached and cached[0] == today and _time.monotonic() - cached[1] < 10:
+            return cached[2]
+        value = self.db.history_count(date_from=today, date_to=today)
+        self._today_cache = (today, _time.monotonic(), value)
+        return value
+
+    def invalidate_today_count(self) -> None:
+        self._today_cache = None
 
     # —— 生命周期 ——
 

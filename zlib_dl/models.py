@@ -381,6 +381,7 @@ class DownloadTask:
     language: str = ""
     extension: str = ""
     filesize: int = 0
+    md5: str = ""                    # 网站记录的原版本 MD5；仅当实际下载的就是该版本时用于校验
     source: str = "manual"           # search / newbooks / history / manual
     status: str = TaskStatus.WAITING.value
     account_id: str = ""

@@ -82,9 +82,9 @@ class HomeMixin:
         self._refresh_home_recent()
         self._refresh_home_newbooks()
 
-    def _refresh_home_cards(self) -> None:
+    def _refresh_home_cards(self, stats=None) -> None:
         try:
-            stats = self.ctx.stats()
+            stats = stats or self.ctx.stats()
             accounts = self.ctx.accounts.accounts()
             today_downloads = stats['program_today']
             self.home_quota_hint.set('账户今日已用 %s · 额度资料最近刷新：%s · 失败 %s · 待修复记录 %s' %
@@ -153,9 +153,9 @@ class HomeMixin:
             entry_id = int(selection[0].split("-")[1])
         except (IndexError, ValueError):
             return
-        entries = [e for e in self.ctx.db.history(limit=1000) if e.id == entry_id]
-        if entries:
-            self.open_path(entries[0].file_path)
+        entry = self.ctx.db.history_entry(entry_id)
+        if entry is not None:
+            self.open_path(entry.file_path)
 
     def _home_open_new(self) -> None:
         selection = self.home_new_table.selected()
