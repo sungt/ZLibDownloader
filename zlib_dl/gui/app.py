@@ -516,8 +516,11 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             "home_new": (self.home_new_table, ["title", "author", "year", "language", "extension"]),
             'library': (self.library_table, ['checked', 'status', 'title', 'year', 'extension', 'read', 'tags']),
         }
+        # 队列列较多：格式列不需要搜索页“EPUB +2”的宽度，其它列也略收，最小窗口下给书名留足空间
+        column_widths = {"queue": {"status": 74, "year": 46, "extension": 56, "size": 74, "speed": 70, "error": 116}}
         for key, (table, columns) in profiles.items():
             table.configure_layout(columns, saved=self.ctx.settings.table_layouts.get(key),
+                                   column_widths=column_widths.get(key),
                                    on_change=lambda layout, name=key: self._save_table_layout(name, layout))
 
     def _save_table_layout(self, key, layout):

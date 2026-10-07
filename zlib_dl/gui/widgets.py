@@ -408,7 +408,7 @@ class DataTable:
         from .table_tools import CellTooltip
         self.tooltip = CellTooltip(self.tree)
 
-    def configure_layout(self, default_columns, *, saved=None, on_change=None):
+    def configure_layout(self, default_columns, *, saved=None, on_change=None, column_widths=None):
         keys = [c[0] for c in self.columns]
         self._default_display = [key for key in default_columns if key in keys]
         self._column_order = self._default_display + [key for key in keys if key not in self._default_display]
@@ -417,6 +417,7 @@ class DataTable:
                   "extension": 76, "size": 80, "status": 82 if "progress" in keys else 126,
                   "checked": 52, "progress": 60, "speed": 76, "error": 132,
                   "time": 146, "account": 100, "year": 50}
+        widths.update(column_widths or {})   # 各列表可单独指定默认列宽
         self._default_widths = {key: widths.get(key, width) for key, _, width in self.columns}
         saved = saved if isinstance(saved, dict) else {}
         raw_columns = saved.get("columns")
@@ -888,7 +889,7 @@ def progress_image(master, ratio: float, color: str):
         return None
     root = master.winfo_toplevel()
     unit = float(root.tk.call("tk", "scaling")) / (96 / 72)
-    width, height = max(60, round(76 * unit)), max(6, round(7 * unit))
+    width, height = max(52, round(64 * unit)), max(6, round(7 * unit))
     step = max(0, min(50, int(round(ratio * 50))))
     key = ("progress", step, color, P["subtle"], width, height)
     cache = getattr(root, "_zlib_icon_cache", None)
@@ -931,7 +932,7 @@ def progress_column_width(master) -> int:
         indent = int(float(ttk.Style(root).lookup("Treeview", "indent") or 20))
     except (TypeError, ValueError):
         indent = 20
-    return indent + max(60, round(76 * unit)) + round(6 * unit) * 3 + 2
+    return indent + max(52, round(64 * unit)) + round(6 * unit) * 3 + 2
 
 
 def apply_task_row(table: "DataTable", iid: str, task: DownloadTask, *, add: bool = False) -> None:

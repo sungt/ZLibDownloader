@@ -121,6 +121,19 @@ class YearGuiTest(unittest.TestCase):
         row = next(iter(self.app.home_recent_table.tree.get_children()))
         self.assertEqual(self.app.home_recent_table.tree.set(row, "year"), "2016")
 
+    def test_title_keeps_room_at_minimum_window(self):
+        """最小窗口下书名列至少保留 110 像素：Windows 字体与边框略宽，留出余量，避免出现横向滚动。"""
+        self.root.geometry("1024x640")
+        self.root.deiconify()
+        for page, name in (("search", "search_table"), ("newbooks", "newbooks_table"), ("queue", "queue_table"),
+                           ("history", "history_table"), ("library", "library_table")):
+            self.app.show_page(page)
+            self._pump(0.2)
+            tree = getattr(self.app, name).tree
+            with self.subTest(page=page):
+                self.assertGreaterEqual(tree.column("title", "width"), 110)
+                self.assertAlmostEqual(tree.xview()[1], 1.0, places=2)
+
     def test_saved_layout_from_older_version_gets_year_once(self):
         old = {"columns": ["checked", "title", "author", "extension", "size", "status"],
                "manual_widths": False, "widths": {}}
