@@ -8,16 +8,16 @@ from tkinter import ttk
 
 from ..logs import log
 from .. import config
-from ..models import Book
+from ..models import Book, normalize_year
 from ..netutil import human_size
 from .widgets import action_button, DataTable, book_iid, book_download_status, card, language_label
 
 RECENT_COLUMNS = [
-    ("time", "时间", 130), ("title", "书名", 220), ("author", "作者", 120),
+    ("time", "时间", 130), ("title", "书名", 220), ("author", "作者", 120), ("year", "年份", 56),
     ("extension", "格式", 56), ("account", "账号", 100),
 ]
 TODAY_COLUMNS = [
-    ("title", "书名", 220), ("author", "作者", 120), ("language", "语言", 90),
+    ("title", "书名", 220), ("author", "作者", 120), ("year", "年份", 56), ("language", "语言", 90),
     ("extension", "格式", 56), ("date", "加入时间", 90),
 ]
 
@@ -111,7 +111,7 @@ class HomeMixin:
             iid = "hr-%d" % entry.id
             self._home_recent_ids.append(iid)
             tags = ("odd",) if index % 2 else ()
-            self.home_recent_table.add((entry.downloaded_at, entry.title, entry.author,
+            self.home_recent_table.add((entry.downloaded_at, entry.title, entry.author, entry.year,
                                         (entry.extension or "").upper(), entry.account_name),
                                        iid=iid, tags=tags, text="书")
 
@@ -131,7 +131,7 @@ class HomeMixin:
                 iid = book_iid("hn", book)
                 self._home_new_books[iid] = book
                 tags = (("odd",) if index % 2 else ())
-                self.home_new_table.add((book.title, book.author,
+                self.home_new_table.add((book.title, book.author, normalize_year(book.year),
                                          language_label(book),
                                          book.display_extension, book.date or '未提供'),
                                         iid=iid, tags=tags, text="新")
@@ -139,6 +139,7 @@ class HomeMixin:
             self.home_new_status.set("共 %s 本（%s，不保证今天添加）" % (page.total_items or '未知', "缓存" if page.from_cache else "本次结果"))
             self.load_covers(cover_pairs)
             self._refresh_book_download_markers()
+            self.backfill_years_from(books)
 
         def failed(exc):
             self.home_new_status.set("暂无数据：%s" % exc)

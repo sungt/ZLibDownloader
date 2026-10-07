@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from ..models import Book, DownloadTask, TaskStatus
+from ..models import Book, DownloadTask, TaskStatus, normalize_year
 from ..netutil import human_size
 from .icons import button_icon
 from .theme import (FONT, PALETTE as P, apply_palette, install_elements, install_toplevel_hook,
@@ -415,13 +415,15 @@ class DataTable:
         self._required_columns = [key for key in ("checked", "title") if key in keys]
         widths = {"title": 240, "author": 116, "publisher": 150, "language": 100,
                   "extension": 76, "size": 80, "status": 82 if "progress" in keys else 126,
-                  "checked": 52, "progress": 60, "speed": 76, "error": 144,
-                  "time": 146, "account": 100}
+                  "checked": 52, "progress": 60, "speed": 76, "error": 132,
+                  "time": 146, "account": 100, "year": 50}
         self._default_widths = {key: widths.get(key, width) for key, _, width in self.columns}
         saved = saved if isinstance(saved, dict) else {}
         raw_columns = saved.get("columns")
         visible = [key for key in raw_columns if isinstance(key, str) and key in keys] if isinstance(raw_columns, list) else self._default_display
         visible = list(dict.fromkeys(visible))
+        if isinstance(raw_columns, list):
+            visible = self._add_new_default_columns(visible, saved.get("known"), keys)
         for key in self._required_columns:
             if key not in visible:
                 visible.insert(0, key)
@@ -440,8 +442,26 @@ class DataTable:
         self._layout_callback = on_change
         self._schedule_fit_title()
 
+    # 保存布局之后才新增的列（例如 v1.3.1 的“年份”）：旧布局里没有记录，首次显示一次，之后尊重用户选择
+    ADDED_COLUMNS = ("year",)
+
+    def _add_new_default_columns(self, visible, known, keys):
+        if isinstance(known, list):
+            known = set(known)
+        else:
+            known = set(keys) - set(self.ADDED_COLUMNS)
+        for key in self._default_display:
+            if key in visible or key in known:
+                continue
+            position = self._default_display.index(key)
+            before = [k for k in self._default_display[:position] if k in visible]
+            index = visible.index(before[-1]) + 1 if before else len(visible)
+            visible.insert(index, key)
+        return visible
+
     def layout(self):
         return {"columns": list(self.tree.cget("displaycolumns")),
+                "known": [key for key, _, _ in self.columns],
                 'manual_widths': self._manual_widths,
                 "widths": {key: int(self.tree.column(key, "width")) for key, _, _ in self.columns}}
 
@@ -828,6 +848,7 @@ def format_task_row(task: DownloadTask) -> Tuple:
         task.status and TaskStatus(task.status).label or task.status,
         task.title or task.book_id,
         task.author,
+        normalize_year(getattr(task, "year", "")),
         (task.extension or "").upper(),
         size_text,
         task.account_name,
@@ -1024,7 +1045,7 @@ def book_row(book: Book, db=None, queue=None) -> Tuple:
         book_status_title(book, status),
         book.author,
         book.publisher,
-        book.year,
+        normalize_year(book.year),
         language_label(book),
         book.display_extension,
         book.filesize_string or human_size(book.filesize),

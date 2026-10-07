@@ -173,6 +173,24 @@ class AppContext:
             "conditions": sum(counts[s.value] for s in (TaskStatus.WAITING_ACCOUNT, TaskStatus.WAITING_QUOTA, TaskStatus.WAITING_NETWORK)),
         }
 
+    def backfill_years(self) -> int:
+        """用本机已有数据为旧的书库/历史记录补出版年份：队列任务记录、搜索与最近收录缓存。不联网。"""
+        missing = self.db.missing_year_ids()
+        if not missing:
+            return 0
+        found = []
+        for payload in self.db.load_tasks():
+            for id_key, hash_key in (("book_id", "book_hash"), ("requested_book_id", "requested_book_hash")):
+                key = (str(payload.get(id_key) or ""), str(payload.get(hash_key) or ""))
+                if key in missing and payload.get("year"):
+                    found.append((key[0], key[1], payload.get("year")))
+        if self.cache is not None:
+            for book in self.cache.iter_books():
+                key = (str(book.get("id") or ""), str(book.get("hash") or ""))
+                if key in missing and book.get("year"):
+                    found.append((key[0], key[1], book.get("year")))
+        return self.db.backfill_years(found)
+
     def _program_today(self) -> int:
         """今日完成数：状态栏每秒刷新，查询结果缓存 10 秒，下载完成时立即失效。"""
         import time as _time

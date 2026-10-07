@@ -107,7 +107,7 @@ class SearchToolsMixin:
         dialog.geometry('880x560')
         ttk.Label(dialog, text='仅包含明确暂存的版本；本页勾选不会自动跨页保留。', padding=12).pack(anchor='w')
         table = DataTable(dialog, [('checked', '选择', 44), *BOOK_COLUMNS], height=15)
-        table.configure_layout(['checked', 'title', 'author', 'extension', 'size'],
+        table.configure_layout(['checked', 'title', 'author', 'year', 'extension', 'size'],
             saved=self.ctx.settings.table_layouts.get('basket'),
             on_change=lambda layout: self._save_table_layout('basket', layout))
         table.frame.pack(fill='both', expand=True, padx=12)

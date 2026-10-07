@@ -70,6 +70,19 @@ class SearchCache:
                     (count - self.max_entries,))
                 self._conn.commit()
 
+    def iter_books(self):
+        """遍历缓存中所有书目字典（用于回补年份等元数据）；损坏条目跳过。"""
+        with self._lock:
+            values = [row[0] for row in self._conn.execute("SELECT value FROM cache")]
+        for value in values:
+            try:
+                payload = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            for book in (payload.get("books") or []) if isinstance(payload, dict) else []:
+                if isinstance(book, dict):
+                    yield book
+
     def clear(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM cache")

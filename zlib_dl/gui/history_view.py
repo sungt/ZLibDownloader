@@ -59,7 +59,7 @@ class HistoryMixin:
         action_button(actions, text='导出历史', icon='save', command=self.export_history).pack(side='left', padx=2)
 
         self.history_table = DataTable(parent, columns=[('checked', '选择', 44),
-            ("time", "下载时间", 140), ("title", "书名", 240), ("author", "作者", 130),
+            ("time", "下载时间", 140), ("title", "书名", 240), ("author", "作者", 130), ("year", "年份", 56),
             ("extension", "格式", 60), ("size", "大小", 80), ("account", "账号", 110),
             ("path", "文件路径", 360),
         ], height=18, on_double_click=self._history_double_click)
@@ -125,7 +125,7 @@ class HistoryMixin:
             self._history_entries[iid] = entry
             tags = ("odd",) if index % 2 else ()
             self.history_table.add((
-                entry.downloaded_at, entry.title, entry.author,
+                entry.downloaded_at, entry.title, entry.author, entry.year,
                 (entry.extension or "").upper(), human_size(entry.filesize),
                 entry.account_name or entry.account_id, entry.file_path,
             ), iid=iid, tags=tags, text="书")

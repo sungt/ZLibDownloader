@@ -57,7 +57,7 @@ def export_rows(path, rows):
 
 
 def public_book(book):
-    return {key: getattr(book, key) for key in ('id', 'hash', 'title', 'author', 'language', 'extension', 'filesize', 'href')}
+    return {key: getattr(book, key) for key in ('id', 'hash', 'title', 'author', 'year', 'language', 'extension', 'filesize', 'href')}
 
 
 def safe_proxy(proxy):

@@ -49,7 +49,7 @@ class QueueMixin:
         ttk.Label(parent, textvariable=self.queue_summary, wraplength=900).pack(fill='x', pady=(0, 6))
 
         self.queue_table = DataTable(parent, columns=[('checked', '选择', 44),
-            ("status", "状态", 80), ("title", "书名", 240), ("author", "作者", 130),
+            ("status", "状态", 80), ("title", "书名", 240), ("author", "作者", 130), ("year", "年份", 56),
             ("extension", "格式", 60), ("size", "大小", 80), ("account", "当前账号", 110),
             ("progress", "进度", 70), ("speed", "速度", 90), ("downloaded", "已下载", 80),
             ("error", "错误信息", 260),

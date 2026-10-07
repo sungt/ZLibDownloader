@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 from .. import config
 from ..logs import log
-from ..models import Book, SearchPage
+from ..models import Book, SearchPage, normalize_year
 from .widgets import action_button, BOOK_COLUMNS, DataTable, book_iid, book_row
 
 _LANGUAGE_LABEL_TO_CODE = {label: code for code, label in config.LANGUAGE_LABELS.items()}
@@ -257,6 +257,7 @@ class SearchMixin:
             log.info("搜索「%s」第 %d 页没有结果", page.query, page.page)
         self.load_covers(cover_pairs, search_request_id=self._search_request_id)
         self._refresh_book_download_markers()
+        self.backfill_years_from(filtered)
         log.info("搜索：%s（第 %d 页，%d 条）", page.query, page.page, len(books))
 
     # —— 同书多版本：每行显示首选版本，格式列标出其余版本数，右键可换版本 ——
@@ -326,7 +327,7 @@ class SearchMixin:
             row_id = "v-%d" % index
             rows[row_id] = book
             table.add((book.display_extension, book.filesize_string or human_size(book.filesize), book.publisher,
-                       book.year, language_label(book), book.id), iid=row_id, tags=("odd",) if index % 2 else ())
+                       normalize_year(book.year), language_label(book), book.id), iid=row_id, tags=("odd",) if index % 2 else ())
         table.tree.selection_set("v-0")
         table.tree.focus("v-0")
         self._version_dialog = dialog

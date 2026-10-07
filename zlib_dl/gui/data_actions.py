@@ -96,7 +96,8 @@ class DataActionsMixin:
         text = tk.Text(dialog, height=6, wrap='word')
         text.pack(fill='x', padx=12)
         table = DataTable(dialog, [('checked', '选择', 52), ('isbn', 'ISBN', 120), ('result', '结果', 80), ('title', '书名', 260),
-                                   ('author', '作者', 120), ('extension', '格式', 70), ('size', '大小', 80), ('note', '说明', 200)],
+                                   ('author', '作者', 120), ('year', '年份', 56), ('extension', '格式', 70), ('size', '大小', 80),
+                                   ('note', '说明', 200)],
                           height=10, show_tree=False)
         table.set_empty_state('粘贴 ISBN 后点击“开始查找”。')
         checks = CheckSelection(table)
@@ -123,7 +124,7 @@ class DataActionsMixin:
             state.update(total=len(codes), done=0, found=0, running=True,
                          invalid=len(invalid))
             for code in codes:
-                table.add((code, '等待', '', '', '', '', ''), iid='i-' + code)
+                table.add((code, '等待', '', '', '', '', '', ''), iid='i-' + code)
             start_button.configure(state='disabled')
             stop_button.configure(state='normal')
             status.set('正在查找 0 / %d…' % len(codes) + ('（另有 %d 条无效，已跳过）' % len(invalid) if invalid else ''))
@@ -203,10 +204,12 @@ class DataActionsMixin:
         if book is not None:
             versions = item.get('versions') or [book]
             extension = book.display_extension + (' +%d' % (len(versions) - 1) if len(versions) > 1 else '')
-            values += (book.title, book.author, extension, book.filesize_string or state['human_size'](book.filesize), item.get('note', ''))
+            from ..models import normalize_year
+            values += (book.title, book.author, normalize_year(book.year), extension,
+                       book.filesize_string or state['human_size'](book.filesize), item.get('note', ''))
             mapping[iid] = book
         else:
-            values += ('', '', '', '', item.get('note', ''))
+            values += ('', '', '', '', '', item.get('note', ''))
         if table.exists(iid):
             table.set(iid, values)
             tags = {'found': ('completed',), 'guess': ('paused',), 'missing': ('cancelled',), 'error': ('failed',)}

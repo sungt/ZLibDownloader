@@ -157,6 +157,13 @@ class Book:
         )
 
 
+def normalize_year(value: Any) -> str:
+    """出版年份统一为 4 位数字；“0”、空值或无法识别时返回空字符串。"""
+    import re
+    match = re.search(r"(1[5-9]\d{2}|20\d{2})", str(value or ""))
+    return match.group(1) if match else ""
+
+
 def _pick(raw: Dict[str, Any], cls) -> Dict[str, Any]:
     """只保留 dataclass 声明的字段，忽略未来多出来的键。"""
     names = set(getattr(cls, "__dataclass_fields__", {}).keys())
@@ -436,6 +443,7 @@ class HistoryEntry:
     account_id: str = ""
     account_name: str = ""
     downloaded_at: str = ""
+    year: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

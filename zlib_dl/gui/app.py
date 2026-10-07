@@ -90,6 +90,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._after_startup.append(self.root.after(800, self._startup_refresh))
         if self.ctx.settings.auto_detect_domain:
             self._after_startup.append(self.root.after(1200, self._startup_detect_domains))
+        # 用本机已有数据为旧记录回补出版年份（不联网）
+        self._after_startup.append(self.root.after(1500, lambda: self.run_async(
+            self.ctx.backfill_years, on_done=self._after_year_backfill, name="回补出版年份", silent_error=True)))
 
     # —— 窗口 ——
 
@@ -204,6 +207,26 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             return
         title = data.get("title") or "这本书"
         self.toast("「%s」%s" % (title, data["message"]), "success" if data.get("ok") else "warning")
+
+    def backfill_years_from(self, books) -> None:
+        """搜索、最近收录结果里带年份的书，顺手为已下载记录补上缺失的年份。"""
+        from ..models import normalize_year
+        items = [(book.id, book.hash, book.year) for book in books if normalize_year(book.year)]
+        if items and not self._closing:
+            self.run_async(lambda: self.ctx.db.backfill_years(items), on_done=self._after_year_backfill,
+                           name="补全出版年份", silent_error=True)
+
+    def _after_year_backfill(self, changed) -> None:
+        if not changed or self._closing:
+            return
+        log.info("已为 %d 条书库/历史记录补上出版年份", changed)
+        page = getattr(self, "current_page", "")
+        if page == "history":
+            self.refresh_history()
+        elif page == "library":
+            self.refresh_library()
+        elif page == "home":
+            self._refresh_home_recent()
 
     def nav_width(self) -> int:
         return round((136 if self.ctx.settings.compact_nav else 184) * self._ui_scale)
@@ -485,13 +508,13 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
 
     def _configure_table_layouts(self):
         profiles = {
-            "search": (self.search_table, ["checked", "title", "author", "extension", "size", "status"]),
-            "newbooks": (self.newbooks_table, ["title", "author", "language", "extension", "size", "status"]),
-            "queue": (self.queue_table, ["status", "title", "extension", "size", "progress", "speed", "error"]),
-            "history": (self.history_table, ["time", "title", "author", "extension", "size", "account"]),
-            "home_recent": (self.home_recent_table, ["time", "title", "extension", "account"]),
-            "home_new": (self.home_new_table, ["title", "author", "language", "extension"]),
-            'library': (self.library_table, ['checked', 'status', 'title', 'extension', 'read', 'tags']),
+            "search": (self.search_table, ["checked", "title", "author", "year", "extension", "size", "status"]),
+            "newbooks": (self.newbooks_table, ["title", "author", "year", "language", "extension", "size", "status"]),
+            "queue": (self.queue_table, ["status", "title", "year", "extension", "size", "progress", "speed", "error"]),
+            "history": (self.history_table, ["time", "title", "author", "year", "extension", "size", "account"]),
+            "home_recent": (self.home_recent_table, ["time", "title", "year", "extension", "account"]),
+            "home_new": (self.home_new_table, ["title", "author", "year", "language", "extension"]),
+            'library': (self.library_table, ['checked', 'status', 'title', 'year', 'extension', 'read', 'tags']),
         }
         for key, (table, columns) in profiles.items():
             table.configure_layout(columns, saved=self.ctx.settings.table_layouts.get(key),

@@ -92,7 +92,7 @@ class BookActionsMixin:
     @staticmethod
     def _book_from_record(record):
         return Book(id=record.book_id, hash=record.book_hash, title=record.title, author=record.author,
-                    extension=record.extension, language=record.language)
+                    extension=record.extension, language=record.language, year=getattr(record, 'year', '') or '')
 
     def _install_book_actions(self):
         self._cover_previews = []

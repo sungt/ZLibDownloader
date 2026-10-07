@@ -1,0 +1,156 @@
+# -*- coding: utf-8 -*-
+"""v1.3.1 出版年份：数据库新增列与回补、各列表显示、旧布局自动补列、下载记录写入年份。"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import unittest
+from dataclasses import replace
+
+from tests.zlib import test_gui_smoke as gui_fixture
+from tests.zlib.test_queue import BOOK, ManagerTestCase
+from zlib_dl.db import SCHEMA_VERSION, DatabaseManager
+from zlib_dl.gui.widgets import BOOK_COLUMNS, DataTable
+from zlib_dl.models import Book, DownloadTask, SearchPage, TaskStatus, normalize_year
+
+
+class NormalizeYearTest(unittest.TestCase):
+    def test_values(self):
+        for raw, expected in (("2005", "2005"), (2005, "2005"), ("0", ""), ("", ""), (None, ""),
+                              ("2005年", "2005"), ("1998-03", "1998"), ("123", ""), ("9999", "")):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_year(raw), expected)
+
+
+class YearDatabaseTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path = os.path.join(self._tmp.name, "z.db")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_old_database_gets_year_columns_without_schema_bump(self):
+        db = DatabaseManager(self.path)
+        db.close()
+        conn = sqlite3.connect(self.path)
+        for table in ("downloads", "history"):
+            # 模拟 v1.3.0 的数据库：没有 year 列
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(%s)" % table) if row[1] != "year"]
+            conn.execute("CREATE TABLE tmp AS SELECT %s FROM %s" % (", ".join(columns), table))
+            conn.execute("DROP TABLE %s" % table)
+            conn.execute("ALTER TABLE tmp RENAME TO %s" % table)
+        conn.commit()
+        conn.close()
+        db = DatabaseManager(self.path)
+        try:
+            for table in ("downloads", "history"):
+                self.assertIn("year", [row[1] for row in db._conn.execute("PRAGMA table_info(%s)" % table)])
+            version = db._conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+            self.assertEqual(int(version), SCHEMA_VERSION, "只新增可空列，旧版程序仍能打开")
+        finally:
+            db.close()
+
+    def test_record_and_backfill_never_overwrite_known_year(self):
+        db = DatabaseManager(self.path)
+        try:
+            db.record_download(book_id="1", book_hash="a", extension="epub", title="甲", author="", year="2005")
+            db.record_download(book_id="2", book_hash="b", extension="pdf", title="乙", author="")
+            self.assertEqual(db.history(limit=10)[-1].year, "2005")
+            # 再次记录时年份为空，不能把已有年份清掉
+            db.record_download(book_id="1", book_hash="a", extension="epub", title="甲", author="", year="")
+            self.assertEqual(db.find_download("1", "a", "epub")["year"], "2005")
+            self.assertEqual(db.missing_year_ids(), {("2", "b")})
+            changed = db.backfill_years([("1", "a", "1999"), ("2", "b", "2010"), ("2", "b", "2011"), ("3", "c", "2001")])
+            self.assertEqual(db.find_download("1", "a", "epub")["year"], "2005", "回补只填空值")
+            self.assertEqual(db.find_download("2", "b", "pdf")["year"], "2010")
+            self.assertEqual({e.year for e in db.history(limit=10) if e.book_id == "2"}, {"2010"})
+            self.assertEqual(changed, 2)   # downloads + history 各一行
+            self.assertEqual(db.missing_year_ids(), set())
+        finally:
+            db.close()
+
+
+class YearDownloadTest(ManagerTestCase):
+    def test_completed_download_records_year(self):
+        task, _ = self.manager.add_book(replace(BOOK, year="2014"))
+        self.manager.start()
+        self._wait_status(task.id, TaskStatus.COMPLETED.value)
+        self.assertEqual(self.db.find_download(BOOK.id, BOOK.hash, "epub")["year"], "2014")
+        self.assertEqual(self.db.history(limit=5)[0].year, "2014")
+
+
+@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 tkinter 与图形显示环境")
+class YearGuiTest(unittest.TestCase):
+    setUp = gui_fixture.GuiSmokeTest.setUp
+    tearDown = gui_fixture.GuiSmokeTest.tearDown
+    _pump = gui_fixture.GuiSmokeTest._pump
+
+    def visible(self, table):
+        columns = table.tree.cget("displaycolumns")
+        return list(table.tree["columns"]) if columns in (("#all",), "#all") else list(columns)
+
+    def test_every_book_list_shows_year_by_default(self):
+        for name in ("search_table", "newbooks_table", "queue_table", "history_table", "library_table",
+                     "home_recent_table", "home_new_table"):
+            with self.subTest(table=name):
+                self.assertIn("year", self.visible(getattr(self.app, name)))
+
+    def test_rows_carry_year_values(self):
+        book = Book(id="9", hash="z", title="书", author="甲", year="2016", extension="epub")
+        self.app._show_search_results(SearchPage(books=[book, replace(book, id="8", hash="y", year="0")]))
+        self.assertEqual(self.app.search_table.tree.set("s-9-z", "year"), "2016")
+        self.assertEqual(self.app.search_table.tree.set("s-8-y", "year"), "", "“0”之类无效年份不显示")
+        task = self.ctx.downloads.prepare_task(book)
+        self.assertEqual(task.year, "2016")
+        self.ctx.downloads.queue.add(task)
+        self.app._reload_queue_table()
+        self.assertEqual(self.app.queue_table.tree.set("task-" + task.id, "year"), "2016")
+        self.ctx.db.record_download(book_id="9", book_hash="z", extension="epub", title="书", author="甲", year="2016")
+        self.app.refresh_history()
+        self._pump(0.2)
+        row = next(iter(self.app.history_table.tree.get_children()))
+        self.assertEqual(self.app.history_table.tree.set(row, "year"), "2016")
+        self.app.refresh_library()
+        self._pump(0.3)
+        row = next(iter(self.app.library_table.tree.get_children()))
+        self.assertEqual(self.app.library_table.tree.set(row, "year"), "2016")
+        self.app._refresh_home_recent()
+        row = next(iter(self.app.home_recent_table.tree.get_children()))
+        self.assertEqual(self.app.home_recent_table.tree.set(row, "year"), "2016")
+
+    def test_saved_layout_from_older_version_gets_year_once(self):
+        old = {"columns": ["checked", "title", "author", "extension", "size", "status"],
+               "manual_widths": False, "widths": {}}
+        table = DataTable(self.root, columns=[("checked", "选择", 40), *BOOK_COLUMNS])
+        table.configure_layout(["checked", "title", "author", "year", "extension", "size", "status"], saved=old)
+        self.assertEqual(self.visible(table)[:4], ["checked", "title", "author", "year"])
+        # 用户之后自己隐藏了年份：新版保存的布局带 known，不再自动加回
+        table._toggle_column("year")
+        saved = table.layout()
+        self.assertIn("year", saved["known"])
+        again = DataTable(self.root, columns=[("checked", "选择", 40), *BOOK_COLUMNS])
+        again.configure_layout(["checked", "title", "author", "year", "extension", "size", "status"], saved=saved)
+        self.assertNotIn("year", self.visible(again))
+
+    def test_backfill_from_queue_records_and_search_cache(self):
+        db = self.ctx.db
+        db.record_download(book_id="1", book_hash="a", extension="epub", title="甲", author="")
+        db.record_download(book_id="2", book_hash="b", extension="pdf", title="乙", author="")
+        task = DownloadTask(id="t1", book_id="1", book_hash="a", year="2003", status="completed")
+        db.save_task(task.to_dict())
+        if self.ctx.cache is not None:
+            self.ctx.cache.put("k", SearchPage(books=[Book(id="2", hash="b", year="2019")]).to_dict())
+            expected = 4
+        else:
+            expected = 2
+        self.assertEqual(self.ctx.backfill_years(), expected)
+        self.assertEqual(db.find_download("1", "a", "epub")["year"], "2003")
+        if self.ctx.cache is not None:
+            self.assertEqual(db.find_download("2", "b", "pdf")["year"], "2019")
+
+
+if __name__ == "__main__":
+    unittest.main()

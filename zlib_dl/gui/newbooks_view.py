@@ -194,6 +194,7 @@ class NewBooksMixin:
         self.newbooks_prev.configure(state="normal" if page.page > 1 else "disabled")
         self.newbooks_next.configure(state="normal" if page.total_pages > page.page else "disabled")
         self.load_covers(cover_pairs)
+        self.backfill_years_from(list(getattr(self._newbooks_raw_page, "books", []) or []))
         self._refresh_book_download_markers()
         self.newbooks_jump_var.set(str(page.page))
 

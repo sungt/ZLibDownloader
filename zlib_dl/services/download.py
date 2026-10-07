@@ -481,7 +481,8 @@ class DownloadManager(DownloadControlsMixin):
             book_id=task.book_id, book_hash=task.book_hash, extension=task.extension,
             title=task.title, author=task.author, language=task.language,
             filesize=task.downloaded or task.filesize, file_path=task.file_path,
-            account_id=task.account_id, account_name=task.account_name, task_id=task.id, cover=task.cover)
+            account_id=task.account_id, account_name=task.account_name, task_id=task.id, cover=task.cover,
+            year=getattr(task, "year", ""))
 
     def repair_records(self, task_ids=None):
         wanted = set(task_ids) if task_ids else None

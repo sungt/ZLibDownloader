@@ -124,9 +124,13 @@ class DatabaseManager:
             self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_history_task ON history(task_id) WHERE task_id<>''")
             library_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(downloads)")}
             for column, sql_type in (("cover", "TEXT DEFAULT ''"), ("tags", "TEXT DEFAULT ''"),
-                                     ("read_state", "TEXT DEFAULT '未读'"), ("favorite", "INTEGER DEFAULT 0")):
+                                     ("read_state", "TEXT DEFAULT '未读'"), ("favorite", "INTEGER DEFAULT 0"),
+                                     ("year", "TEXT DEFAULT ''")):
                 if column not in library_columns:
                     self._conn.execute("ALTER TABLE downloads ADD COLUMN %s %s" % (column, sql_type))
+            # 出版年份（v1.3.1）：只新增可空列，不改 schema 版本，旧版程序仍可打开同一数据库
+            if "year" not in {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}:
+                self._conn.execute("ALTER TABLE history ADD COLUMN year TEXT DEFAULT ''")
             self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                                (str(SCHEMA_VERSION),))
             self._conn.commit()
@@ -164,30 +168,75 @@ class DatabaseManager:
 
     def record_download(self, *, book_id: str, book_hash: str, extension: str, title: str, author: str,
                         language: str = "", filesize: int = 0, file_path: str = "",
-                        account_id: str = "", account_name: str = "", event: str = "download", task_id: str = "", cover: str = "") -> None:
+                        account_id: str = "", account_name: str = "", event: str = "download", task_id: str = "", cover: str = "",
+                        year: str = "") -> None:
         stamp = _now()
+        from .models import normalize_year
+        year = normalize_year(year)
         with self._lock, self._conn:
+            if not year:
+                # 本次没带年份（如旧任务）时沿用书库里已知的年份，历史记录也不留空
+                row = self._conn.execute(
+                    "SELECT year FROM downloads WHERE book_id=? AND book_hash=? AND year<>'' LIMIT 1",
+                    (str(book_id), str(book_hash))).fetchone()
+                year = row[0] if row else ""
             self._conn.execute(
                 """INSERT INTO downloads(book_id, book_hash, extension, title, author, language, filesize,
-                        file_path, account_id, account_name, downloaded_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                        file_path, account_id, account_name, downloaded_at, year)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(book_id, book_hash, extension) DO UPDATE SET
                         title=excluded.title, author=excluded.author, language=excluded.language,
                         filesize=excluded.filesize, file_path=excluded.file_path,
                         account_id=excluded.account_id, account_name=excluded.account_name,
-                        downloaded_at=excluded.downloaded_at""",
+                        downloaded_at=excluded.downloaded_at,
+                        year=CASE WHEN excluded.year<>'' THEN excluded.year ELSE downloads.year END""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
-                 language or "", int(filesize or 0), file_path or "", account_id or "", account_name or "", stamp))
+                 language or "", int(filesize or 0), file_path or "", account_id or "", account_name or "", stamp, year))
             self._conn.execute(
                 """INSERT OR IGNORE INTO history(book_id, book_hash, extension, title, author, language, filesize,
-                        file_path, account_id, account_name, downloaded_at, event, task_id)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        file_path, account_id, account_name, downloaded_at, event, task_id, year)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
                  language or "", int(filesize or 0), file_path or "", account_id or "", account_name or "",
-                 stamp, event or "download", task_id or ""))
+                 stamp, event or "download", task_id or "", year))
             if cover:
                 self._conn.execute("UPDATE downloads SET cover=? WHERE book_id=? AND book_hash=? AND lower(extension)=?",
                     (cover, str(book_id), str(book_hash), str(extension).lower().lstrip('.')))
+
+    def backfill_years(self, items) -> int:
+        """为缺少年份的书库与历史记录补年份。items: [(book_id, book_hash, year), ...]
+
+        只填空值，不覆盖已有年份；返回更新的行数。用于启动时从队列/搜索缓存回补，
+        以及搜索、最近收录结果中出现已下载书目时顺手补全。
+        """
+        from .models import normalize_year
+        rows = []
+        seen = set()
+        for book_id, book_hash, year in items:
+            year = normalize_year(year)
+            key = (str(book_id or ""), str(book_hash or ""))
+            if not year or not key[0] or key in seen:
+                continue
+            seen.add(key)
+            rows.append((year, key[0], key[1]))
+        if not rows:
+            return 0
+        changed = 0
+        with self._lock, self._conn:
+            for table in ("downloads", "history"):
+                cursor = self._conn.executemany(
+                    "UPDATE %s SET year=? WHERE book_id=? AND book_hash=? AND (year IS NULL OR year='')" % table, rows)
+                changed += max(0, cursor.rowcount)
+        return changed
+
+    def missing_year_ids(self) -> set:
+        """书库或历史中缺年份的 (book_id, book_hash)。"""
+        with self._lock:
+            found = set()
+            for table in ("downloads", "history"):
+                found.update((str(r[0]), str(r[1])) for r in self._conn.execute(
+                    "SELECT DISTINCT book_id, book_hash FROM %s WHERE year IS NULL OR year=''" % table))
+        return found
 
     def delete_download(self, book_id: str, book_hash: str = "", extension: str = "") -> None:
         with self._lock:
