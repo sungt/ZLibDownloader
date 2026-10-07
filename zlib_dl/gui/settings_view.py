@@ -33,12 +33,12 @@ class SettingsMixin:
         widget = self.setting_format_list
         selection = widget.curselection()
         if not selection:
-            messagebox.showinfo("调整格式顺序", "请先在首选格式列表中选择格式", parent=self.root)
+            self.toast("请先在首选格式列表中选择格式", 'warning')
             return
         index = selection[0]
         target = index + delta
         if target < 0 or target >= widget.size():
-            messagebox.showinfo("调整格式顺序", "该格式已经在列表%s" % ("顶部" if delta < 0 else "底部"), parent=self.root)
+            self.toast("该格式已经在列表%s" % ("顶部" if delta < 0 else "底部"), "info")
             return
         value = widget.get(index)
         widget.delete(index)
@@ -53,7 +53,7 @@ class SettingsMixin:
             return
         existing = [self.setting_format_list.get(i) for i in range(self.setting_format_list.size())]
         if value in existing:
-            messagebox.showinfo("添加格式", "%s 已在首选格式列表中" % value, parent=self.root)
+            self.toast("%s 已在首选格式列表中" % value, "info")
             return
         self.setting_format_list.insert("end", value)
         from .settings_tools import mark_dirty
@@ -62,7 +62,7 @@ class SettingsMixin:
     def _remove_format(self) -> None:
         selection = self.setting_format_list.curselection()
         if not selection:
-            messagebox.showinfo("移除格式", "请先在首选格式列表中选择格式", parent=self.root)
+            self.toast("请先在首选格式列表中选择格式", 'warning')
             return
         self.setting_format_list.delete(selection[0])
         from .settings_tools import mark_dirty
@@ -93,7 +93,7 @@ class SettingsMixin:
         self.nav_frame.configure(width=self.nav_width())
         self.update_theme_toggle()
         log.info("设置已恢复默认")
-        messagebox.showinfo("恢复默认", "已恢复默认设置。", parent=self.root)
+        self.toast("已恢复默认设置。", 'success')
 
     def _sync_settings_controls(self) -> None:
         self._syncing_settings = True
@@ -121,12 +121,12 @@ class SettingsMixin:
     def clear_search_cache(self) -> None:
         self.ctx.cache.clear()
         log.info("搜索缓存已清空")
-        messagebox.showinfo("缓存", "搜索缓存已清空。", parent=self.root)
+        self.toast("搜索缓存已清空。", 'success')
 
     def clear_cover_cache(self) -> None:
         removed = self.ctx.covers.clear()
         log.info("封面缓存已清空（%d 个文件）", removed)
-        messagebox.showinfo("缓存", "已清除 %d 个封面缓存文件。" % removed, parent=self.root)
+        self.toast("已清除 %d 个封面缓存文件。" % removed, "success")
 
     # —— 域名检测对话框 ——
 

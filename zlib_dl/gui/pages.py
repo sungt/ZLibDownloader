@@ -1,0 +1,34 @@
+# -*- coding: utf-8 -*-
+"""页面注册表：导航文字、图标、分组和构建方法集中在一处。
+
+新增页面只需在 PAGES 里加一行，并在对应 Mixin 中实现 builder 方法（以及可选的 _on_show_<key>）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PageSpec:
+    key: str
+    label: str
+    icon: str
+    builder: str          # 主窗口上的构建方法名，签名 builder(parent_frame)
+    section: str = ""     # 非空时，在该页导航按钮前显示分组标题
+
+
+PAGES = (
+    PageSpec("home", "首页", "home", "_build_home_page", section="浏览"),
+    PageSpec("search", "搜索", "search", "_build_search_page"),
+    PageSpec("newbooks", "最近收录", "book", "_build_newbooks_page"),
+    PageSpec("queue", "下载队列", "queue", "_build_queue_page", section="下载"),
+    PageSpec("history", "下载历史", "history", "_build_history_page"),
+    PageSpec("library", "本地书库", "book", "_build_library_page"),
+    PageSpec("accounts", "账户管理", "user", "_build_accounts_page", section="管理"),
+    PageSpec("settings", "设置", "settings", "_build_settings_page"),
+    PageSpec("logs", "日志", "file", "_build_logs_page"),
+    PageSpec("about", "帮助与关于", "book", "_build_about_page"),
+)
+
+# 兼容旧代码：[(key, label), ...]
+NAV_ITEMS = [(page.key, page.label) for page in PAGES]

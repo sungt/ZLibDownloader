@@ -386,6 +386,7 @@ class FeedbackQueueTest(queue_fixture.ManagerTestCase):
         self.assertTrue(path.exists())
 
 
+@unittest.skipUnless(os.name == "nt", "资源管理器定位依赖 Windows Shell API")
 class ShellRevealTest(unittest.TestCase):
     def run_shell(self, *, initialized=0, parse_result=0, open_result=0):
         shell, ole = mock.Mock(), mock.Mock()

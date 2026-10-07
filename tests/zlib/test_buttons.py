@@ -142,6 +142,10 @@ class ButtonAuditTest(unittest.TestCase):
                 if button in (self.app.search_cancel_button, self.app.search_retry_button) and not button.winfo_manager():
                     self.assertFalse(button.winfo_ismapped(), label)  # 仅在搜索等待期间显示。
                     continue
+                contextual = (getattr(self.app, 'search_selected_actions', None), getattr(self.app, 'search_format_tools', None))
+                if button.master in contextual and not button.master.winfo_manager():
+                    self.assertFalse(button.winfo_ismapped(), label)  # 操作条按勾选状态切换，下方另行验证。
+                    continue
                 ancestor = button.master
                 while ancestor and ancestor.winfo_class() != "Canvas":
                     ancestor = getattr(ancestor, "master", None)
@@ -155,6 +159,17 @@ class ButtonAuditTest(unittest.TestCase):
                 self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom, label)
             for key, nav in self.app._nav_buttons.items():
                 self.assertEqual(str(nav.cget("style")), "NavActive.TButton" if key == name else "Nav.TButton")
+        # 搜索页操作条两种状态都要放得下：未勾选显示按格式全选，勾选后显示下载操作
+        self.app.show_page("search")
+        page = self.app._pages["search"]
+        for active, group in ((False, self.app.search_format_tools), (True, self.app.search_selected_actions)):
+            self.app._show_search_action_bar(1 if active else 0)
+            self._pump(.05)
+            right = page.winfo_rootx() + page.winfo_width()
+            for button in self.buttons(group):
+                self.assertTrue(button.winfo_ismapped(), button.cget("text"))
+                self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), right, button.cget("text"))
+        self.app._show_search_action_bar(0)
         for page, label, expected in (("search", "立即下载", "Primary.TButton"),
                                       ("settings", "保存设置", "Primary.TButton")):
             button = next(b for b in self.buttons(self.app._pages[page]) if str(b.cget("text")).startswith(label))

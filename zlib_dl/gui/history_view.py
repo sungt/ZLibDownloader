@@ -64,6 +64,7 @@ class HistoryMixin:
             ("path", "文件路径", 360),
         ], height=18, on_double_click=self._history_double_click)
         self.history_table.frame.pack(fill="both", expand=True)
+        self.history_table.set_empty_state("没有符合条件的下载记录。\n每次下载完成都会记在这里。")
         self.history_status_var = tk.StringVar(master=self.root, value="")
         ttk.Label(parent, textvariable=self.history_status_var, style="Muted.TLabel").pack(
             side="bottom", before=self.history_table.frame, fill="x", pady=(6, 0))
@@ -169,14 +170,14 @@ class HistoryMixin:
     def _history_open_file(self) -> None:
         entries = self._selected_history()
         if not entries:
-            messagebox.showinfo("打开文件", "请先选择记录", parent=self.root)
+            self.toast("请先选择记录", 'warning')
             return
         self.open_path(entries[0].file_path)
 
     def _history_open_dir(self) -> None:
         entries = self._selected_history()
         if not entries:
-            messagebox.showinfo("打开目录", "请先选择记录", parent=self.root)
+            self.toast("请先选择记录", 'warning')
             return
         path = os.path.dirname(entries[0].file_path) if entries[0].file_path else self.ctx.settings.download_dir
         self.open_directory(path)
@@ -184,7 +185,7 @@ class HistoryMixin:
     def _history_redownload(self) -> None:
         entries = self._selected_history()
         if not entries:
-            messagebox.showinfo("重新下载", "请先选择记录", parent=self.root)
+            self.toast("请先选择记录", 'warning')
             return
         books = []
         for entry in entries:
@@ -204,7 +205,7 @@ class HistoryMixin:
     def _history_delete(self) -> None:
         entries = self._selected_history()
         if not entries:
-            messagebox.showinfo("删除记录", "请先选择记录", parent=self.root)
+            self.toast("请先选择记录", 'warning')
             return
         if not messagebox.askyesno("删除记录", "确定删除选中的 %d 条历史记录吗？\n（只删除记录，不删除文件）" % len(entries),
                                    parent=self.root):

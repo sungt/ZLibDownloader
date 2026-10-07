@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 import threading
 
 from .. import config
@@ -126,6 +126,43 @@ class SearchService:
         return page
 
     # —— 排序（本地）——
+
+    @staticmethod
+    def group_versions(books: List[Book], preference: Optional[List[str]] = None) -> List[List[Book]]:
+        """把同一本书（书名 + 作者相同）的不同文件归为一组，保持首次出现的顺序。
+
+        每组第一个是代表版本：按格式偏好（默认 EPUB 优先）挑选，同格式时保留网站排序靠前者。
+        括号内容（如“修订版”）保留在比较键中，不同版次不会被合并。
+        """
+        import unicodedata
+        order = [str(ext).lower() for ext in (preference or ["EPUB"]) if str(ext).strip()]
+        if "epub" not in order:
+            order.insert(0, "epub")
+
+        def norm(text):
+            text = unicodedata.normalize("NFKC", str(text or "")).lower()
+            return "".join(ch for ch in text if ch.isalnum() or ch in "()（）[]【】")
+
+        groups: Dict[tuple, List[Book]] = {}
+        sequence = []
+        for book in books:
+            title = norm(book.title)
+            key = (title, norm(book.author)) if title else ("#id", book.id, book.hash)
+            if key not in groups:
+                groups[key] = []
+                sequence.append(key)
+            groups[key].append(book)
+
+        def rank(book):
+            extension = (book.extension or "").strip().lstrip(".").lower()
+            return order.index(extension) if extension in order else len(order)
+
+        result = []
+        for key in sequence:
+            versions = groups[key]
+            best = min(range(len(versions)), key=lambda i: (rank(versions[i]), i))
+            result.append([versions[best]] + versions[:best] + versions[best + 1:])
+        return result
 
     @staticmethod
     def sort_books(books: List[Book], sort_key: str, *, reverse: Optional[bool] = None, secondary: str = "title") -> List[Book]:

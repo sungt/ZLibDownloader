@@ -39,12 +39,17 @@ class SearchMixin:
         self.search_force_var = tk.BooleanVar(master=self.root, value=False)
         self.search_force_check = ttk.Checkbutton(toolbar, text="强制刷新", variable=self.search_force_var)
         self.search_force_check.pack(side="left", padx=4)
+        self.search_group_var = tk.BooleanVar(master=self.root, value=self.ctx.settings.search_group_versions)
+        ttk.Checkbutton(toolbar, text="合并同书版本", variable=self.search_group_var,
+                        command=self._toggle_search_grouping).pack(side="left", padx=4)
+        self._search_groups = {}
+        self._last_search_page = None
         self.build_advanced_search(parent)
         filters = self.search_filters_frame = ttk.Frame(parent)
         filters.pack(fill="x", pady=(4, 8))
         ttk.Label(filters, text="语言：").pack(side="left")
         self.search_language_var = tk.StringVar(master=self.root, value=config.LANGUAGE_LABELS[config.LANGUAGE_ALL])
-        combo = ttk.Combobox(filters, textvariable=self.search_language_var, width=10, state="readonly",
+        combo = ttk.Combobox(filters, textvariable=self.search_language_var, width=8, state="readonly",
             values=list(config.LANGUAGE_LABELS.values()))
         combo.pack(side="left")
         combo.bind("<<ComboboxSelected>>", self._on_search_language_changed)
@@ -64,37 +69,48 @@ class SearchMixin:
         secondary.bind('<<ComboboxSelected>>', lambda e: self._apply_search_sort())
         ttk.Label(filters, text="服务器：").pack(side="left", padx=(8, 0))
         self.search_server_order_var = tk.StringVar(master=self.root, value='相关性')
-        order = ttk.Combobox(filters, textvariable=self.search_server_order_var, values=['相关性', '最新收录'], width=8, state='readonly')
+        order = ttk.Combobox(filters, textvariable=self.search_server_order_var, values=['相关性', '最新收录'], width=7, state='readonly')
         order.pack(side='left')
         order.bind('<<ComboboxSelected>>', lambda e: self.do_search(1))
         action_button(filters, text="显示列", command=lambda: self.search_table.show_columns_menu()).pack(side="right")
-        selection = ttk.Frame(parent)
-        selection.pack(fill="x", pady=(0, 8))
+        # 下载模式与筛选条件放在同一行，属于“这一批怎么下”的设置
+        self.search_download_mode_var = tk.StringVar(master=self.root, value=config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
+        ttk.Combobox(filters, textvariable=self.search_download_mode_var, values=list(config.DOWNLOAD_MODES.values()),
+                     width=15, state='readonly').pack(side='right', padx=(0, 10))
+        ttk.Label(filters, text="下载模式：").pack(side="right")
+
+        # 操作条：未勾选时只有选择工具和提示；勾选后变为浅黛青底并出现下载操作
+        bar = self.search_action_bar = ttk.Frame(parent, style="Bar.TFrame", padding=(10, 6))
+        bar.pack(fill="x", pady=(0, 8))
         self.search_all_var = tk.IntVar(master=self.root, value=0)
-        self.search_all_check = ttk.Checkbutton(selection, text="全选本页", variable=self.search_all_var, command=self._toggle_all_search_books)
-        self.search_all_check.pack(side="left", padx=(0, 6))
-        self.search_clear_button = action_button(selection, text="取消选择", command=self.clear_search_selection)
-        self.search_clear_button.pack(side="left", padx=2)
-        action_button(selection, text="全选 PDF", icon="file", command=lambda: self.select_search_format("pdf")).pack(side="left", padx=2)
-        action_button(selection, text="全选 EPUB", icon="book", command=lambda: self.select_search_format("epub")).pack(side="left", padx=2)
+        self.search_all_check = ttk.Checkbutton(bar, text="全选本页", variable=self.search_all_var,
+                                                command=self._toggle_all_search_books, style="Bar.TCheckbutton")
+        self.search_all_check.pack(side="left", padx=(0, 10))
         self.search_selection_var = tk.StringVar(master=self.root, value="已选 0 本")
-        ttk.Label(selection, textvariable=self.search_selection_var, style="Info.TLabel").pack(side="left", padx=8)
+        self.search_selection_label = ttk.Label(bar, textvariable=self.search_selection_var, style="BarCount.TLabel")
+        self.search_selection_label.pack(side="left", padx=(0, 12))
+        self.search_selected_actions = ttk.Frame(bar, style="BarInner.TFrame")
+        self.search_download_button = action_button(self.search_selected_actions, text="立即下载 0 本", icon='download',
+                                                    role='primary', command=self.download_selected_books)
+        self.search_download_button.pack(side="left", padx=(0, 4))
+        self.search_plan_button = action_button(self.search_selected_actions, text="加入待开始队列", icon='queue', role='accent',
+                                                command=lambda: self.download_selected_books(start_only=False))
+        self.search_plan_button.pack(side="left", padx=4)
+        self.search_clear_button = action_button(self.search_selected_actions, text="取消选择", command=self.clear_search_selection)
+        self.search_clear_button.pack(side="left", padx=4)
+        self.search_format_tools = ttk.Frame(bar, style="BarInner.TFrame")
+        action_button(self.search_format_tools, text="全选 PDF", icon="file", command=lambda: self.select_search_format("pdf")).pack(side="left", padx=(0, 4))
+        action_button(self.search_format_tools, text="全选 EPUB", icon="book", command=lambda: self.select_search_format("epub")).pack(side="left", padx=4)
+        self.search_idle_hint = ttk.Label(bar, text="勾选后可下载 · 空格勾选当前行", style="BarHint.TLabel")
         self._book_basket = {}
         self.basket_count_var = tk.StringVar(master=self.root, value='跨页清单 0 本')
-        action_button(selection, textvariable=self.basket_count_var, icon='queue', command=self.show_book_basket).pack(side='right')
-        actions = ttk.Frame(parent)
-        actions.pack(fill="x", pady=(0, 8))
-        self.search_download_button = action_button(actions, text="立即下载 0 本", icon='download', role='primary', command=self.download_selected_books)
-        self.search_download_button.pack(side="left", padx=2)
-        self.search_plan_button = action_button(actions, text="加入待开始队列", icon='queue', role='accent', command=lambda: self.download_selected_books(start_only=False))
-        self.search_plan_button.pack(side="left", padx=2)
-        self.search_more_button = action_button(actions, text='更多操作', icon='settings', command=self.search_more_menu)
-        self.search_more_button.pack(side='left', padx=2)
-        ttk.Label(actions, text="下载模式：").pack(side="left", padx=(10, 0))
-        self.search_download_mode_var = tk.StringVar(master=self.root, value=config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
-        ttk.Combobox(actions, textvariable=self.search_download_mode_var, values=list(config.DOWNLOAD_MODES.values()), width=18, state='readonly').pack(side='left')
+        action_button(bar, textvariable=self.basket_count_var, icon='queue', command=self.show_book_basket).pack(side='right')
+        self.search_more_button = action_button(bar, text='更多操作', icon='settings', command=self.search_more_menu)
+        self.search_more_button.pack(side='right', padx=4)
+
         self.search_table = DataTable(parent, columns=[('checked', '选择', 44), *BOOK_COLUMNS], height=17, on_double_click=self._search_double_click)
         self.search_table.frame.pack(fill="both", expand=True)
+        self.search_table.set_empty_state("输入书名、作者或 ISBN，按回车开始搜索。\nCtrl+F 可随时回到搜索框。")
         self._search_page = 1
         self._search_request_id = 0
         self._search_pending_id = None
@@ -197,7 +213,15 @@ class SearchMixin:
             self.do_search(1)
 
     def _show_search_results(self, page: SearchPage) -> None:
-        books = self.filter_page_size(list(page.books), self._search_size_bounds)
+        self._last_search_page = page
+        filtered = self.filter_page_size(list(page.books), self._search_size_bounds)
+        if self.search_group_var.get():
+            preference = ["EPUB"] + list(self.ctx.settings.format_preference or [])
+            groups = self.ctx.search.group_versions(filtered, preference)
+        else:
+            groups = [[book] for book in filtered]
+        books = [group[0] for group in groups]
+        self._search_groups = {book_iid("s", group[0]): group for group in groups if len(group) > 1}
         self._search_original_books = books
         self._search_page = page.page
         self._search_total_pages = page.total_pages
@@ -210,7 +234,7 @@ class SearchMixin:
         for index, book in enumerate(books):
             iid = book_iid("s", book)
             self._search_books[iid] = book
-            row = book_row(book)
+            row = self._search_row(iid, book)
             tags = (("odd",) if index % 2 else ())
             self.search_table.add(("☐", *row), iid=iid, tags=tags, text="书")
             cover_pairs.append((book.cover, iid))
@@ -224,14 +248,100 @@ class SearchMixin:
         elif language == config.LANGUAGE_OTHER:
             total_hint = "全部语言共 %s 条 / %s 页（本页筛选其他语言）" % (page.total_items or "?", page.total_pages or "?")
         self.search_status_var.set("找到 %d 本 %s%s，当前第 %d 页" % (len(books), total_hint, cache_hint, page.page))
-        if len(books) != len(page.books):
-            self.search_status_var.set(self.search_status_var.get() + '（本页大小筛选：%d / %d）' % (len(books), len(page.books)))
+        if len(filtered) != len(page.books):
+            self.search_status_var.set(self.search_status_var.get() + '（本页大小筛选：%d / %d）' % (len(filtered), len(page.books)))
+        if len(books) != len(filtered):
+            self.search_status_var.set(self.search_status_var.get() + '（%d 个文件合并为 %d 本）' % (len(filtered), len(books)))
         if not books:
             self.search_status_var.set('暂无符合条件的结果；可清除高级条件、调整语言或更换关键词')
             log.info("搜索「%s」第 %d 页没有结果", page.query, page.page)
         self.load_covers(cover_pairs, search_request_id=self._search_request_id)
         self._refresh_book_download_markers()
         log.info("搜索：%s（第 %d 页，%d 条）", page.query, page.page, len(books))
+
+    # —— 同书多版本：每行显示首选版本，格式列标出其余版本数，右键可换版本 ——
+
+    def _search_row(self, iid, book):
+        row = list(book_row(book))
+        group = self._search_groups.get(iid)
+        if group and len(group) > 1:
+            row[5] = "%s +%d" % (row[5], len(group) - 1)
+        return row
+
+    def _toggle_search_grouping(self) -> None:
+        try:
+            self.ctx.settings = self.ctx.config_manager.update(search_group_versions=bool(self.search_group_var.get()))
+        except OSError as exc:
+            log.warning("保存“合并同书版本”失败：%s", exc)
+        if self._last_search_page is not None:
+            self._show_search_results(self._last_search_page)
+
+    def choose_search_version(self, iid: str, book) -> None:
+        """把某一行换成同组的另一个版本：删除旧行、在原位置插入新行，保持“行 ID = 书目 ID”。"""
+        group = self._search_groups.get(iid)
+        tree = self.search_table.tree
+        if not group or book not in group or not tree.exists(iid):
+            return
+        if book is group[0]:
+            return
+        index = tree.index(iid)
+        was_selected = iid in tree.selection()
+        old = group[0]
+        tree.delete(iid)
+        self._search_books.pop(iid, None)
+        self._search_groups.pop(iid, None)
+        new_group = [book] + [item for item in group if item is not book]
+        new_iid = book_iid("s", book)
+        self._search_groups[new_iid] = new_group
+        self._search_books[new_iid] = book
+        self._search_original_books = [book if item is old else item for item in self._search_original_books]
+        self.search_table.add(("☐", *self._search_row(new_iid, book)), iid=new_iid, text="书")
+        tree.move(new_iid, "", index)
+        if was_selected:
+            tree.selection_add(new_iid)
+        tree.focus(new_iid)
+        self._apply_search_sort()
+        self._sync_search_selection()
+        self.load_covers([(book.cover, new_iid)], search_request_id=self._search_request_id)
+        self._refresh_book_download_markers()
+
+    def show_version_picker(self, iid: str) -> None:
+        group = self._search_groups.get(iid)
+        if not group:
+            return
+        from ..netutil import human_size
+        from .widgets import DataTable, language_label
+        dialog = tk.Toplevel(self.root)
+        dialog.title("选择版本")
+        dialog.transient(self.root)
+        dialog.geometry("820x360")
+        ttk.Label(dialog, text="「%s」共有 %d 个文件。选择后，这一行改为下载所选版本。" % (group[0].title, len(group)),
+                  padding=(16, 14, 16, 8), wraplength=780).pack(anchor="w")
+        table = DataTable(dialog, columns=[("extension", "格式", 70), ("size", "大小", 90), ("publisher", "出版社", 200),
+                                           ("year", "年份", 60), ("language", "语言", 100), ("book_id", "Book ID", 100)],
+                          height=8, show_tree=False)
+        table.frame.pack(fill="both", expand=True, padx=16)
+        rows = {}
+        for index, book in enumerate(group):
+            row_id = "v-%d" % index
+            rows[row_id] = book
+            table.add((book.display_extension, book.filesize_string or human_size(book.filesize), book.publisher,
+                       book.year, language_label(book), book.id), iid=row_id, tags=("odd",) if index % 2 else ())
+        table.tree.selection_set("v-0")
+        table.tree.focus("v-0")
+        self._version_dialog = dialog
+
+        def apply(event=None):
+            chosen = table.selected()
+            if chosen:
+                self.choose_search_version(iid, rows[chosen[0]])
+            dialog.destroy()
+        table.tree.bind("<Double-1>", apply)
+        controls = ttk.Frame(dialog, padding=16)
+        controls.pack(fill="x")
+        action_button(controls, text="使用所选版本", icon="check", role="primary", command=apply).pack(side="right")
+        action_button(controls, text="取消", command=dialog.destroy).pack(side="right", padx=8)
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
 
     # —— 当前页排序：移动现有行，保留选中项与封面 ——
 
@@ -306,6 +416,28 @@ class SearchMixin:
             self.search_download_button.configure(text='立即下载 %d 本' % count, state='normal' if count else 'disabled')
             self.search_plan_button.configure(state='normal' if count else 'disabled')
             self.search_clear_button.configure(text='取消选择 %d 本' % count, state='normal' if count else 'disabled')
+            self._show_search_action_bar(count)
+
+    def _show_search_action_bar(self, count: int) -> None:
+        active = count > 0
+        if getattr(self, '_search_bar_active', None) == active:
+            return
+        self._search_bar_active = active
+        prefix = "BarActive" if active else "Bar"
+        self.search_action_bar.configure(style=prefix + ".TFrame")
+        self.search_selected_actions.configure(style=prefix + "Inner.TFrame")
+        self.search_all_check.configure(style=prefix + ".TCheckbutton")
+        self.search_selection_label.configure(style=prefix + "Count.TLabel")
+        self.search_format_tools.configure(style=prefix + "Inner.TFrame")
+        if active:
+            # 勾选后，按格式全选移入“更多操作”，把位置让给下载操作
+            self.search_idle_hint.pack_forget()
+            self.search_format_tools.pack_forget()
+            self.search_selected_actions.pack(side="left", after=self.search_selection_label)
+        else:
+            self.search_selected_actions.pack_forget()
+            self.search_format_tools.pack(side="left", after=self.search_selection_label)
+            self.search_idle_hint.pack(side="left", after=self.search_format_tools, padx=(8, 0))
 
     def _toggle_search_book(self, iid: str) -> None:
         tree = self.search_table.tree
@@ -347,7 +479,7 @@ class SearchMixin:
     def download_selected_books(self, *, start_only: bool = True) -> None:
         books = self._selected_search_books()
         if not books:
-            messagebox.showinfo("下载", "请先勾选要下载的图书，可使用“全选本页”批量选择。", parent=self.root)
+            self.toast("请先勾选要下载的图书，可使用“全选本页”批量选择。", 'warning')
             return
         added = self.add_books_to_queue(books, source="search", planned=not start_only)
         if added and start_only:
@@ -356,7 +488,7 @@ class SearchMixin:
     def copy_book_field(self, field: str) -> None:
         books = self._selected_search_books()
         if not books:
-            messagebox.showinfo("复制", "请先选择图书", parent=self.root)
+            self.toast("请先选择图书", 'warning')
             return
         text = "\n".join(getattr(book, field, "") for book in books)
         self.root.clipboard_clear()
@@ -366,14 +498,14 @@ class SearchMixin:
     def open_selected_detail(self) -> None:
         books = self._selected_search_books()
         if not books:
-            messagebox.showinfo("详情", "请先选择一本图书", parent=self.root)
+            self.toast("请先选择一本图书", 'warning')
             return
         self.show_book_detail_dialog(books[0])
 
     def open_selected_page(self) -> None:
         books = self._selected_search_books()
         if not books:
-            messagebox.showinfo("打开网页", "请先选择图书", parent=self.root)
+            self.toast("请先选择图书", 'warning')
             return
         self.open_book_page(books[0])
 

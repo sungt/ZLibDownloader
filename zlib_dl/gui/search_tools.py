@@ -84,8 +84,13 @@ class SearchToolsMixin:
             ('常用搜索 / 作者', self.show_search_presets, True),
             ('离线查看当前条件', lambda: self.do_search(1, offline=True), True),
             ('导入书目链接', self.import_book_links, True),
+            ('按 ISBN 批量查找', self.import_isbn_list, True),
         ):
             menu.add_command(label=text, command=callback, state='normal' if enabled else 'disabled')
+        rows = bool(self.search_table.tree.get_children())
+        menu.add_separator()
+        menu.add_command(label='全选本页 PDF', command=lambda: self.select_search_format('pdf'), state='normal' if rows else 'disabled')
+        menu.add_command(label='全选本页 EPUB', command=lambda: self.select_search_format('epub'), state='normal' if rows else 'disabled')
         self.search_more = menu
         menu.post(self.search_more_button.winfo_rootx(), self.search_more_button.winfo_rooty() + self.search_more_button.winfo_height())
 

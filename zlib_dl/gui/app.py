@@ -15,7 +15,6 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -41,24 +40,9 @@ from .settings_view import SettingsMixin
 from .widgets import action_button, set_button_role, DataTable, setup_theme, show_busy
 from .theme import brand_mark, current_mode, THEME_LABELS
 
-try:
-    from PIL import Image, ImageTk
-    HAVE_PIL = True
-except Exception:  # 没有 Pillow 也不影响主要功能，只是不显示封面
-    HAVE_PIL = False
-
-NAV_ITEMS = [
-    ("home", "首页"),
-    ("search", "搜索"),
-    ("newbooks", "最近收录"),
-    ("queue", "下载队列"),
-    ("history", "下载历史"),
-    ("library", "本地书库"),
-    ("accounts", "账户管理"),
-    ("settings", "设置"),
-    ("logs", "日志"),
-    ('about', '帮助与关于'),
-]
+from .covers import CoverLoader, HAVE_PIL
+from .pages import NAV_ITEMS, PAGES
+from .statusbar import StatusBar
 
 
 class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
@@ -69,11 +53,13 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.tk = tk
         self.ttk = ttk
         self.queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
-        self._cover_refs: Dict[str, Any] = {}
-        self._cover_paths: Dict[str, str] = {}
-        self._cover_expected = {}
-        self._cover_futures = {}
-        self._cover_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='zlib-cover')
+        self.covers = CoverLoader(self)
+        # 兼容旧属性：与组件共用同一批对象
+        self._cover_refs = self.covers.refs
+        self._cover_paths = self.covers.paths
+        self._cover_expected = self.covers.expected
+        self._cover_futures = self.covers.futures
+        self._cover_executor = self.covers.executor
         self._task_rows: Dict[str, str] = {}
         self._pages: Dict[str, ttk.Frame] = {}
         self._nav_buttons: Dict[str, ttk.Button] = {}
@@ -120,10 +106,47 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         height = min(round(820 * factor), available_height)
         self.root.geometry("%dx%d" % (width, height))
         self.root.minsize(minimum_width, minimum_height)
+        self._restore_window_state(minimum_width, minimum_height)
         try:
             self.root.iconbitmap(default="")
         except Exception:
             pass
+
+    # —— 窗口位置记忆 ——
+
+    def _restore_window_state(self, minimum_width: int, minimum_height: int) -> None:
+        """恢复上次的窗口尺寸与位置；屏幕变小或换了显示器时退回默认居中尺寸。"""
+        import re
+        settings = self.ctx.settings
+        match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", settings.window_geometry or "")
+        if match:
+            width, height, x, y = (int(match.group(1)), int(match.group(2)),
+                                   int(match.group(3).replace("+-", "-")), int(match.group(4).replace("+-", "-")))
+            screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            width, height = min(max(width, minimum_width), screen_w), min(max(height, minimum_height), screen_h)
+            # 标题栏至少要有一部分留在屏幕内，否则窗口会“消失”在已拔掉的显示器上
+            if -width + 120 <= x <= screen_w - 120 and 0 <= y <= screen_h - 60:
+                self.root.geometry("%dx%d%+d%+d" % (width, height, x, y))
+            else:
+                self.root.geometry("%dx%d" % (width, height))
+        if settings.window_zoomed:
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:  # 部分平台不支持 zoomed
+                pass
+
+    def _save_window_state(self) -> None:
+        try:
+            state = self.root.state()
+            if state == "iconic" or not self.root.winfo_exists():
+                return
+            zoomed = state == "zoomed"
+            changes = {"window_zoomed": zoomed}
+            if not zoomed:
+                changes["window_geometry"] = self.root.geometry()
+            self.ctx.settings = self.ctx.config_manager.update(**changes)
+        except Exception as exc:  # noqa: BLE001 - 位置记忆失败不影响退出
+            log.debug("保存窗口位置失败：%s", exc)
 
     def _build_layout(self) -> None:
         outer = ttk.Frame(self.root)
@@ -149,49 +172,38 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.theme_toggle.pack(side='bottom', fill='x', pady=(4, 0))
         self.update_theme_toggle()
         ttk.Frame(nav, style="SidebarLine.TFrame", height=1).pack(side='bottom', fill="x", padx=8, pady=(8, 4))
-        nav_icons = {"home": "home", "search": "search", "newbooks": "book", "queue": "queue",
-                     "history": "history", "library": 'book', "accounts": "user", "settings": "settings", "logs": "file", 'about': 'book'}
-        sections = {"home": "浏览", "queue": "下载", "accounts": "管理"}
-        for key, label in NAV_ITEMS:
-            if key in sections and not compact:
-                ttk.Label(nav, text=sections[key], style="SidebarSection.TLabel").pack(
-                    anchor="w", padx=14, pady=((0 if key == "home" else 10), 3))
-            button = action_button(nav, text=label, role="nav", icon=nav_icons[key], command=lambda k=key: self.show_page(k))
+        for index, page in enumerate(PAGES):
+            if page.section and not compact:
+                ttk.Label(nav, text=page.section, style="SidebarSection.TLabel").pack(
+                    anchor="w", padx=14, pady=((0 if index == 0 else 10), 3))
+            button = action_button(nav, text=page.label, role="nav", icon=page.icon,
+                                   command=lambda k=page.key: self.show_page(k))
             button.pack(fill="x", pady=1)
-            self._nav_buttons[key] = button
+            self._nav_buttons[page.key] = button
+        from .widgets import Toast
+        self._toast = Toast(self.root)
 
         # 主体
         body = ttk.Frame(outer)
         body.pack(side="left", fill="both", expand=True)
         self.page_container = ttk.Frame(body)
 
-        # 状态栏：顶部一条细线，账户/额度加粗，其余为说明色
-        status_wrap = ttk.Frame(body, style="Status.TFrame")
-        status_wrap.pack(side="bottom", fill="x")
-        ttk.Frame(status_wrap, style="StatusLine.TFrame", height=1).pack(fill="x")
-        status = ttk.Frame(status_wrap, padding=(22, 7, 22, 8), style="Status.TFrame")
-        status.pack(fill="x")
+        # 状态栏与侧栏角标（独立组件，见 statusbar.py）
+        self.statusbar = StatusBar(self, body, scale=self._ui_scale)
+        self.statusbar.frame.pack(side="bottom", fill="x")
+        self.statusbar.attach_badge(nav, self._nav_buttons["queue"])
+        self.status_vars = self.statusbar.vars
         self.page_container.pack(fill="both", expand=True, padx=22, pady=(18, 12))
-        self.status_vars = {
-            "accounts": tk.StringVar(master=self.root, value="当前可用账户：-/ -"),
-            "remaining": tk.StringVar(master=self.root, value="今日剩余可下载：-"),
-            "queue": tk.StringVar(master=self.root, value="下载队列：0"),
-            "downloading": tk.StringVar(master=self.root, value="正在下载：0"),
-            "completed": tk.StringVar(master=self.root, value="已完成：0"),
-            "failed": tk.StringVar(master=self.root, value="失败：0"),
-            "domain": tk.StringVar(master=self.root, value="当前 API 域名：-"),
-            "network": tk.StringVar(master=self.root, value="网络状态：-"),
-        }
-        order = ["accounts", "remaining", "queue", "downloading", "completed", "failed"]
-        for index, key in enumerate(order):
-            ttk.Label(status, textvariable=self.status_vars[key],
-                      style="StatusStrong.TLabel" if key in ("accounts", "remaining") else "Status.TLabel").grid(
-                row=0, column=index, padx=(0, 18), sticky="w")
-        ttk.Label(status, textvariable=self.status_vars["domain"], style="Status.TLabel").grid(
-            row=1, column=0, columnspan=4, sticky="w", pady=(3, 0))
-        ttk.Label(status, textvariable=self.status_vars["network"], style="Status.TLabel").grid(
-            row=1, column=4, columnspan=2, sticky="w", pady=(3, 0))
-        status.columnconfigure(len(order), weight=1)
+
+    def toast(self, message: str, kind: str = "info") -> None:
+        """不打断操作的浮动提示；需要阅读细节或做决定时仍使用对话框。"""
+        self._toast.show(message, kind)
+
+    def _post_action_done(self, data) -> None:
+        if not data or not data.get("message"):
+            return
+        title = data.get("title") or "这本书"
+        self.toast("「%s」%s" % (title, data["message"]), "success" if data.get("ok") else "warning")
 
     def nav_width(self) -> int:
         return round((136 if self.ctx.settings.compact_nav else 184) * self._ui_scale)
@@ -226,22 +238,10 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         log.info('配色主题：%s', THEME_LABELS[target])
 
     def _build_all_pages(self) -> None:
-        builders = {
-            "home": self._build_home_page,
-            "search": self._build_search_page,
-            "newbooks": self._build_newbooks_page,
-            "queue": self._build_queue_page,
-            "history": self._build_history_page,
-            "library": self._build_library_page,
-            "accounts": self._build_accounts_page,
-            "settings": self._build_settings_page,
-            "logs": self._build_logs_page,
-            'about': self._build_about_page,
-        }
-        for key, builder in builders.items():
+        for page in PAGES:
             frame = ttk.Frame(self.page_container)
-            builder(frame)
-            self._pages[key] = frame
+            getattr(self, page.builder)(frame)
+            self._pages[page.key] = frame
 
     def show_page(self, key: str) -> None:
         if (getattr(self, 'current_page', '') == 'settings' and key != 'settings'
@@ -402,15 +402,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             stats = self.ctx.stats()
             if hasattr(self, 'instance_lock'):
                 self.instance_lock.poll_activation(self.root)
-            self.status_vars["accounts"].set("当前可用账户：%d/%d" % (stats["accounts_usable"], stats["accounts_total"]))
-            remaining = stats["remaining"]
-            self.status_vars["remaining"].set("今日剩余可下载：%s" % (remaining if remaining is not None and remaining >= 0 else "未知"))
-            self.status_vars["queue"].set("下载队列：%d" % stats["queue_total"])
-            self.status_vars["downloading"].set("正在下载：%d" % stats["downloading"])
-            self.status_vars["completed"].set("已完成：%d" % stats["completed"])
-            self.status_vars["failed"].set("失败：%d" % stats["failed"])
-            self.status_vars["domain"].set("当前 API 域名：%s" % (stats["domain"] or "-"))
-            self.status_vars["network"].set("网络状态：%s" % stats["network_text"])
+            self.statusbar.update(stats)
             self._refresh_queue_rows_live()
             self.update_queue_summary()
             if self.current_page == 'home':
@@ -587,7 +579,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             messagebox.showwarning("文件不存在", "文件已被移动或删除：\n%s" % path, parent=self.root)
             return
         try:
-            os.startfile(path)  # type: ignore[attr-defined]
+            from ..osutil import open_with_default
+            open_with_default(path)
         except OSError as open_error:
             try:
                 subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
@@ -608,7 +601,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             if not path:
                 raise ValueError("没有可用的下载目录，请在设置中选择目录")
             os.makedirs(path, exist_ok=True)
-            os.startfile(path)  # type: ignore[attr-defined]
+            from ..osutil import open_with_default
+            open_with_default(path)
         except Exception as exc:
             log.warning("打开目录失败：%s", exc)
             messagebox.showerror("打开目录失败", str(exc), parent=self.root)
@@ -642,68 +636,10 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
     # —— 封面 ——
 
     def load_covers(self, pairs: List[Tuple[str, str]], *, search_request_id=None) -> None:
-        pairs = [(url, iid) for url, iid in pairs if url and iid]
-        if not HAVE_PIL:
-            return
-
-        tables = [self.search_table, self.newbooks_table, self.home_new_table, self.library_table]
-        live = {iid for table in tables for iid in table.tree.get_children()}
-        for iid in set(self._cover_refs) | set(self._cover_paths) | set(self._cover_expected):
-            if iid not in live:
-                self._cover_refs.pop(iid, None)
-                self._cover_paths.pop(iid, None)
-                self._cover_expected.pop(iid, None)
-        for iid, future in list(self._cover_futures.items()):
-            if iid not in live:
-                future.cancel()
-                self._cover_futures.pop(iid, None)
-        if not pairs:
-            return
-        visible = {iid for table in tables for iid in table.tree.get_children() if table.tree.bbox(iid)}
-        pairs.sort(key=lambda pair: pair[1] not in visible)
-        for url, iid in pairs:
-            if iid not in live:
-                continue
-            self._cover_expected[iid] = url
-            def done(path, row=iid, expected=url, generation=search_request_id):
-                self._cover_futures.pop(row, None)
-                if self._closing or self._cover_expected.get(row) != expected:
-                    return
-                if generation is not None and generation != self._search_request_id:
-                    return
-                if path:
-                    self._apply_covers([(row, path)])
-            future = self._cover_executor.submit(self.ctx.covers.get, url)
-            self._cover_futures[iid] = future
-            def complete(f, callback=done):
-                if self._closing or f.cancelled():
-                    return
-                try:
-                    path = f.result()
-                except Exception:
-                    return
-                self.queue.put(('job_done', {'callback': callback, 'result': path}))
-            future.add_done_callback(complete)
+        self.covers.load(pairs, search_request_id=search_request_id)
 
     def _apply_covers(self, loaded) -> None:
-        tables = [t for t in (getattr(self, "search_table", None), getattr(self, "newbooks_table", None),
-                              getattr(self, "home_new_table", None), getattr(self, "queue_table", None), getattr(self, 'library_table', None)) if t]
-        for iid, path in loaded or []:
-            if not any(table.exists(iid) for table in tables):
-                continue
-            try:
-                with Image.open(path) as source:
-                    image = source.copy()
-                rowheight = int(self.style.lookup("Treeview", "rowheight") or 32)
-                image.thumbnail((44, max(16, rowheight - 4)))
-                photo = ImageTk.PhotoImage(image, master=self.root)
-                self._cover_refs[iid] = photo
-                self._cover_paths[iid] = path
-                for table in tables:
-                    if table.exists(iid):
-                        table.tree.item(iid, image=photo)
-            except Exception:
-                continue
+        self.covers.apply(loaded)
 
     def queue_table_exists(self, iid: str) -> bool:
         for table in (getattr(self, "search_table", None), getattr(self, "newbooks_table", None),
@@ -744,8 +680,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                 and self.ctx.stats()['downloading'] and self.root.winfo_viewable()):
             self.root.iconify()
             return
+        self._save_window_state()
         self._closing = True
-        self._cover_executor.shutdown(wait=False, cancel_futures=True)
+        self.covers.shutdown()
         for table in (self.search_table, self.newbooks_table, self.queue_table, self.history_table, self.library_table):
             table.tooltip.hide()
         for preview in getattr(self, "_cover_previews", ()):

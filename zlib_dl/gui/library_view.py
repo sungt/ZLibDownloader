@@ -47,6 +47,8 @@ class LibraryMixin:
             ('author', '作者', 120), ('extension', '格式', 60), ('size', '大小', 80), ('read', '阅读', 64), ('tags', '标签', 120),
             ('path', '文件路径', 340)], height=18, on_double_click=self.library_double_click)
         self.library_table.frame.pack(fill='both', expand=True)
+        self.library_table.set_empty_state('书库里没有符合条件的书。\n下载完成的书会自动收入书库。',
+                                           action_text='去搜索', command=lambda: self.show_page('search'), icon='search')
         self.library_table.configure_layout(['checked', 'status', 'title', 'extension', 'read', 'tags'])
         self._library_records = {}
         self.library_checks = CheckSelection(self.library_table, changed=self.sync_library_actions)
@@ -131,7 +133,7 @@ class LibraryMixin:
     def library_relink(self):
         records = self.selected_library()
         if len(records) != 1:
-            messagebox.showinfo('修复路径', '请勾选一本缺失的书目', parent=self.root)
+            self.toast('请勾选一本缺失的书目', 'warning')
             return
         self._relink_downloaded_book(self.library_book(records[0]))
         self.refresh_library()

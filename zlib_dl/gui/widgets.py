@@ -234,6 +234,25 @@ def _configure_styles(root, style, size, compact):
     style.configure("StatusLine.TFrame", background=P["border"])
     style.configure("Status.TLabel", foreground=P["muted"], background=P["surface"], font=small)
     style.configure("StatusStrong.TLabel", foreground=P["ink"], background=P["surface"], font=(FONT, max(8, size - 1), "bold"))
+    # 搜索页操作条：未勾选为卡片底，勾选后为浅黛青底
+    for prefix, bg, border in (("Bar", P["surface"], P["border"]), ("BarActive", P["accent_soft"], P["accent_border"])):
+        style.configure(prefix + ".TFrame", background=bg, bordercolor=border, lightcolor=bg, darkcolor=bg,
+                        relief="solid", borderwidth=1)
+        style.configure(prefix + "Inner.TFrame", background=bg, relief="flat", borderwidth=0)
+        style.configure(prefix + ".TCheckbutton", background=bg)
+        style.map(prefix + ".TCheckbutton", background=[("active", bg)])
+        style.configure(prefix + "Count.TLabel", background=bg, foreground=P["accent"] if prefix == "BarActive" else P["muted"],
+                        font=bold)
+    style.configure("BarHint.TLabel", background=P["surface"], foreground=P["faint"], font=small)
+    style.configure("Empty.TFrame", background=P["surface"])
+    style.configure("Empty.TLabel", background=P["surface"], foreground=P["muted"], font=(FONT, size + 1))
+    style.configure("Toast.TFrame", background=P["ink"])
+    style.configure("Toast.TLabel", background=P["ink"], foreground=P["bg"], font=base)
+    for kind, key in (("Info", "accent"), ("Success", "success"), ("Warning", "warning"), ("Error", "danger")):
+        style.configure("Toast%s.TFrame" % kind, background=P[key])
+    style.configure("StatusSep.TLabel", foreground=P["border_strong"], background=P["surface"], font=small)
+    style.configure("NavBadge.TLabel", foreground=P["sidebar_brand"], background=P["ochre"],
+                    font=(FONT, max(7, size - 2), "bold"), padding=(6, 0), anchor="center")
 
     # 侧栏
     style.configure("Sidebar.TFrame", background=P["sidebar"])
@@ -395,7 +414,7 @@ class DataTable:
         self._column_order = self._default_display + [key for key in keys if key not in self._default_display]
         self._required_columns = [key for key in ("checked", "title") if key in keys]
         widths = {"title": 240, "author": 116, "publisher": 150, "language": 100,
-                  "extension": 56, "size": 80, "status": 82 if "progress" in keys else 126,
+                  "extension": 76, "size": 80, "status": 82 if "progress" in keys else 126,
                   "checked": 52, "progress": 60, "speed": 76, "error": 144,
                   "time": 146, "account": 100}
         self._default_widths = {key: widths.get(key, width) for key, _, width in self.columns}
@@ -565,8 +584,42 @@ class DataTable:
 
     # —— 常用操作 ——
 
+    # —— 空状态：表格没有数据时在中间显示一句说明，可附一个按钮 ——
+
+    def set_empty_state(self, message: str, *, action_text: str = "", command=None, icon: str = "") -> None:
+        self._empty_message = message
+        self._empty_action = (action_text, command, icon) if action_text and command else None
+        self._empty_widget = None
+        self.tree.bind("<Map>", lambda event: self._update_empty(), add="+")
+        self._update_empty()
+
+    def _build_empty(self):
+        panel = ttk.Frame(self.frame, style="Empty.TFrame", padding=(24, 18))
+        ttk.Label(panel, text=self._empty_message, style="Empty.TLabel", justify="center",
+                  wraplength=420).pack()
+        if self._empty_action:
+            text, command, icon = self._empty_action
+            action_button(panel, text=text, icon=icon or None, role="accent", command=command).pack(pady=(12, 0))
+        return panel
+
+    def _update_empty(self) -> None:
+        if getattr(self, "_empty_message", None) is None:
+            return
+        try:
+            empty = not self.tree.get_children()
+            if empty:
+                if self._empty_widget is None:
+                    self._empty_widget = self._build_empty()
+                self._empty_widget.place(in_=self.tree, relx=0.5, rely=0.45, anchor="center")
+                self._empty_widget.lift()
+            elif self._empty_widget is not None:
+                self._empty_widget.place_forget()
+        except tk.TclError:
+            pass
+
     def clear(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        self._update_empty()
 
     def _shows_status(self) -> bool:
         visible = self.tree.cget('displaycolumns')
@@ -604,7 +657,10 @@ class DataTable:
         kwargs = {"iid": iid, "values": self._format_values(values), "tags": tags, "text": text}
         if image is not None:
             kwargs["image"] = image
-        return self.tree.insert("", "end", **kwargs)
+        item = self.tree.insert("", "end", **kwargs)
+        if getattr(self, "_empty_widget", None) is not None:
+            self._update_empty()
+        return item
 
     def set(self, iid: str, values: Sequence) -> None:
         if self.tree.exists(iid):
@@ -615,6 +671,7 @@ class DataTable:
     def delete(self, iid: str) -> None:
         if self.tree.exists(iid):
             self.tree.delete(iid)
+            self._update_empty()
 
     def exists(self, iid: str) -> bool:
         return bool(self.tree.exists(iid))
@@ -624,6 +681,61 @@ class DataTable:
 
     def selected_index(self, iid: str) -> int:
         return self.tree.index(iid)
+
+
+class Toast:
+    """主窗口底部居中的浮动提示：几秒后自动消失，不打断操作。
+
+    只用于“请先选择…”、“已保存”这类无需决定的提示；需要用户阅读细节或做选择的仍用对话框。
+    新提示替换旧提示，不会堆叠成一串。点击提示可立即关闭。
+    """
+
+    KINDS = {"info": "accent", "success": "success", "warning": "warning", "error": "danger"}
+
+    def __init__(self, root):
+        self.root = root
+        self.frame = None
+        self.job = None
+
+    def show(self, message: str, kind: str = "info", duration: int = 0) -> None:
+        from ..logs import log
+        log.info("提示：%s", message.replace("\n", " "))
+        self.hide()
+        frame = self.frame = ttk.Frame(self.root, style="Toast.TFrame", padding=0)
+        ttk.Frame(frame, style="Toast%s.TFrame" % kind.capitalize() if kind in self.KINDS else "ToastInfo.TFrame",
+                  width=4).pack(side="left", fill="y")
+        label = ttk.Label(frame, text=message, style="Toast.TLabel", wraplength=520, justify="left",
+                          padding=(12, 9, 16, 9))
+        label.pack(side="left")
+        for widget in (frame, label):
+            widget.bind("<Button-1>", lambda event: self.hide())
+        frame.place(relx=0.5, rely=1.0, y=-56, anchor="s")
+        frame.lift()
+        duration = duration or min(7000, 2600 + 45 * len(message))
+        self.job = self.root.after(duration, self.hide)
+
+    def hide(self) -> None:
+        if self.job is not None:
+            try:
+                self.root.after_cancel(self.job)
+            except tk.TclError:
+                pass
+            self.job = None
+        if self.frame is not None:
+            try:
+                self.frame.destroy()
+            except tk.TclError:
+                pass
+            self.frame = None
+
+    def text(self) -> str:
+        """当前显示的提示文字（测试与无障碍读取用）；没有提示时为空字符串。"""
+        if self.frame is None:
+            return ""
+        for child in self.frame.winfo_children():
+            if child.winfo_class() == "TLabel":
+                return str(child.cget("text"))
+        return ""
 
 
 def card(parent: tk.Misc, title: str) -> Tuple[ttk.Frame, ttk.Label]:

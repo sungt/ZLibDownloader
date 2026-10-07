@@ -382,6 +382,8 @@ class DownloadTask:
     extension: str = ""
     filesize: int = 0
     md5: str = ""                    # 网站记录的原版本 MD5；仅当实际下载的就是该版本时用于校验
+    publisher: str = ""              # 命名模板用
+    year: str = ""
     source: str = "manual"           # search / newbooks / history / manual
     status: str = TaskStatus.WAITING.value
     account_id: str = ""
@@ -474,6 +476,13 @@ class Settings:
     selection_click_mode: str = "checkbox"
     double_line_rows: bool = False
     theme: str = "light"            # light / dark / system（跟随 Windows 应用模式）
+    window_geometry: str = ""       # 上次关闭时的窗口尺寸与位置，WxH+X+Y
+    window_zoomed: bool = False     # 上次关闭时是否最大化
+    filename_template: str = ""     # 文件命名模板，空 = 网站原文件名；见 naming.py
+    search_group_versions: bool = False  # 搜索结果合并同书不同文件
+    after_download_action: str = "none"  # none / calibre / command；见 post_actions.py
+    calibre_library: str = ""            # 空 = Calibre 当前默认书库
+    after_download_command: str = ""
     close_to_background: bool = False
     system_notifications: bool = False
     show_batch_plan: bool = True
@@ -522,6 +531,18 @@ class Settings:
             data["density"] = "comfortable"
         if data.get("theme") not in ("light", "dark", "system"):
             data["theme"] = "light"
+        import re as _re
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("window_geometry") or "")):
+            data["window_geometry"] = ""
+        data["window_zoomed"] = bool(data.get("window_zoomed", False))
+        data["search_group_versions"] = bool(data.get("search_group_versions", False))
+        if data.get("after_download_action") not in ("none", "calibre", "command"):
+            data["after_download_action"] = "none"
+        try:
+            from .naming import validate_template
+            data["filename_template"] = validate_template(data.get("filename_template") or "")
+        except ValueError:
+            data["filename_template"] = ""
         if data.get("selection_click_mode") not in ("checkbox", "row"):
             data["selection_click_mode"] = "checkbox"
         for key in ("recent_searches", "saved_searches"):

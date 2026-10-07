@@ -122,12 +122,19 @@ class ThirdQueueTest(ManagerTestCase):
         second, _ = self.manager.add_book(replace(BOOK, id='5719913'), download_mode='selected')
         self.manager.start()
         self.assertTrue(entered.wait(2))
+        # 三个 worker 同时认领两个任务，谁先预约到唯一名额由线程调度决定；
+        # 要验证的是“恰好一个在下载、另一个等待账户”，而不是哪一个先。
+        def split():
+            states = {self.manager.queue.get(t.id).status for t in (first, second)}
+            return states == {TaskStatus.DOWNLOADING.value, TaskStatus.WAITING_ACCOUNT.value}
         try:
-            self._wait_status(second.id, TaskStatus.WAITING_ACCOUNT.value, timeout=2)
+            self.assertTrue(wait_for(split, 3), [self.manager.queue.get(t.id).status for t in (first, second)])
             self.assertEqual(len(calls), 1)
+            running = next(t for t in (first, second)
+                           if self.manager.queue.get(t.id).status == TaskStatus.DOWNLOADING.value)
         finally:
             release.set()
-        self._wait_status(first.id, TaskStatus.COMPLETED.value)
+        self._wait_status(running.id, TaskStatus.COMPLETED.value)
         self.assertFalse(self.accounts._reservations)
         self.manager._last_condition_check = 0
         self.manager.wake_conditions()
@@ -460,7 +467,9 @@ class ThirdGuiTest(unittest.TestCase):
     def test_search_retry_keeps_failed_page(self):
         self.prepare_mocks()
         self.app.search_var.set('书')
-        with mock.patch.object(self.app, 'run_async') as run:
+        # 直接执行后台函数时必须拦截搜索服务，否则会真的访问网站
+        with mock.patch.object(self.app, 'run_async') as run, \
+                mock.patch.object(self.ctx.search, 'search', return_value=SearchPage(page=3)):
             self.app.do_search(3)
             run.call_args.kwargs['on_error'](RuntimeError('fail'))
             self.app.search_retry_button.invoke()

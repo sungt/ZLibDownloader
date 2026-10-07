@@ -203,7 +203,7 @@ class NewBooksMixin:
     def _newbooks_add(self, start: bool) -> None:
         books = self._selected_newbooks()
         if not books:
-            messagebox.showinfo("今日新书", "请先选择图书", parent=self.root)
+            self.toast("请先选择图书", 'warning')
             return
         added = self.add_books_to_queue(books, source="newbooks", planned=not start)
         if added and start:
@@ -213,7 +213,7 @@ class NewBooksMixin:
         books = self._selected_newbooks()
         book = self._newbooks_books.get(self.newbooks_table.tree.focus()) or (books[0] if len(books) == 1 else None)
         if book is None:
-            messagebox.showinfo("图书详情", "请先选择图书", parent=self.root)
+            self.toast("请先选择图书", 'warning')
             return
         self.show_book_detail_dialog(book)
 

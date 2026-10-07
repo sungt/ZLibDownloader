@@ -57,6 +57,8 @@ class AccountsMixin:
             ("email", "邮箱", 180), ("last_error", "最近错误", 240),
         ], height=18, on_double_click=lambda event: self.test_selected_account())
         self.accounts_table.frame.pack(fill="both", expand=True)
+        self.accounts_table.set_empty_state("还没有账户。\n添加自己的 Z-Library 账户后即可下载，密码不会保存。",
+                                            action_text="添加第一个账户", command=self.add_account_dialog, icon="plus")
         self.accounts_status_var = tk.StringVar(master=self.root, value="")
         ttk.Label(parent, textvariable=self.accounts_status_var, style="Muted.TLabel").pack(
             side="bottom", before=self.accounts_table.frame, fill="x", pady=(6, 0))
@@ -120,7 +122,7 @@ class AccountsMixin:
     def delete_selected_account(self) -> None:
         ids = self._selected_account_ids()
         if not ids:
-            messagebox.showinfo("删除账户", "请先选择账户", parent=self.root)
+            self.toast("请先选择账户", 'warning')
             return
         account = self.ctx.accounts.get(ids[0])
         if account is None:
@@ -134,7 +136,7 @@ class AccountsMixin:
     def rename_selected_account(self) -> None:
         ids = self._selected_account_ids()
         if not ids:
-            messagebox.showinfo("修改备注", "请先选择账户", parent=self.root)
+            self.toast("请先选择账户", 'warning')
             return
         account = self.ctx.accounts.get(ids[0])
         name = ask_string(self.root, "修改备注", "账户备注名称：", initial=account.display_name if account else "")
@@ -145,7 +147,7 @@ class AccountsMixin:
     def toggle_selected_account(self) -> None:
         ids = self._selected_account_ids()
         if not ids:
-            messagebox.showinfo("启用/禁用", "请先选择账户", parent=self.root)
+            self.toast("请先选择账户", 'warning')
             return
         for account_id in ids:
             account = self.ctx.accounts.get(account_id)
@@ -158,7 +160,7 @@ class AccountsMixin:
     def relogin_selected_account(self) -> None:
         ids = self._selected_account_ids()
         if not ids:
-            messagebox.showinfo("重新登录", "请先选择账户", parent=self.root)
+            self.toast("请先选择账户", 'warning')
             return
         account = self.ctx.accounts.get(ids[0])
         if account is None:
@@ -170,7 +172,7 @@ class AccountsMixin:
         ids = self._selected_account_ids() if selected_only else \
             [a.record.id for a in self.ctx.accounts.accounts() if a.record.enabled]
         if not ids:
-            messagebox.showinfo("刷新状态", "没有可刷新的账户", parent=self.root)
+            self.toast("没有可刷新的账户", 'warning')
             return
         busy = self.show_busy("刷新状态", "正在刷新 %d 个账户的额度…" % len(ids))
 
@@ -197,7 +199,7 @@ class AccountsMixin:
     def test_selected_account(self) -> None:
         ids = self._selected_account_ids()
         if not ids:
-            messagebox.showinfo("测试账户", "请先选择账户", parent=self.root)
+            self.toast("请先选择账户", 'warning')
             return
         account_id = ids[0]
         busy = self.show_busy("测试账户", "正在连接并读取额度…")

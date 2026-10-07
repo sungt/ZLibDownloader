@@ -56,6 +56,8 @@ class QueueMixin:
         ], height=20, on_double_click=self._queue_double_click, show_tree=True,
             tree_width=progress_column_width(self.root))
         self.queue_table.frame.pack(fill="both", expand=True)
+        self.queue_table.set_empty_state("这里还没有任务。\n在搜索或最近收录页勾选书目，点击“立即下载”。",
+                                         action_text="去搜索", command=lambda: self.show_page("search"), icon="search")
         from .theme import on_theme_change
         on_theme_change(self._recolor_queue_progress)
         self.queue_table.tree.bind("<<TreeviewSelect>>", self._show_task_mode_hint)
@@ -157,7 +159,7 @@ class QueueMixin:
     def cancel_selected_tasks(self) -> None:
         ids = self._selected_task_ids()
         if not ids:
-            messagebox.showinfo("取消任务", "请先选择任务", parent=self.root)
+            self.toast("请先选择任务", 'warning')
             return
         for task_id in ids:
             self.ctx.downloads.cancel(task_id)
@@ -167,7 +169,7 @@ class QueueMixin:
         ids = list(dict.fromkeys(self._selected_task_ids() if task_ids is None else task_ids))
         ids = [task_id for task_id in ids if self.ctx.downloads.queue.get(task_id) is not None]
         if not ids:
-            messagebox.showinfo("从队列移出", "请先勾选或右键选择任务", parent=self.root)
+            self.toast("请先勾选或右键选择任务", 'warning')
             return
         if not messagebox.askyesno("从队列移出", "确定从队列移出这 %d 个任务吗？\n正在下载的任务将取消；已下载文件、书库及历史记录保留。" % len(ids),
                                    parent=self.root):
@@ -189,13 +191,13 @@ class QueueMixin:
         count = self.ctx.downloads.retry_failed(selected or None)
         self._reload_queue_table()
         if count == 0:
-            messagebox.showinfo("重新下载", "没有失败的任务", parent=self.root)
+            self.toast("没有失败的任务", 'info')
 
     def clear_finished_tasks(self) -> None:
         count = self.ctx.downloads.clear_finished()
         self._reload_queue_table()
         if count == 0:
-            messagebox.showinfo("清空已完成", "没有已完成或已取消的任务", parent=self.root)
+            self.toast("没有已完成或已取消的任务", 'info')
 
     def _queue_double_click(self, event) -> None:
         table = getattr(self, "queue_table", None)

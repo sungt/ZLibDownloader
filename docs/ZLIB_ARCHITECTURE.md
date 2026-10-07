@@ -201,3 +201,22 @@ logs/zlibrary.log
 - 新书默认范围是近两年中文书目，按新增时间排序，不保证都在今天出版；页面总数以服务端返回为准。
 - 2026-10-06 在 article.sk 匿名实时验证此筛选返回 50 本有效 ID/Hash 的书目；其它镜像仍可能受网络或服务状态影响。
 - 搜索页已移除手动 Book ID 输入行。
+
+## 14. v1.2–v1.3 新增模块（2026-10-07）
+
+| 模块 | 职责 |
+|---|---|
+| `zlib_dl/naming.py` | 文件命名模板：占位符、缺失元数据整理、逐段路径清洗，拒绝绝对路径与 `..` |
+| `zlib_dl/isbn.py` | ISBN-10/13 校验、转换、去重；逐条检索（可取消、请求间隔、ISBN 一致判定） |
+| `zlib_dl/post_actions.py` | 下载完成后动作：calibredb add / 自定义命令；`shell=False`，占位符逐项加引号，超时 |
+| `zlib_dl/osutil.py` | 系统默认程序打开文件；Windows 用 os.startfile，其它系统用 open / xdg-open |
+| `zlib_dl/gui/theme.py` | 浅色 / 深色色板（就地切换）、自绘 ttk 元素、Windows 深色标题栏 |
+| `zlib_dl/gui/pages.py` | 页面注册表：导航文字、图标、分组、构建方法；新增页面只改一处 |
+| `zlib_dl/gui/statusbar.py` | 单行状态栏、网络圆点、侧栏队列角标 |
+| `zlib_dl/gui/covers.py` | 列表封面后台加载、缩略图、过期请求丢弃 |
+
+约定：
+- 新增界面颜色一律取 `theme.PALETTE`；需要随主题重绘的自绘内容用 `theme.on_theme_change()` 登记。
+- 下载后动作在下载 worker 之外的独立线程执行，结果通过 `event_sink("async", {"handler": "_post_action_done"})` 回到界面。
+- 进度写库使用 `db.save_progress()`：不持有队列锁、只更新下载中任务，不会覆盖较新的状态。
+- 测试包 `tests/zlib/__init__.py` 在非 Windows 系统替换会话加密与 os.startfile，仅作用于测试进程。

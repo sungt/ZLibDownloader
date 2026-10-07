@@ -348,6 +348,8 @@ class DownloadManager(DownloadControlsMixin):
             extension=book.extension,
             filesize=book.filesize,
             md5=book.md5,
+            publisher=book.publisher,
+            year=str(book.year or ""),
             total=book.filesize,
             source=source,
             cover=book.cover,
@@ -708,8 +710,9 @@ class DownloadManager(DownloadControlsMixin):
             log.info("开始下载：%s", task.title or task.book_id)
             if self.queue.get(task.id) is not task:
                 return
+            target_dir, filename = self._target_location(task, book, settings)
             result = client.download(
-                book, settings.download_dir or config.default_download_dir(),
+                book, target_dir, filename=filename,
                 progress=self._progress_callback(task),
                 cancel_event=self._cancel_events[task.id],
                 resume=bool(settings.resume_enabled),
@@ -769,11 +772,31 @@ class DownloadManager(DownloadControlsMixin):
         except Exception as exc:  # noqa: BLE001 - 记账失败不影响下载结果
             log.warning("更新账户额度失败：%s", exc)
         log.info("下载完成：%s → %s", task.title or task.id, file_path)
+        self._start_post_action(task, file_path, settings)
         if self.db is not None:
             try:
                 self.db.prune_tasks()
             except Exception as exc:
                 log.warning("清理旧任务记录失败：%s", exc)
+
+    def _start_post_action(self, task, file_path, settings) -> None:
+        """下载完成后的 Calibre / 自定义命令：独立线程执行，不占用下载 worker。"""
+        if getattr(settings, "after_download_action", "none") == "none" or not os.path.isfile(file_path):
+            return
+        snapshot = DownloadTask.from_dict(task.to_dict())
+
+        def work():
+            from ..post_actions import run
+            ok, message = run(settings, snapshot, file_path)
+            (log.info if ok else log.warning)("下载后动作「%s」：%s", snapshot.title or snapshot.id, message)
+            sink = self.event_sink
+            if sink is not None:
+                try:
+                    sink("async", {"handler": "_post_action_done",
+                                   "data": {"ok": ok, "message": message, "title": snapshot.title}})
+                except Exception:
+                    pass
+        threading.Thread(target=work, daemon=True, name="zlib-post-%s" % task.id).start()
 
     def _safe_mark_used(self, account) -> bool:
         try:
@@ -782,6 +805,24 @@ class DownloadManager(DownloadControlsMixin):
         except Exception as exc:  # noqa: BLE001 - 写盘失败不影响下载
             log.warning("记录账户使用时间失败：%s", exc)
             return False
+
+    @staticmethod
+    def _target_location(task, book, settings):
+        """按命名模板得到（保存目录, 文件名主干）；模板为空时沿用网站文件名。"""
+        base = settings.download_dir or config.default_download_dir()
+        template = getattr(settings, "filename_template", "") or ""
+        if not template:
+            return base, ""
+        from ..naming import book_fields, render
+        try:
+            fields = book_fields(title=task.title or book.title, author=task.author or book.author,
+                                 publisher=task.publisher, year=task.year, language=task.language,
+                                 extension=book.extension or task.extension, id=book.id)
+            folders, stem = render(template, fields)
+        except ValueError as exc:
+            log.warning("命名模板无效，改用网站文件名：%s", exc)
+            return base, ""
+        return os.path.join(base, *folders), stem
 
     def _handle_task_error(self, task: DownloadTask, account, exc: ZlibError) -> None:
         with self.queue._cond:

@@ -123,7 +123,7 @@ class LogsMixin:
         try:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(self.log_text.get("1.0", "end-1c"))
-            messagebox.showinfo("保存日志", "已保存到：%s" % path, parent=self.root)
+            self.toast("日志已保存到：%s" % path, "success")
         except OSError as exc:
             messagebox.showerror("保存日志", str(exc), parent=self.root)
 

@@ -125,10 +125,13 @@ class BookActionsMixin:
             entry = self._history_entries.get(iid)
             if entry and entry.file_path:
                 return entry.file_path
-        if table is getattr(self, 'home_recent_table', None):
-            for entry in self.ctx.db.history(limit=1000):
-                if iid == 'hr-%d' % entry.id and entry.file_path:
-                    return entry.file_path
+        if table is getattr(self, 'home_recent_table', None) and iid.startswith('hr-'):
+            try:
+                entry = self.ctx.db.history_entry(int(iid[3:]))
+            except ValueError:
+                entry = None
+            if entry and entry.file_path:
+                return entry.file_path
         if table is getattr(self, 'library_table', None):
             record = self._library_records.get(iid)
             if record and record.get('file_path'):
@@ -146,7 +149,7 @@ class BookActionsMixin:
         from tkinter import messagebox
         path = self._book_saved_path(table, iid, book)
         if not path:
-            messagebox.showinfo('打开所在目录', '这本书没有可用的本地下载记录。', parent=self.root)
+            self.toast('这本书没有可用的本地下载记录。', 'warning')
             return
         self.reveal_file(path)
 
@@ -218,6 +221,10 @@ class BookActionsMixin:
         command('打开所在目录并选中文件', 'folder',
                 lambda: self.reveal_file(path), state='normal' if path else 'disabled')
         command("重新定位已下载文件", "folder", lambda: self._relink_downloaded_book(clicked))
+        group = getattr(self, '_search_groups', {}).get(iid) if table is self.search_table else None
+        if group:
+            menu.add_separator()
+            command('选择其他版本（共 %d 个文件）…' % len(group), 'book', lambda: self.show_version_picker(iid))
         if table is self.queue_table:
             ids = [row[len('task-'):] for row in chosen_rows]
             menu.add_separator()
@@ -275,7 +282,7 @@ class BookActionsMixin:
 
         record = find_book_download_record(book, self.ctx.db)
         if record is None:
-            messagebox.showinfo("重新定位文件", "这本书没有下载记录", parent=self.root)
+            self.toast("这本书没有下载记录", 'warning')
             return
         extension = (record.get("extension") or "").strip().lstrip(".").lower()
         path = filedialog.askopenfilename(title="选择已移动的原文件：%s" % book.title, parent=self.root,
@@ -297,6 +304,6 @@ class BookActionsMixin:
             self._refresh_book_download_markers()
             self.refresh_history()
             self.refresh_library()
-            messagebox.showinfo("重新定位文件", "文件位置已更新", parent=self.root)
+            self.toast("文件位置已更新", 'success')
 
         self.run_async(work, on_done=done, name="重新定位文件")
