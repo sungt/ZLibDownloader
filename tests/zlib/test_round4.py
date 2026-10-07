@@ -188,6 +188,8 @@ class Round4GuiTest(unittest.TestCase):
         self.root.deiconify()
         stats = dict(self.ctx.stats(), downloading=2, waiting=1, conditions=0, network_ok=True,
                      network_text="最近请求成功", domain="https://zlib.bz/")
+        # 状态栏每秒用真实统计刷新一次；让统计返回同一组数字，避免刷新时机不同导致结果不稳定
+        self.enterContext(mock.patch.object(self.ctx, "stats", return_value=stats))
         self.app.statusbar.update(stats)
         self.app.show_page("home")
         self._pump(0.1)
@@ -195,7 +197,9 @@ class Round4GuiTest(unittest.TestCase):
         self.assertTrue(self.app.status_vars["domain"].get().startswith("当前 API 域名"))
         self.assertEqual(self.app.statusbar.badge.cget("text"), "3")
         self.assertTrue(self.app.statusbar.badge.winfo_ismapped())
-        self.app.statusbar.update(dict(stats, downloading=0, waiting=0))
+        idle = dict(stats, downloading=0, waiting=0)
+        self.ctx.stats.return_value = idle
+        self.app.statusbar.update(idle)
         self._pump(0.05)
         self.assertFalse(self.app.statusbar.badge.winfo_ismapped())
 

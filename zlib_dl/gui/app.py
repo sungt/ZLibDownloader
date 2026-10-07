@@ -687,6 +687,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             table.tooltip.hide()
         for preview in getattr(self, "_cover_previews", ()):
             preview.hide()
+        if getattr(self, "_toast", None) is not None:
+            self._toast.hide()   # 取消自动隐藏计时，避免窗口销毁后回调报错
         for after_id in [self._after_poll, self._after_status, *self._after_startup]:
             if after_id:
                 try:
