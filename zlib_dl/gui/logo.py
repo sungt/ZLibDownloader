@@ -13,7 +13,7 @@ OCHRE_BOTTOM = (164, 86, 36)    # 渐变下沿
 LETTER = (251, 245, 233)        # 米白
 SHADOW = (92, 44, 14)
 
-ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+ICO_SIZES = (16, 20, 24, 28, 30, 32, 36, 40, 48, 56, 64, 72, 96, 128, 256)   # 覆盖 100%–200% 缩放下系统用到的尺寸
 
 
 def _z_polygon(size: float, *, left: float, right: float, top: float, bottom: float, stroke: float):

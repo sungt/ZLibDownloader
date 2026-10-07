@@ -148,7 +148,7 @@ class IconTest(unittest.TestCase):
     def test_zlib_icon_files_have_all_sizes(self):
         from PIL import Image
         with Image.open(os.path.join(ROOT, "zlib_icon.ico")) as ico:
-            self.assertEqual(sorted(ico.info["sizes"]), [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)])
+            self.assertEqual(sorted(ico.info["sizes"]), [(s, s) for s in (16, 20, 24, 28, 30, 32, 36, 40, 48, 56, 64, 72, 96, 128, 256)])
         with Image.open(os.path.join(ROOT, "zlib_icon.png")) as png:
             self.assertEqual(png.size, (512, 512))
             self.assertEqual(png.mode, "RGBA")
@@ -166,6 +166,62 @@ class IconTest(unittest.TestCase):
         # 上横笔整行为米白（对齐整像素），不应出现半透明过渡
         row = [image.getpixel((x, 5)) for x in range(5, 11)]
         self.assertTrue(all(pixel[0] > 230 and pixel[1] > 225 for pixel in row), row)
+
+
+class FakeWinApi:
+    """模拟 user32/kernel32：记录 LoadImageW 的尺寸与 WM_SETICON 调用。"""
+
+    def __init__(self, dpi=144):
+        self.dpi = dpi
+        self.loads, self.sent = [], []
+        self.GetSystemMetrics = lambda index: {11: 32, 49: 16}[index]
+        self.GetSystemMetricsForDpi = lambda index, dpi: {11: 32, 49: 16}[index] * dpi // 96
+        self.GetDpiForWindow = lambda hwnd: self.dpi
+        self.GetParent = lambda hwnd: 4242
+        self.GetModuleHandleW = lambda name: 1
+
+    def LoadImageW(self, module, name, kind, cx, cy, flags):
+        self.loads.append((cx, flags))
+        return 1000 + len(self.loads)
+
+    def SendMessageW(self, hwnd, msg, wparam, lparam):
+        self.sent.append((hwnd, msg, wparam, lparam))
+
+
+@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 tkinter 与图形显示环境")
+class NativeIconTest(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        self.root = tk.Tk()
+        self.root.withdraw()
+
+    def tearDown(self):
+        self.root.destroy()
+
+    def test_loads_exact_sizes_for_current_dpi(self):
+        from types import SimpleNamespace
+        from zlib_dl.gui import winicon
+        api = FakeWinApi(dpi=144)          # 150% 缩放：大图标 48，小图标 24
+        with mock.patch.object(winicon, "os", SimpleNamespace(name="nt")), \
+                mock.patch.object(winicon, "_api", return_value=api):
+            self.assertTrue(winicon.apply_native_icon(self.root, "x.ico", force=True))
+            self.assertEqual(sorted(size for size, _ in api.loads), [24, 48])
+            self.assertTrue(all(flags == winicon.LR_LOADFROMFILE for _, flags in api.loads), "源码运行从 .ico 精确加载")
+            self.assertEqual({(m[1], m[2]) for m in api.sent}, {(0x80, 1), (0x80, 0)})
+            self.assertTrue(all(m[0] == 4242 for m in api.sent), "设置在 Tk 的外层窗口上")
+            # 同一 DPI 不重复加载；强制重设复用缓存句柄
+            self.assertTrue(winicon.apply_native_icon(self.root, "x.ico"))
+            winicon.apply_native_icon(self.root, "x.ico", force=True)
+            self.assertEqual(len(api.loads), 2)
+            # 移到 100% 显示器：重新按 32/16 加载
+            api.dpi = 96
+            winicon.apply_native_icon(self.root, "x.ico")
+            self.assertEqual(sorted(size for size, _ in api.loads[2:]), [16, 32])
+
+    def test_non_windows_keeps_tk_icon(self):
+        from zlib_dl.gui import winicon
+        self.assertFalse(winicon.apply_native_icon(self.root, "x.ico") and os.name != "nt")
+        self.assertTrue(os.path.exists(os.path.join(ROOT, "zlib_icon.ico")))
 
 
 if __name__ == "__main__":

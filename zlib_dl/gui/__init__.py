@@ -21,13 +21,18 @@ def icon_file(name: str) -> str:
 
 
 def apply_window_icon(window) -> None:
-    """窗口图标：.ico 供 Windows 标题栏/任务栏选尺寸，高清 .png 供 Alt+Tab 等大图；对话框沿用。"""
+    """窗口图标：Windows 上按 DPI 原生加载 .ico 的精确尺寸（对话框沿用 iconbitmap 默认图标）；其它系统用高清 .png。"""
     ico = icon_file("zlib_icon.ico")
     if ico and os.name == "nt":
         try:
             window.iconbitmap(default=ico)   # default：之后新开的对话框也用这个图标
         except Exception:
             pass
+    if ico and os.name == "nt":
+        # Tk 只提供 16/32 两档图标，任务栏缩放后发糊：改用系统按当前 DPI 精确尺寸加载
+        from .winicon import install
+        if install(window, ico):
+            return
     png = icon_file("zlib_icon.png")
     if png:
         try:
