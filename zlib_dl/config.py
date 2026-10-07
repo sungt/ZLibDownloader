@@ -1,0 +1,153 @@
+# -*- coding: utf-8 -*-
+"""全局常量：域名白名单、EAPI 路径、超时与重试、用户目录。
+
+所有取值必须有依据：白名单与路径来自 heartleo/zlib 源码（domain_policy.go、
+urls.go、eapi.go）；可用性结论来自真实响应实测（见 docs/ZLIB_ANALYSIS.md）。
+"""
+
+from __future__ import annotations
+
+import os
+
+APP_NAME = "ZLibraryDownloader"
+APP_VERSION = "1.1.2"
+BUILD_DATE = "2026-10-07"
+
+# 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# 参考项目 domain_policy.go allowedDomainSuffixes（2026-09-04 实测维护）。
+# 2026-10-06 本机实测：官方 /eapi/info/domains 还返回 z-library.sk（contentAvailable=true），
+# 该域名同样属于官方镜像，加入白名单。
+ALLOWED_DOMAIN_SUFFIXES = (
+    "1lib.sk",
+    "article.sk",
+    "articles.sk",
+    "z-lib.fm",
+    "z-lib.gd",
+    "z-lib.gl",
+    "z-lib.sk",
+    "z-library.ec",
+    "z-library.sk",
+    "zlib.bz",
+    "zliba.ru",
+)
+
+# 2026-10-06 本机实测：zlib.bz 的 EAPI 全部可用（搜索免登录可用）。
+DEFAULT_DOMAIN = "https://zlib.bz"
+
+# doctor 的候选域名（白名单生成，顺序即探测顺序）。
+DEFAULT_PROBE_DOMAINS = tuple("https://" + suffix for suffix in ALLOWED_DOMAIN_SUFFIXES)
+
+# —— EAPI 端点（参考项目 eapi.go / eapi_book.go / eapi_profile.go / docs/eapi.md）——
+EAPI_LOGIN_PATH = "/eapi/user/login"
+EAPI_SEARCH_PATH = "/eapi/book/search"
+EAPI_PROFILE_PATH = "/eapi/user/profile"
+EAPI_RECENTLY_PATH = "/eapi/book/recently"
+EAPI_DOWNLOADED_PATH = "/eapi/user/book/downloaded"
+EAPI_DOMAINS_PATH = "/eapi/info/domains"
+EAPI_BOOK_PATH_FORMAT = "/eapi/book/{id}/{hash}"
+EAPI_FORMATS_PATH_FORMAT = "/eapi/book/{id}/{hash}/formats"
+EAPI_FILE_PATH_FORMAT = "/eapi/book/{id}/{hash}/file"
+
+# 登录表单回退（参考项目 client.go Login / buildLoginURL）。
+RPC_LOGIN_PATH = "/rpc.php"
+
+# 会话失效检测：Z-Library 在会话过期时用 HTTP 200 返回登录页。
+LOGIN_PAGE_MARKER = 'id="loginForm"'
+
+# —— 网络参数 ——
+DEFAULT_TIMEOUT = 30.0            # API 请求总超时（秒）
+DOWNLOAD_CONNECT_TIMEOUT = 10.0   # 下载连接超时
+DOWNLOAD_READ_TIMEOUT = 60.0      # 下载单次读取超时（长下载按块续期，不是总时长）
+MAX_REDIRECTS = 10                # 参考 client.go maxRedirects
+DOWNLOAD_RETRIES = 3              # 参考 download.go DefaultDownloadRetries
+API_RETRIES = 2                   # API 请求额外重试次数（仅网络错误/502/503/504）
+# 参考 download.go isRetryableStatus：只重试这三种网关错误。
+RETRYABLE_STATUS = frozenset({502, 503, 504})
+
+# —— JS 挑战（参考 challenge.go / client.go）——
+MAX_CHALLENGE_ATTEMPTS = 10
+CHALLENGE_RETRY_BASE = 1.5
+CHALLENGE_RETRY_MAX = 15.0
+
+# —— DiamWall（参考 client.go）——
+DIAMWALL_STATUS = frozenset({513, 517})
+
+# —— 分页 ——
+SEARCH_PAGE_SIZE = 50
+HISTORY_PAGE_SIZE = 50
+
+# —— 格式与语言 ——
+SUPPORTED_EXTENSIONS = ("EPUB", "PDF", "MOBI", "AZW3", "TXT", "AZW", "FB2", "DJVU", "RTF", "LIT")
+DEFAULT_FORMAT_PREFERENCE = ("EPUB", "AZW3", "PDF", "MOBI", "TXT")
+DOWNLOAD_MODES = {"selected": "按所选版本", "prefer": "优先 EPUB（可回退）", "epub_only": "仅 EPUB"}
+
+LANGUAGE_ALL = "all"
+LANGUAGE_ZH_HANS = "zh-Hans"
+LANGUAGE_ZH_HANT = "zh-Hant"
+LANGUAGE_ZH_UNKNOWN = "zh-unknown"
+LANGUAGE_EN = "en"
+LANGUAGE_JA = "ja"
+LANGUAGE_DE = "de"
+LANGUAGE_FR = "fr"
+LANGUAGE_ES = "es"
+LANGUAGE_KO = "ko"
+LANGUAGE_OTHER = "other"
+
+LANGUAGE_LABELS = {
+    LANGUAGE_ALL: "全部",
+    LANGUAGE_ZH_HANS: "简体中文",
+    LANGUAGE_ZH_HANT: "繁体中文",
+    LANGUAGE_ZH_UNKNOWN: "中文（未确定简繁）",
+    LANGUAGE_EN: "英文",
+    LANGUAGE_JA: "日文",
+    LANGUAGE_DE: "德文",
+    LANGUAGE_FR: "法文",
+    LANGUAGE_ES: "西班牙文",
+    LANGUAGE_KO: "韩文",
+    LANGUAGE_OTHER: "其他",
+}
+
+# EAPI languages[] 使用的语言名称，与显示名称、ISO 语言代码分开。
+LANGUAGE_API_NAMES = {
+    LANGUAGE_ZH_HANS: "chinese",
+    LANGUAGE_ZH_HANT: "traditional chinese",
+    LANGUAGE_EN: "english",
+    LANGUAGE_JA: "japanese",
+    LANGUAGE_DE: "german",
+    LANGUAGE_FR: "french",
+    LANGUAGE_ES: "spanish",
+    LANGUAGE_KO: "korean",
+}
+
+# —— 本地文件 ——
+PART_SUFFIX = ".part"
+MAX_FILENAME_LENGTH = 150        # Windows 扩展名之外的主干上限（字符数）
+SEARCH_CACHE_TTL = 300           # 搜索结果短时缓存（秒）
+PROFILE_CACHE_TTL = 120          # 账户 Profile 短时缓存（秒）
+DOMAIN_CACHE_TTL = 600           # 域名探测结果缓存（秒）
+
+
+def user_data_root() -> str:
+    """用户数据根目录：%APPDATA%\\ZLibraryDownloader（非 Windows 退化为 ~/.config）。"""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return os.path.join(appdata, APP_NAME)
+    return os.path.join(os.path.expanduser("~"), ".config", APP_NAME.lower())
+
+
+def default_download_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), "Downloads", "ZLibrary")
+
+
+def env_domain() -> str:
+    """环境变量 ZLIB_DOMAIN（与参考项目同名，兼容其 .env 习惯）。"""
+    return (os.environ.get("ZLIB_DOMAIN") or "").strip()
+
+
+def env_proxy() -> str:
+    return (os.environ.get("ZLIB_PROXY") or "").strip()

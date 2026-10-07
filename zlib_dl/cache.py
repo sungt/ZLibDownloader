@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""缓存：搜索结果短时缓存（SQLite）、封面本地缓存。
+
+- 搜索结果：默认 5 分钟（设置可调），强制刷新绕过；
+- 今日新书：缓存键是本地日期，当天有效；
+- 封面：按 URL 的 sha1 存 cache/covers/，避免重复下载。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, Optional
+from urllib.parse import urlparse
+
+import requests
+
+from .logs import log
+
+_SEARCH_SCHEMA = 1
+
+
+class SearchCache:
+    """SQLite 键值缓存：value 为 JSON。"""
+
+    def __init__(self, path: str, *, ttl_seconds: int = 300, max_entries: int = 500) -> None:
+        self.path = path
+        self.default_ttl = max(0, int(ttl_seconds))
+        self.max_entries = max(10, int(max_entries))
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(path, check_same_thread=False, timeout=15)
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, created_at REAL)")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            self._conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+                               (str(_SEARCH_SCHEMA),))
+            self._conn.commit()
+
+    def get(self, key: str, *, ttl_seconds: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        ttl = self.default_ttl if ttl_seconds is None else ttl_seconds
+        if ttl <= 0:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT value, created_at FROM cache WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return None
+        if time.time() - float(row[1]) > ttl:
+            return None
+        try:
+            payload = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def put(self, key: str, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO cache(key,value,created_at) VALUES(?,?,?)",
+                               (key, json.dumps(payload, ensure_ascii=False), time.time()))
+            self._conn.commit()
+            count = int(self._conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0])
+            if count > self.max_entries:
+                self._conn.execute(
+                    "DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY created_at ASC LIMIT ?)",
+                    (count - self.max_entries,))
+                self._conn.commit()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM cache")
+            self._conn.commit()
+
+    def stats(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0])
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
+def search_cache_key(**parts) -> str:
+    clean = {k: v for k, v in sorted(parts.items()) if v not in (None, "", [], (), 0, False)}
+    return json.dumps(clean, ensure_ascii=False, sort_keys=True)
+
+
+class CoverCache:
+    """封面磁盘缓存：返回可直接给 Tk PhotoImage 的本地文件路径。"""
+
+    def __init__(self, directory: str, *, session=None, user_agent: str = "") -> None:
+        self.directory = directory
+        os.makedirs(directory, exist_ok=True)
+        self._session = session
+        self.user_agent = user_agent
+        self._memory: Dict[str, str] = {}
+        self._failed: Dict[str, float] = {}
+        self._guard = threading.RLock()
+        self.max_bytes = 100 * 1024 * 1024
+        self.max_age = 30 * 86400
+        self.proxy = ''
+
+    def configure_limits(self, megabytes, days):
+        self.max_bytes = max(20, int(megabytes)) * 1024 * 1024
+        self.max_age = max(1, int(days)) * 86400
+        self.trim()
+
+    def trim(self):
+        files, now = [], time.time()
+        for name in os.listdir(self.directory):
+            path = os.path.join(self.directory, name)
+            if not os.path.isfile(path) or name.endswith('.part'):
+                continue
+            try:
+                stat = os.stat(path)
+                if now - stat.st_mtime > self.max_age:
+                    os.remove(path)
+                else:
+                    files.append((stat.st_mtime, stat.st_size, path))
+            except OSError:
+                pass
+        total = sum(size for _, size, _ in files)
+        for _, size, path in sorted(files):
+            if total <= self.max_bytes:
+                break
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+        with self._guard:
+            self._memory = dict(list(self._memory.items())[-512:])
+            self._failed = {url: stamp for url, stamp in list(self._failed.items())[-512:] if now - stamp < 300}
+        return total
+
+    def _path_for(self, url: str, extension: str) -> str:
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
+        return os.path.join(self.directory, "%s%s" % (digest, extension))
+
+    def get(self, url: str, *, allow_download: bool = True) -> Optional[str]:
+        from .client import _transfer_lock
+        with _transfer_lock(self._path_for(url or '', '.lock'), None):
+            return self._get(url, allow_download=allow_download)
+
+    def _get(self, url: str, *, allow_download: bool = True) -> Optional[str]:
+        url = (url or "").strip()
+        if not url:
+            return None
+        cached = self._memory.get(url)
+        if cached and os.path.exists(cached):
+            os.utime(cached, None)
+            return cached
+        # 失败冷却，避免每行都重试
+        failed_at = self._failed.get(url)
+        if failed_at and time.time() - failed_at < 300:
+            return None
+        extension = os.path.splitext(urlparse(url).path)[1].lower()
+        if extension not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"):
+            extension = ".jpg"
+        path = self._path_for(url, extension)
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with self._guard:
+                self._memory[url] = path
+                self._memory = dict(list(self._memory.items())[-512:])
+            os.utime(path, None)
+            return path
+        if not allow_download:
+            return None
+        if self._download(url, path):
+            self._memory[url] = path
+            self.trim()
+            return path
+        with self._guard:
+            self._failed[url] = time.time()
+            self._failed = dict(list(self._failed.items())[-512:])
+        return None
+
+    def _download(self, url: str, path: str) -> bool:
+        session = self._session or requests
+        headers = {"User-Agent": self.user_agent} if self.user_agent else None
+        try:
+            kwargs = dict(headers=headers, timeout=(5, 20), stream=True)
+            if self.proxy:
+                kwargs['proxies'] = {'http': self.proxy, 'https': self.proxy}
+            response = session.get(url, **kwargs)
+        except requests.RequestException as exc:
+            log.debug("封面下载失败（%s）：%s", url, exc)
+            return False
+        try:
+            if response.status_code != 200:
+                return False
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if content_type and not content_type.startswith("image/"):
+                return False
+            tmp = path + ".part"
+            total = 0
+            with open(tmp, "wb") as handle:
+                for chunk in response.iter_content(16 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > 8 * 1024 * 1024:  # 封面不可能这么大
+                        handle.close()
+                        os.remove(tmp)
+                        return False
+                    handle.write(chunk)
+            if total < 64:
+                os.remove(tmp)
+                return False
+            os.replace(tmp, path)
+            return True
+        except (OSError, requests.RequestException) as exc:
+            log.debug("封面保存失败（%s）：%s", url, exc)
+            return False
+        finally:
+            response.close()
+
+    def clear(self) -> int:
+        removed = 0
+        try:
+            for name in os.listdir(self.directory):
+                path = os.path.join(self.directory, name)
+                if os.path.isfile(path):
+                    try:
+                        os.remove(path)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        self._memory.clear()
+        return removed

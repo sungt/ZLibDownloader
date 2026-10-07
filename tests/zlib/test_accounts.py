@@ -1,0 +1,274 @@
+# -*- coding: utf-8 -*-
+"""账户池单测：CRUD、会话隔离、状态机、额度与每日重置、调度选择、域名切换。"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+
+from tests.zlib.fake_http import FakeResponse, FakeSession
+from zlib_dl.accounts import AccountManager
+from zlib_dl.client import ZLibraryClient
+from zlib_dl.errors import BotProtectionError, EAPIError, NetworkError
+from zlib_dl.models import AccountStatus, DomainCheck, DomainStatus, Settings
+from zlib_dl.session import SessionStore
+from zlib_dl.storage import AppPaths
+
+LOGIN_OK = {"success": 1, "user": {"id": 42, "remix_userkey": "KEY", "email": "a@b.c"}}
+
+
+class StubDomains:
+    def __init__(self, best="https://zlib.bz", health=None):
+        self._best = best
+        self._health = health or {}
+
+    def best(self, force=False):
+        return DomainCheck(domain=self._best, status=DomainStatus.HEALTHY)
+
+    def domain_health(self, domain, force=False):
+        return self._health.get(domain, DomainCheck(domain=domain, status=DomainStatus.HEALTHY))
+
+
+class Backend:
+    """为每个账户生成独立 FakeSession 的工厂。profile 响应是动态的，
+    因此测试可以在客户端创建后修改返回值/异常。"""
+
+    def __init__(self):
+        self.sessions = {}
+        self.profiles = {}
+        self.login_payload = LOGIN_OK
+        self.profile_calls = 0
+
+    def set_profile(self, account_id, today, limit):
+        self.profiles[account_id] = {"success": 1, "user": {"downloads_today": today, "downloads_limit": limit}}
+
+    def set_profile_error(self, account_id, exc):
+        self.profiles[account_id] = exc
+
+    def factory(self, account, domain, cookies):
+        from tests.zlib.fake_http import json_response
+
+        account_id = account.record.id
+        session = FakeSession()
+        self.sessions[account_id] = session
+        session.add("POST", "/eapi/user/login",
+                    json_response(self.login_payload))
+
+        def profile_responder(url, kwargs, calls):
+            self.profile_calls += 1
+            if "old.example" in domain:
+                raise BotProtectionError(517, url)
+            profile = self.profiles.get(account_id)
+            if isinstance(profile, BaseException):
+                raise profile
+            if profile is None:
+                profile = {"success": 1, "user": {"downloads_today": 1, "downloads_limit": 10}}
+            return json_response(profile)
+
+        session.add("GET", "/eapi/user/profile", profile_responder)
+        session.add("GET", "https://old.example", FakeResponse(
+            200, b"<html><title>x - DiamWall</title></html>", {"Content-Type": "text/html"}))
+        return ZLibraryClient(domain=domain, cookies=cookies, session=session, download_retries=0)
+
+
+class AccountTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = self._tmp.name
+        self.paths = AppPaths(root=self.tmp).ensure()
+        self.backend = Backend()
+        self.manager = AccountManager(
+            paths=self.paths,
+            settings=Settings(),
+            domain_manager=StubDomains(),
+            client_factory=self.backend.factory,
+        )
+
+    def tearDown(self):
+        self.manager.close()
+        self._tmp.cleanup()
+
+
+class CrudTest(AccountTestCase):
+    def test_add_with_login_saves_session_but_never_password(self):
+        account = self.manager.add_account(name="主账号", email="a@b.c", password="SECRETPW")
+        self.assertEqual(account.status, AccountStatus.OK)
+        self.assertEqual(account.record.user_id, "42")
+        self.assertEqual(account.record.downloads_limit, 10)
+        stored = SessionStore(self.tmp).load(account.record.id)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.cookies["remix_userkey"], "KEY")
+        # 密码绝不能出现在任何落盘文件里
+        for root, _dirs, files in os.walk(self.tmp):
+            for name in files:
+                with open(os.path.join(root, name), "rb") as handle:
+                    self.assertNotIn(b"SECRETPW", handle.read(), os.path.join(root, name))
+
+    def test_add_without_credentials_is_not_logged_in(self):
+        account = self.manager.add_account(name="空账户", email="x@y.z")
+        self.assertEqual(account.status, AccountStatus.NOT_LOGGED_IN)
+        self.assertIsNone(self.manager.select_available_account())
+
+    def test_rename_enable_disable_delete(self):
+        account = self.manager.add_account(name="A", email="a@b.c", password="pw")
+        account_id = account.record.id
+        self.assertTrue(self.manager.rename_account(account_id, "备用"))
+        self.assertEqual(self.manager.get(account_id).display_name, "备用")
+        self.assertTrue(self.manager.set_enabled(account_id, False))
+        self.assertEqual(self.manager.get(account_id).status, AccountStatus.DISABLED)
+        self.assertTrue(self.manager.set_enabled(account_id, True))
+        self.assertNotEqual(self.manager.get(account_id).status, AccountStatus.DISABLED)
+        self.assertTrue(self.manager.delete_account(account_id))
+        self.assertIsNone(self.manager.get(account_id))
+        self.assertIsNone(SessionStore(self.tmp).load(account_id))
+
+    def test_persistence_across_restart(self):
+        account = self.manager.add_account(name="A", email="a@b.c", password="pw")
+        account_id = account.record.id
+        self.manager.save()
+        reopened = AccountManager(paths=self.paths, settings=Settings(),
+                                  domain_manager=StubDomains(), client_factory=self.backend.factory)
+        try:
+            loaded = reopened.get(account_id)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.record.email, "a@b.c")
+            self.assertTrue(loaded.has_session)
+        finally:
+            reopened.close()
+
+    def test_ids_are_sequential(self):
+        first = self.manager.add_account(name="A")
+        second = self.manager.add_account(name="B")
+        self.assertEqual(first.record.id, "account_001")
+        self.assertEqual(second.record.id, "account_002")
+
+
+class IsolationTest(AccountTestCase):
+    def test_sessions_do_not_leak_between_accounts(self):
+        a1 = self.manager.add_account(name="A", email="a@x", cookies={"remix_userid": "1", "remix_userkey": "KA"})
+        a2 = self.manager.add_account(name="B", email="b@x", cookies={"remix_userid": "2", "remix_userkey": "KB"})
+        self.manager.refresh_all()
+        s1 = self.backend.sessions[a1.record.id]
+        s2 = self.backend.sessions[a2.record.id]
+        last1 = [c for c in s1.calls if "/eapi/user/profile" in c.url][-1]
+        last2 = [c for c in s2.calls if "/eapi/user/profile" in c.url][-1]
+        self.assertEqual(last1.header("remix-userkey"), "KA")
+        self.assertEqual(last2.header("remix-userkey"), "KB")
+        self.assertEqual(last1.header("remix-userid"), "1")
+        self.assertNotIn("KB", [c.header("remix-userkey") for c in s1.calls])
+        self.assertNotIn("KA", [c.header("remix-userkey") for c in s2.calls])
+        # session 文件彼此独立
+        store = SessionStore(self.tmp)
+        self.assertEqual(store.load(a1.record.id).cookies["remix_userkey"], "KA")
+        self.assertEqual(store.load(a2.record.id).cookies["remix_userkey"], "KB")
+
+
+class StatusTest(AccountTestCase):
+    def test_auth_error_marks_session_expired(self):
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        self.backend.set_profile_error(account.record.id, EAPIError("Please login"))
+        with self.assertRaises(EAPIError):
+            self.manager.refresh_status(account.record.id)
+        self.assertEqual(self.manager.get(account.record.id).status, AccountStatus.SESSION_EXPIRED)
+
+    def test_network_error_marks_network(self):
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        self.backend.set_profile_error(account.record.id, NetworkError("timeout"))
+        with self.assertRaises(NetworkError):
+            self.manager.refresh_status(account.record.id)
+        self.assertEqual(self.manager.get(account.record.id).status, AccountStatus.NETWORK_ERROR)
+
+    def test_quota_error_marks_quota(self):
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        self.backend.set_profile_error(account.record.id, EAPIError("Daily limit reached"))
+        with self.assertRaises(EAPIError):
+            self.manager.refresh_status(account.record.id)
+        self.assertEqual(self.manager.get(account.record.id).status, AccountStatus.QUOTA_EXHAUSTED)
+
+    def test_domain_error_switches_domain_and_retries(self):
+        # 账户记录旧域名；旧域名被判定不可用，切换到新域名后 profile 成功
+        account = self.manager.add_account(name="A", email="a@b.c", password="pw")
+        account.record.domain = "https://old.example"
+        account.session.domain = "https://old.example"
+        self.manager.save()
+        self.manager._save_session(account)
+        manager = AccountManager(
+            paths=self.paths,
+            settings=Settings(),
+            domain_manager=StubDomains(best="https://zlib.gl", health={
+                "https://old.example": DomainCheck(domain="https://old.example", status=DomainStatus.DIAMWALL_BLOCKED),
+            }),
+            client_factory=self.backend.factory,
+        )
+        try:
+            manager.refresh_status(account.record.id, force=True)
+            self.assertEqual(manager.get(account.record.id).record.domain, "https://zlib.gl")
+            self.assertEqual(manager.get(account.record.id).status, AccountStatus.OK)
+        finally:
+            manager.close()
+
+    def test_quota_exhausted_then_daily_reset(self):
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        self.backend.set_profile(account.record.id, 10, 10)
+        self.manager.refresh_status(account.record.id)
+        self.assertEqual(account.status, AccountStatus.QUOTA_EXHAUSTED)
+        self.assertEqual(account.record.downloads_remaining, 0)
+        # 模拟“昨天刷新的额度”
+        account.record.quota_refreshed_at = "2000-01-01 09:00:00"
+        self.assertTrue(self.manager.apply_daily_reset())
+        self.assertEqual(account.status, AccountStatus.OK)
+        self.assertEqual(account.record.downloads_remaining, -1)
+
+    def test_mark_download_success_decrements_quota(self):
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        self.backend.set_profile(account.record.id, 8, 10)
+        self.manager.refresh_status(account.record.id)
+        self.manager.mark_download_success(account)
+        self.assertEqual(account.record.downloads_today, 9)
+        self.assertEqual(account.record.downloads_remaining, 1)
+        self.manager.mark_download_success(account)
+        self.assertEqual(account.record.downloads_remaining, 0)
+        self.assertEqual(account.status, AccountStatus.QUOTA_EXHAUSTED)
+
+
+class SchedulingTest(AccountTestCase):
+    def _make(self, name, today, limit, cookies_key="K"):
+        account = self.manager.add_account(name=name, cookies={"remix_userid": name, "remix_userkey": cookies_key})
+        self.backend.set_profile(account.record.id, today, limit)
+        self.manager.refresh_status(account.record.id)
+        return account
+
+    def test_picks_account_with_quota(self):
+        exhausted = self._make("耗尽", 10, 10)
+        usable = self._make("可用", 3, 10)
+        disabled = self._make("禁用", 0, 10)
+        self.manager.set_enabled(disabled.record.id, False)
+        chosen = self.manager.select_available_account()
+        self.assertEqual(chosen.record.id, usable.record.id)
+        self.assertEqual(self.manager.get(exhausted.record.id).status, AccountStatus.QUOTA_EXHAUSTED)
+
+    def test_exclude_and_none(self):
+        usable = self._make("可用", 3, 10)
+        self.assertIsNone(self.manager.select_available_account(exclude=[usable.record.id]))
+
+    def test_round_robin_prefers_least_recently_used(self):
+        first = self._make("A", 1, 10)
+        second = self._make("B", 1, 10)
+        first.record.last_used_at = "2026-01-01 00:00:00"
+        second.record.last_used_at = "2026-06-01 00:00:00"
+        chosen = self.manager.select_available_account()
+        self.assertEqual(chosen.record.id, first.record.id)
+
+    def test_quota_summary(self):
+        self._make("A", 3, 10)
+        self._make("B", 10, 10)
+        enabled, usable, remaining = self.manager.quota_summary()
+        self.assertEqual(enabled, 2)
+        self.assertEqual(usable, 1)
+        self.assertEqual(remaining, 7)
+
+
+if __name__ == "__main__":
+    unittest.main()

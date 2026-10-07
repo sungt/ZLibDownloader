@@ -1,0 +1,246 @@
+# -*- coding: utf-8 -*-
+"""今日新书页面：年份/语言筛选，按服务端新增时间排序及分页。"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from datetime import date
+from tkinter import messagebox, ttk
+from typing import Dict, List, Optional
+
+from .. import config
+from ..logs import log
+from ..models import Book, SearchPage
+from .widgets import action_button, BOOK_COLUMNS, DataTable, book_iid, book_row, language_label
+
+_LANGUAGE_LABEL_TO_CODE = {"简繁中文": config.LANGUAGE_ALL,
+                           **{config.LANGUAGE_LABELS[code]: code for code in config.LANGUAGE_API_NAMES}}
+
+NEW_BOOK_COLUMNS = [
+    ("title", "书名", 240),
+    ("author", "作者", 130),
+    ("publisher", "出版社", 130),
+    ("language", "语言", 100),
+    ("year", "年份", 56),
+    ("extension", "格式", 56),
+    ("size", "大小", 76),
+    ("date", "网站加入时间", 96),
+    ("book_id", "Book ID", 84),
+    ("hash", "Hash", 64),
+    ("status", "下载状态", 70),
+]
+
+
+class NewBooksMixin:
+    def _build_newbooks_page(self, parent) -> None:
+        toolbar = ttk.Frame(parent)
+        toolbar.pack(fill="x", pady=(0, 4))
+        ttk.Label(toolbar, text="最近收录", style="Heading.TLabel").pack(side="left", padx=(0, 10))
+        self.newbooks_refresh_button = action_button(toolbar, text="刷新收录", icon='refresh', role='primary', command=lambda: self.refresh_newbooks(force=True))
+        self.newbooks_refresh_button.pack(side="left", padx=2)
+        ttk.Label(toolbar, text="按网站新增顺序；不保证今天添加", style="Muted.TLabel").pack(side="left", padx=12)
+        action_button(toolbar, text="显示列", command=lambda: self.newbooks_table.show_columns_menu()).pack(side="right")
+        filters = ttk.Frame(parent)
+        filters.pack(fill="x", pady=(6, 10))
+        ttk.Label(filters, text="出版年份：").pack(side="left")
+        saved_filter = self.ctx.settings.newbooks_filter
+        self.newbooks_year_from = tk.StringVar(master=self.root, value=str(saved_filter.get("start", date.today().year - 1)))
+        self.newbooks_year_to = tk.StringVar(master=self.root, value=str(saved_filter.get("end", date.today().year)))
+        start_box = ttk.Spinbox(filters, from_=1, to=9999, width=6, textvariable=self.newbooks_year_from)
+        start_box.pack(side="left")
+        start_box.bind("<Return>", lambda event: self.refresh_newbooks(force=False))
+        ttk.Label(filters, text="至").pack(side="left", padx=4)
+        end_box = ttk.Spinbox(filters, from_=1, to=9999, width=6, textvariable=self.newbooks_year_to)
+        end_box.pack(side="left")
+        end_box.bind("<Return>", lambda event: self.refresh_newbooks(force=False))
+        ttk.Label(filters, text="语言：").pack(side="left", padx=(12, 0))
+        saved_language = saved_filter.get("language", "简繁中文")
+        self.newbooks_language_var = tk.StringVar(master=self.root,
+            value=saved_language if saved_language in _LANGUAGE_LABEL_TO_CODE or saved_language == '组合语言' else "简繁中文")
+        combo = ttk.Combobox(filters, textvariable=self.newbooks_language_var, width=12, state="readonly",
+                             values=list(_LANGUAGE_LABEL_TO_CODE))
+        combo.pack(side="left")
+        combo.bind("<<ComboboxSelected>>", lambda event: self.refresh_newbooks(force=False))
+        from .newbooks_tools import choose_languages, build_tools, more_menu
+        action_button(filters, text='组合语言', icon='language', command=lambda: choose_languages(self)).pack(side='left', padx=3)
+        action_button(filters, text="应用筛选", icon="check", command=lambda: self.refresh_newbooks(force=False)).pack(side="left", padx=6)
+
+        actions = ttk.Frame(parent)
+        actions.pack(fill="x", pady=(0, 4))
+        self.newbooks_download_button = action_button(actions, text="立即下载 0 本", icon='download', role='primary', command=lambda: self._newbooks_add(True))
+        self.newbooks_download_button.pack(side='left', padx=2)
+        self.newbooks_plan_button = action_button(actions, text="加入待开始队列", icon='queue', role='accent', command=lambda: self._newbooks_add(False))
+        self.newbooks_plan_button.pack(side='left', padx=2)
+        more = action_button(actions, text='更多操作', icon='settings', command=lambda: more_menu(self, more))
+        more.pack(side='right')
+        ttk.Label(actions, text="下载模式：").pack(side="left", padx=(12, 0))
+        self.newbooks_download_mode_var = tk.StringVar(master=self.root, value=config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
+        ttk.Combobox(actions, textvariable=self.newbooks_download_mode_var, state="readonly", width=18,
+                     values=list(config.DOWNLOAD_MODES.values())).pack(side="left")
+
+        self.newbooks_table = DataTable(parent, columns=[('checked', '选择', 44), *NEW_BOOK_COLUMNS], height=18,
+                                        on_double_click=self._newbooks_double_click)
+        self.newbooks_table.frame.pack(fill="both", expand=True)
+        footer = ttk.Frame(parent)
+        footer.pack(side="bottom", before=self.newbooks_table.frame, fill="x", pady=(8, 0))
+        self.newbooks_prev = action_button(footer, text="上一页", state="disabled",
+                                          command=lambda: self.refresh_newbooks(force=False, page=max(1, self._newbooks_page - 1)))
+        self.newbooks_prev.pack(side="left")
+        self.newbooks_next = action_button(footer, text="下一页", state="disabled",
+                                          command=lambda: self.refresh_newbooks(force=False, page=self._newbooks_page + 1))
+        self.newbooks_next.pack(side="left", padx=4)
+        self.newbooks_jump_var = tk.StringVar(master=self.root, value='1')
+        jump = ttk.Entry(footer, textvariable=self.newbooks_jump_var, width=4)
+        jump.pack(side='left', padx=3)
+        jump.bind('<Return>', lambda e: self.jump_newbook_page())
+        action_button(footer, text='跳页', icon='right', command=self.jump_newbook_page).pack(side='left')
+        action_button(filters, text='离线', icon='book', command=lambda: self.refresh_newbooks(force=False, offline=True)).pack(side='left', padx=3)
+        self.newbooks_status_var = tk.StringVar(master=self.root, value="选择语言，点击“刷新今日新书”获取书目")
+        ttk.Label(footer, textvariable=self.newbooks_status_var, style="Muted.TLabel", wraplength=470).pack(side="left", padx=12)
+        self._newbooks_books: Dict[str, Book] = {}
+        self._newbooks_loaded = False
+        self._newbooks_page = 1
+        self._newbooks_request_id = 0
+        self._newbooks_applied_filter = None
+        build_tools(self, parent, actions)
+
+    # —— 行为 ——
+
+    def _on_show_newbooks(self) -> None:
+        self._refresh_book_download_markers()
+        if not self._newbooks_loaded:
+            self.refresh_newbooks(force=False)
+
+    def _quick_language(self, code: str) -> None:
+        self.newbooks_language_var.set(config.LANGUAGE_LABELS[code])
+        self.refresh_newbooks(force=False)
+
+    def refresh_newbooks(self, *, force: bool, page: int = 1, offline=False) -> None:
+        language = _LANGUAGE_LABEL_TO_CODE.get(self.newbooks_language_var.get(), config.LANGUAGE_ALL)
+        try:
+            start, end = int(self.newbooks_year_from.get()), int(self.newbooks_year_to.get())
+            if not 1 <= start <= end <= 9999:
+                raise ValueError()
+        except ValueError:
+            messagebox.showinfo("新书年份", "请输入有效的出版年份范围，起始年份不能大于结束年份", parent=self.root)
+            return
+        languages = self._newbooks_languages if self.newbooks_language_var.get() == '组合语言' else None
+        current_filter = (start, end, language, tuple(languages or []))
+        if current_filter != self._newbooks_applied_filter:
+            page = 1
+        self._newbooks_applied_filter = current_filter
+        self.ctx.settings.newbooks_filter = {"start": start, "end": end, "language": self.newbooks_language_var.get(), 'languages': list(languages or [])}
+        try:
+            self.ctx.config_manager.save(self.ctx.settings)
+        except OSError as exc:
+            log.warning("保存新书筛选失败：%s", exc)
+        self._newbooks_request_id += 1
+        request_id = self._newbooks_request_id
+        self.newbooks_status_var.set("正在获取今日新书…")
+        self.newbooks_prev.configure(state="disabled")
+        self.newbooks_next.configure(state="disabled")
+
+        def work():
+            kwargs = dict(force=force, language_filter=language, page=page, year_from=start, year_to=end)
+            if languages is not None:
+                kwargs['languages'] = languages
+            if offline:
+                kwargs['offline'] = True
+            return self.ctx.newbooks.fetch_today(**kwargs)
+
+        def done(page: SearchPage):
+            if request_id != self._newbooks_request_id:
+                return
+            self._newbooks_loaded = True
+            self._show_newbooks(page)
+
+        def failed(exc):
+            if request_id != self._newbooks_request_id:
+                return
+            self._newbooks_loaded = False
+            self.newbooks_status_var.set("获取今日新书失败：%s" % exc)
+            self.newbooks_prev.configure(state='normal' if self._newbooks_page > 1 else 'disabled')
+            total = self._newbooks_raw_page.total_pages if self._newbooks_raw_page else 0
+            self.newbooks_next.configure(state='normal' if total > self._newbooks_page else 'disabled')
+            log.warning("获取今日新书失败：%s", exc)
+
+        self.run_async(work, on_done=done, on_error=failed, name="今日新书", silent_error=not force)
+
+    def _show_newbooks(self, page: SearchPage) -> None:
+        from .newbooks_tools import apply_local
+        self._newbooks_raw_page = page
+        apply_local(self)
+
+    def _render_newbooks(self, page: SearchPage) -> None:
+        self._newbooks_page = page.page
+        self.newbooks_table.clear()
+        self._newbooks_books.clear()
+        cover_pairs = []
+        for index, book in enumerate(page.books):
+            iid = book_iid("n", book)
+            self._newbooks_books[iid] = book
+            values = dict(zip((c[0] for c in BOOK_COLUMNS), book_row(book)))
+            values["date"] = book.date or "未提供"
+            row = [values[key] for key, title, width in NEW_BOOK_COLUMNS]
+            tags = (("odd",) if index % 2 else ())
+            self.newbooks_table.add(row, iid=iid, tags=tags, text="新")
+            cover_pairs.append((book.cover, iid))
+        hint = "（当天缓存）" if page.from_cache else ""
+        if not page.books:
+            self.newbooks_status_var.set("此年份/语言范围暂无新书%s" % hint)
+        else:
+            self.newbooks_status_var.set("找到 %d 本，共 %s 条 / %s 页，当前第 %d 页%s" %
+                                         (len(page.books), page.total_items or "?", page.total_pages or "?", page.page, hint))
+        self.newbooks_prev.configure(state="normal" if page.page > 1 else "disabled")
+        self.newbooks_next.configure(state="normal" if page.total_pages > page.page else "disabled")
+        self.load_covers(cover_pairs)
+        self._refresh_book_download_markers()
+        self.newbooks_jump_var.set(str(page.page))
+
+    def _selected_newbooks(self) -> List[Book]:
+        return [self._newbooks_books[iid] for iid in self.newbooks_table.selected() if iid in self._newbooks_books]
+
+    def _newbooks_add(self, start: bool) -> None:
+        books = self._selected_newbooks()
+        if not books:
+            messagebox.showinfo("今日新书", "请先选择图书", parent=self.root)
+            return
+        added = self.add_books_to_queue(books, source="newbooks", planned=not start)
+        if added and start:
+            self.show_page("queue")
+
+    def _newbooks_detail(self) -> None:
+        books = self._selected_newbooks()
+        book = self._newbooks_books.get(self.newbooks_table.tree.focus()) or (books[0] if len(books) == 1 else None)
+        if book is None:
+            messagebox.showinfo("图书详情", "请先选择图书", parent=self.root)
+            return
+        self.show_book_detail_dialog(book)
+
+    def _newbooks_double_click(self, event) -> None:
+        if self.newbooks_table.tree.identify_column(event.x) == '#1':
+            return 'break'
+        iid = self.newbooks_table.tree.identify_row(event.y)
+        book = self._newbooks_books.get(iid)
+        if book is not None:
+            self.show_book_detail_dialog(book)
+        return 'break'
+
+    def jump_newbook_page(self):
+        try:
+            page = int(self.newbooks_jump_var.get())
+            total = self._newbooks_raw_page.total_pages if self._newbooks_raw_page else 0
+            if page < 1 or total and page > total:
+                raise ValueError()
+        except ValueError:
+            messagebox.showinfo('跳页', '请输入结果范围内的页码', parent=self.root)
+            return
+        self.refresh_newbooks(force=False, page=page)
+
+    def apply_newbook_preset(self, preset, *, offline=False):
+        self.newbooks_year_from.set(str(preset.get('start', date.today().year - 1)))
+        self.newbooks_year_to.set(str(preset.get('end', date.today().year)))
+        self.newbooks_language_var.set(preset.get('language', '简繁中文'))
+        self._newbooks_languages = list(preset.get('languages', []))
+        self.show_page('newbooks')
+        self.refresh_newbooks(force=False, offline=offline)

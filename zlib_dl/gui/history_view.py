@@ -1,0 +1,222 @@
+# -*- coding: utf-8 -*-
+"""下载历史页面：本地 SQLite 记录，支持筛选、打开、重新下载、删除。"""
+
+from __future__ import annotations
+
+import os
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import Dict, List
+
+from ..logs import log
+from ..models import Book, HistoryEntry
+from ..netutil import human_size
+from .widgets import action_button, DataTable
+
+
+class HistoryMixin:
+    def _build_history_page(self, parent) -> None:
+        header = ttk.Frame(parent)
+        header.pack(fill="x", pady=(0, 10))
+        ttk.Label(header, text="下载历史", style="Heading.TLabel").pack(side="left")
+        action_button(header, text="显示列", command=lambda: self.history_table.show_columns_menu()).pack(side="right")
+        filters = ttk.Frame(parent)
+        filters.pack(fill="x", pady=(0, 4))
+        ttk.Label(filters, text="书名/ID：").pack(side="left")
+        self.history_query_var = tk.StringVar(master=self.root)
+        ttk.Entry(filters, textvariable=self.history_query_var, width=18).pack(side="left")
+        ttk.Label(filters, text="作者：").pack(side="left", padx=(6, 0))
+        self.history_author_var = tk.StringVar(master=self.root)
+        ttk.Entry(filters, textvariable=self.history_author_var, width=12).pack(side="left")
+        extra_filters = ttk.Frame(parent)
+        extra_filters.pack(fill="x", pady=(4, 10))
+        ttk.Label(extra_filters, text="账户：").pack(side="left")
+        self.history_account_var = tk.StringVar(master=self.root)
+        self.history_account_combo = ttk.Combobox(extra_filters, textvariable=self.history_account_var, width=10)
+        self.history_account_combo.pack(side='left')
+        ttk.Label(extra_filters, text="格式：").pack(side="left", padx=(12, 0))
+        self.history_format_var = tk.StringVar(master=self.root, value="全部")
+        ttk.Combobox(extra_filters, textvariable=self.history_format_var, width=7, state="readonly",
+                     values=["全部", "EPUB", "PDF", "MOBI", "AZW3", "TXT"]).pack(side="left")
+        ttk.Label(extra_filters, text="YYYY-MM-DD：").pack(side="left", padx=(12, 0))
+        self.history_from_var = tk.StringVar(master=self.root)
+        ttk.Entry(extra_filters, textvariable=self.history_from_var, width=11).pack(side="left")
+        ttk.Label(extra_filters, text="至").pack(side="left", padx=4)
+        self.history_to_var = tk.StringVar(master=self.root)
+        ttk.Entry(extra_filters, textvariable=self.history_to_var, width=11).pack(side="left")
+        action_button(filters, text="查询", command=self.refresh_history).pack(side="left", padx=4)
+        action_button(filters, text="重置", command=self._reset_history_filters).pack(side="left")
+
+        actions = ttk.Frame(parent)
+        actions.pack(fill="x", pady=(0, 4))
+        self.history_action_buttons = {}
+        for label, callback in [('打开文件', self._history_open_file), ('打开目录', self._history_open_dir),
+                ('重新下载', self._history_redownload), ('删除历史记录', self._history_delete)]:
+            button = action_button(actions, text=label, command=callback)
+            button.pack(side='left', padx=2)
+            self.history_action_buttons[label] = button
+        action_button(actions, text="清空历史", command=self._history_clear).pack(side="left", padx=2)
+        action_button(actions, text='导出历史', icon='save', command=self.export_history).pack(side='left', padx=2)
+
+        self.history_table = DataTable(parent, columns=[('checked', '选择', 44),
+            ("time", "下载时间", 140), ("title", "书名", 240), ("author", "作者", 130),
+            ("extension", "格式", 60), ("size", "大小", 80), ("account", "账号", 110),
+            ("path", "文件路径", 360),
+        ], height=18, on_double_click=self._history_double_click)
+        self.history_table.frame.pack(fill="both", expand=True)
+        self.history_status_var = tk.StringVar(master=self.root, value="")
+        ttk.Label(parent, textvariable=self.history_status_var, style="Muted.TLabel").pack(
+            side="bottom", before=self.history_table.frame, fill="x", pady=(6, 0))
+        self._history_entries: Dict[str, HistoryEntry] = {}
+        from .table_tools import CheckSelection
+        self.history_checks = CheckSelection(self.history_table, changed=self.sync_history_actions)
+        self._history_page = 1
+        self._history_filters = None
+        footer = ttk.Frame(parent)
+        footer.pack(side='bottom', before=self.history_table.frame, fill='x', pady=4)
+        self.history_prev = action_button(footer, text='上一页', command=lambda: self.refresh_history(self._history_page - 1))
+        self.history_prev.pack(side='left')
+        self.history_next = action_button(footer, text='下一页', command=lambda: self.refresh_history(self._history_page + 1))
+        self.history_next.pack(side='left', padx=3)
+        self.history_page_var = tk.StringVar(master=self.root, value='1')
+        ttk.Entry(footer, textvariable=self.history_page_var, width=4).pack(side='left', padx=3)
+        action_button(footer, text='跳页', icon='right', command=self.jump_history_page).pack(side='left')
+        action_button(footer, text='全选本页', command=self.history_checks.select_all).pack(side='left', padx=3)
+        action_button(footer, text='取消选择', command=self.history_checks.clear).pack(side='left')
+
+    def _on_show_history(self) -> None:
+        self.history_account_combo.configure(values=['', *[a.display_name for a in self.ctx.accounts.accounts()]])
+        self.refresh_history()
+
+    def _reset_history_filters(self) -> None:
+        for var in (self.history_query_var, self.history_author_var, self.history_account_var,
+                    self.history_from_var, self.history_to_var):
+            var.set("")
+        self.history_format_var.set("全部")
+        self.refresh_history()
+
+    def refresh_history(self, page=None) -> None:
+        fmt = self.history_format_var.get()
+        filters = dict(
+            query=self.history_query_var.get().strip(),
+            author=self.history_author_var.get().strip(),
+            account=self.history_account_var.get().strip(),
+            extension=("" if fmt == "全部" else fmt),
+            date_from=self.history_from_var.get().strip(),
+            date_to=self.history_to_var.get().strip(),
+        )
+        if filters != self._history_filters:
+            page = 1
+        self._history_filters = filters
+        try:
+            count = self.ctx.db.history_count(**filters)
+        except ValueError as exc:
+            messagebox.showinfo('历史日期', str(exc), parent=self.root)
+            return
+        pages = max(1, (count + 99) // 100)
+        self._history_page = max(1, min(pages, int(page if page is not None else self._history_page)))
+        entries = self.ctx.db.history(**filters, limit=100, offset=(self._history_page - 1) * 100)
+        selected, scroll = self.history_table.selected(), self.history_table.tree.yview()
+        self.history_table.clear()
+        self._history_entries.clear()
+        for index, entry in enumerate(entries):
+            iid = "h-%d" % entry.id
+            self._history_entries[iid] = entry
+            tags = ("odd",) if index % 2 else ()
+            self.history_table.add((
+                entry.downloaded_at, entry.title, entry.author,
+                (entry.extension or "").upper(), human_size(entry.filesize),
+                entry.account_name or entry.account_id, entry.file_path,
+            ), iid=iid, tags=tags, text="书")
+        self.history_table.tree.selection_set([iid for iid in selected if self.history_table.exists(iid)])
+        self.history_checks.sync()
+        if scroll:
+            self.history_table.tree.yview_moveto(scroll[0])
+        self.history_status_var.set('共 %d 条 · 第 %d / %d 页 · 本页 %d 条' % (count, self._history_page, pages, len(entries)))
+        self.history_prev.configure(state='normal' if self._history_page > 1 else 'disabled')
+        self.history_next.configure(state='normal' if self._history_page < pages else 'disabled')
+        self.history_page_var.set(str(self._history_page))
+
+    def jump_history_page(self):
+        try:
+            page = int(self.history_page_var.get())
+            if page < 1:
+                raise ValueError()
+        except ValueError:
+            messagebox.showinfo('跳页', '请输入正整数页码', parent=self.root)
+            return
+        self.refresh_history(page)
+
+    # —— 操作 ——
+
+    def _selected_history(self) -> List[HistoryEntry]:
+        return [self._history_entries[iid] for iid in self.history_table.selected() if iid in self._history_entries]
+
+    def sync_history_actions(self):
+        count = len(self._selected_history())
+        for label, button in self.history_action_buttons.items():
+            enabled = count == 1 if label in ('打开文件', '打开目录') else count > 0
+            button.configure(state='normal' if enabled else 'disabled')
+
+    def _history_double_click(self, event):
+        tree = self.history_table.tree
+        if tree.identify_column(event.x) != '#1':
+            entry = self._history_entries.get(tree.identify_row(event.y))
+            if entry:
+                self.open_path(entry.file_path)
+        return 'break'
+
+    def _history_open_file(self) -> None:
+        entries = self._selected_history()
+        if not entries:
+            messagebox.showinfo("打开文件", "请先选择记录", parent=self.root)
+            return
+        self.open_path(entries[0].file_path)
+
+    def _history_open_dir(self) -> None:
+        entries = self._selected_history()
+        if not entries:
+            messagebox.showinfo("打开目录", "请先选择记录", parent=self.root)
+            return
+        path = os.path.dirname(entries[0].file_path) if entries[0].file_path else self.ctx.settings.download_dir
+        self.open_directory(path)
+
+    def _history_redownload(self) -> None:
+        entries = self._selected_history()
+        if not entries:
+            messagebox.showinfo("重新下载", "请先选择记录", parent=self.root)
+            return
+        books = []
+        for entry in entries:
+            if not entry.book_id:
+                continue
+            books.append(Book(id=entry.book_id, hash=entry.book_hash, title=entry.title,
+                              author=entry.author, language=entry.language, extension=entry.extension,
+                              filesize=entry.filesize))
+        if not books:
+            messagebox.showwarning("重新下载", "选中的记录缺少 Book ID/Hash，无法重新下载。可先打开网页手动下载。",
+                                   parent=self.root)
+            return
+        added = self.add_books_to_queue(books, source="history")
+        if added:
+            self.show_page("queue")
+
+    def _history_delete(self) -> None:
+        entries = self._selected_history()
+        if not entries:
+            messagebox.showinfo("删除记录", "请先选择记录", parent=self.root)
+            return
+        if not messagebox.askyesno("删除记录", "确定删除选中的 %d 条历史记录吗？\n（只删除记录，不删除文件）" % len(entries),
+                                   parent=self.root):
+            return
+        for entry in entries:
+            self.ctx.db.delete_history(entry.id)
+        log.info("已删除 %d 条下载历史", len(entries))
+        self.refresh_history()
+
+    def _history_clear(self) -> None:
+        if not messagebox.askyesno("清空历史", "确定清空全部下载历史吗？\n（本地已下载书库不受影响，仍用于重复检测）",
+                                   parent=self.root):
+            return
+        self.ctx.db.clear_history()
+        self.refresh_history()

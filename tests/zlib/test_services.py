@@ -1,0 +1,361 @@
+# -*- coding: utf-8 -*-
+"""语言判定、缓存、搜索/今日新书服务单测。"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import unittest
+
+from tests.zlib.fake_http import FakeResponse, FakeSession, json_response
+from zlib_dl import config
+from zlib_dl.cache import CoverCache, SearchCache, search_cache_key
+from zlib_dl.client import ZLibraryClient
+from zlib_dl.errors import NotLoggedInError, ParseError, HTTPStatusError
+from zlib_dl.language import classify_language, detect_chinese_variant, matches_filter
+from zlib_dl.models import Book, Settings
+from zlib_dl.services.newbooks import NewBookService, seconds_until_midnight
+from zlib_dl.services.search import SearchService
+
+DOMAIN = "https://zlib.bz"
+
+SIMPLIFIED_BOOK = {
+    "id": 1, "hash": "aa", "title": "中国现代小说史", "author": "夏志清",
+    "language": "Chinese", "extension": "epub", "filesize": 100,
+    "description": "这是一部关于中国现代小说的书，讲述了文学的发展。", "publisher": "浙江人民出版社",
+}
+TRADITIONAL_BOOK = {
+    "id": 2, "hash": "bb", "title": "中國現代小說史", "author": "夏志清",
+    "language": "Chinese", "extension": "epub", "filesize": 100,
+    "description": "這是一部關於中國現代小說的書，講述了文學的發展。", "publisher": "浙江人民出版社",
+}
+ENGLISH_BOOK = {
+    "id": 3, "hash": "cc", "title": "Dune", "author": "Frank Herbert",
+    "language": "English", "extension": "epub", "filesize": 100,
+}
+
+
+class LanguageTest(unittest.TestCase):
+    def test_mainstream_languages_and_regional_codes_override_title_characters(self):
+        groups = {
+            config.LANGUAGE_EN: ("English", "en-US"),
+            config.LANGUAGE_JA: ("Japanese", "ja-JP", "jpn", "日本語"),
+            config.LANGUAGE_DE: ("German", "de_DE", "deu", "Deutsch"),
+            config.LANGUAGE_FR: ("French", "fr-FR", "fra", "Français"),
+            config.LANGUAGE_ES: ("Spanish", "es-ES", "spa", "Español"),
+            config.LANGUAGE_KO: ("Korean", "ko-KR", "kor", "한국어"),
+        }
+        for code, names in groups.items():
+            for name in names:
+                with self.subTest(language=name):
+                    classified = classify_language(name, title="国学中国學漢書體")
+                    self.assertEqual(classified, code)
+                    self.assertTrue(matches_filter(classified, code))
+                    self.assertFalse(matches_filter(classified, config.LANGUAGE_ZH_HANS))
+
+    def test_explicit_traditional_and_simplified_language_names(self):
+        for language in ("Traditional Chinese", "Chinese (Traditional)", "繁體中文"):
+            self.assertEqual(classify_language(language, title="简体标题"), config.LANGUAGE_ZH_HANT)
+        self.assertEqual(classify_language("Simplified Chinese"), config.LANGUAGE_ZH_HANS)
+
+    def test_variant_detection(self):
+        self.assertEqual(detect_chinese_variant("这是一部中国现代小说史，讲述了发展"), config.LANGUAGE_ZH_HANS)
+        self.assertEqual(detect_chinese_variant("這是一部中國現代小說史，講述了發展"), config.LANGUAGE_ZH_HANT)
+        self.assertIsNone(detect_chinese_variant("模糊文段"))
+        self.assertIsNone(detect_chinese_variant(""))
+
+    def test_classify(self):
+        self.assertEqual(classify_language("Chinese", title="中国现代小说"), config.LANGUAGE_ZH_HANS)
+        self.assertEqual(classify_language("Chinese", title="中國現代小說"), config.LANGUAGE_ZH_HANT)
+        self.assertEqual(classify_language("Chinese", title="人山海"), config.LANGUAGE_ZH_UNKNOWN)
+        self.assertEqual(classify_language("English", title="Dune"), config.LANGUAGE_EN)
+        self.assertEqual(classify_language("", title="Dune"), config.LANGUAGE_OTHER)
+        self.assertEqual(classify_language("Russian", title="Война"), config.LANGUAGE_OTHER)
+
+    def test_filter_keeps_undetermined_chinese(self):
+        self.assertTrue(matches_filter(config.LANGUAGE_ZH_UNKNOWN, config.LANGUAGE_ZH_HANS))
+        self.assertTrue(matches_filter(config.LANGUAGE_ZH_UNKNOWN, config.LANGUAGE_ZH_HANT))
+        self.assertFalse(matches_filter(config.LANGUAGE_EN, config.LANGUAGE_ZH_HANS))
+        self.assertTrue(matches_filter(config.LANGUAGE_ZH_HANS, config.LANGUAGE_ZH_HANS))
+        self.assertFalse(matches_filter(config.LANGUAGE_ZH_HANT, config.LANGUAGE_ZH_HANS))
+        self.assertTrue(matches_filter(config.LANGUAGE_ALL, config.LANGUAGE_ALL))
+
+
+class SearchCacheTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.cache = SearchCache(os.path.join(self._tmp.name, "c.db"), ttl_seconds=60)
+
+    def tearDown(self):
+        self.cache.close()
+        self._tmp.cleanup()
+
+    def test_put_get_expiry_clear(self):
+        self.cache.put("k", {"v": 1})
+        self.assertEqual(self.cache.get("k"), {"v": 1})
+        self.assertIsNone(self.cache.get("k", ttl_seconds=0))
+        self.assertIsNone(self.cache.get("missing"))
+        self.cache.clear()
+        self.assertIsNone(self.cache.get("k"))
+
+    def test_prune(self):
+        cache = SearchCache(os.path.join(self._tmp.name, "p.db"), max_entries=10)
+        for index in range(30):
+            cache.put("k%d" % index, {"v": index})
+        self.assertLessEqual(cache.stats(), 10)
+        cache.close()
+
+    def test_key_is_stable_and_order_independent(self):
+        self.assertEqual(search_cache_key(a=1, b="x"), search_cache_key(b="x", a=1))
+        self.assertNotEqual(search_cache_key(a=1), search_cache_key(a=2))
+        self.assertEqual(search_cache_key(a=1, empty=""), search_cache_key(a=1))
+
+
+class CoverCacheTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.session = FakeSession()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _png(self, size=200):
+        return b"\x89PNG\r\n\x1a\n" + b"x" * size
+
+    def test_download_and_reuse(self):
+        self.session.add("GET", "https://covers.example/a.jpg",
+                         FakeResponse(200, self._png(), {"Content-Type": "image/jpeg"}))
+        cache = CoverCache(self._tmp.name, session=self.session)
+        path = cache.get("https://covers.example/a.jpg")
+        self.assertIsNotNone(path)
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(len(self.session.calls), 1)
+        again = cache.get("https://covers.example/a.jpg")
+        self.assertEqual(path, again)
+        self.assertEqual(len(self.session.calls), 1, "第二次应命中缓存")
+
+    def test_rejects_non_image_and_tiny(self):
+        cache = CoverCache(self._tmp.name, session=self.session)
+        self.session.add("GET", "https://covers.example/b.jpg",
+                         FakeResponse(200, b"not an image" * 10, {"Content-Type": "text/html"}))
+        self.assertIsNone(cache.get("https://covers.example/b.jpg"))
+        self.session.add("GET", "https://covers.example/c.jpg",
+                         FakeResponse(200, b"x", {"Content-Type": "image/jpeg"}))
+        self.assertIsNone(cache.get("https://covers.example/c.jpg"))
+
+
+class SearchServiceTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.session = FakeSession()
+        self.session.add("POST", "/eapi/book/search", json_response({
+            "success": 1,
+            "books": [SIMPLIFIED_BOOK, TRADITIONAL_BOOK, ENGLISH_BOOK],
+            "pagination": {"current": 1, "total_pages": 2, "total_items": 3},
+        }))
+        self.client = ZLibraryClient(domain=DOMAIN, session=self.session)
+        self.cache = SearchCache(os.path.join(self._tmp.name, "s.db"))
+        self.settings = Settings(cache_enabled=True, search_cache_ttl=300)
+        self.service = SearchService(cache=self.cache, settings_provider=lambda: self.settings,
+                                     anonymous_client=self.client)
+
+    def tearDown(self):
+        self.cache.close()
+        self._tmp.cleanup()
+
+    def test_search_classifies_languages(self):
+        page = self.service.search("小说")
+        classified = {b.id: b.language_classified for b in page.books}
+        self.assertEqual(classified["1"], config.LANGUAGE_ZH_HANS)
+        self.assertEqual(classified["2"], config.LANGUAGE_ZH_HANT)
+        self.assertEqual(classified["3"], config.LANGUAGE_EN)
+
+    def test_language_filter(self):
+        page = self.service.search("小说", language_filter=config.LANGUAGE_ZH_HANS, force=True)
+        self.assertEqual([b.id for b in page.books], ["1"])
+        page = self.service.search("小说", language_filter=config.LANGUAGE_ZH_HANT, force=True)
+        self.assertEqual([b.id for b in page.books], ["2"])
+        page = self.service.search("小说", language_filter=config.LANGUAGE_ALL, force=True)
+        self.assertEqual(len(page.books), 3)
+
+    def test_cache_hit_and_force(self):
+        first = self.service.search("小说")
+        self.assertFalse(first.from_cache)
+        second = self.service.search("小说")
+        self.assertTrue(second.from_cache)
+        self.assertEqual(len(self.session.calls), 1)
+        self.service.search("小说", force=True)
+        self.assertEqual(len(self.session.calls), 2)
+
+    def test_cache_disabled_by_settings(self):
+        self.settings.cache_enabled = False
+        self.service.search("小说")
+        self.service.search("小说")
+        self.assertEqual(len(self.session.calls), 2)
+
+    def test_sort_books(self):
+        books = [Book(title="b", year="2000", filesize=5), Book(title="a", year="2010", filesize=9)]
+        self.assertEqual([b.title for b in self.service.sort_books(books, "title")], ["a", "b"])
+        self.assertEqual([b.title for b in self.service.sort_books(books, "size")], ["a", "b"])
+        self.assertEqual([b.title for b in self.service.sort_books(books, "year")], ["a", "b"])
+
+    def test_sort_size_format_and_numeric_id_in_both_directions(self):
+        books = [Book(id="10", extension="PDF", filesize=900 * 1024),
+                 Book(id="2", extension="epub", filesize=1024 * 1024),
+                 Book(id="30", extension=".EPUB", filesize=20 * 1024)]
+        def ids(key, reverse):
+            return [b.id for b in self.service.sort_books(books, key, reverse=reverse)]
+        self.assertEqual(ids("大小", False), ["30", "10", "2"])
+        self.assertEqual(ids("大小", True), ["2", "10", "30"])
+        self.assertEqual(ids("格式", False), ["2", "30", "10"])
+        self.assertEqual(ids("格式", True), ["10", "2", "30"])
+        self.assertEqual(ids("Book ID", False), ["2", "10", "30"])
+        self.assertEqual([b.id for b in books], ["10", "2", "30"])
+
+
+class FakeAccount:
+    def __init__(self, client):
+        self.record = type("R", (), {"id": "account_001"})()
+        self._client = client
+
+    @property
+    def display_name(self):
+        return "测试账户"
+
+
+class NewBookServiceTest(unittest.TestCase):
+    def test_six_languages_send_server_filters_preserve_books_and_separate_cache(self):
+        session = FakeSession()
+        foreign = [dict(ENGLISH_BOOK, id=str(index), language=api_name.title())
+                   for index, (code, api_name) in enumerate(config.LANGUAGE_API_NAMES.items(), start=10)
+                   if code not in (config.LANGUAGE_ZH_HANS, config.LANGUAGE_ZH_HANT)]
+        session.add_json("POST", "/eapi/book/search", {
+            "success": 1, "books": [SIMPLIFIED_BOOK, *foreign],
+            "pagination": {"current": 2, "total_pages": 10, "total_items": 500},
+        })
+        client = ZLibraryClient(domain=DOMAIN, session=session)
+        service = NewBookService(cache=self.cache, settings_provider=lambda: self.settings,
+                                 search_service=SearchService(anonymous_client=client))
+        expected = [(code, name) for code, name in config.LANGUAGE_API_NAMES.items()
+                    if code not in (config.LANGUAGE_ZH_HANS, config.LANGUAGE_ZH_HANT)]
+        self.assertEqual(len(expected), 6)
+        for code, name in expected:
+            with self.subTest(language=name):
+                result = service.fetch_today(language_filter=code, page=2, year_from=2025, year_to=2026)
+                self.assertFalse(result.from_cache)
+                self.assertEqual(len(result.books), 1)
+                self.assertEqual(result.books[0].language_classified, code)
+                self.assertEqual((result.page, result.total_pages, result.total_items), (2, 10, 500))
+                form = session.calls[-1].form()
+                self.assertEqual(form["languages[]"], name)
+                self.assertEqual(form["page"], "2")
+                self.assertEqual(form["order"], "date")
+                self.assertNotIn("message", form)
+                self.assertIn(config.LANGUAGE_LABELS[code], result.query)
+                cached = service.fetch_today(language_filter=code, page=2, year_from=2025, year_to=2026)
+                self.assertTrue(cached.from_cache)
+                self.assertEqual(cached.books[0].language_classified, code)
+        self.assertEqual(len(session.calls), 6)
+        with self.assertRaises(ValueError):
+            service.fetch_today(language_filter="unknown-language")
+        self.assertEqual(len(session.calls), 6)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.session = FakeSession()
+        self.session.add_json("POST", "/eapi/book/search", {
+            "success": 1, "books": [SIMPLIFIED_BOOK, TRADITIONAL_BOOK],
+            "pagination": {"current": 1, "total_pages": 3, "total_items": 102},
+        })
+        self.client = ZLibraryClient(domain=DOMAIN, session=self.session)
+
+        class Accounts:
+            def __init__(self, client):
+                self.client = client
+
+            def select_available_account(self):
+                return FakeAccount(self.client)
+
+            def client_for(self, account):
+                return account._client
+
+        self.accounts = Accounts(self.client)
+        self.cache = SearchCache(os.path.join(self._tmp.name, "n.db"))
+        self.settings = Settings(cache_enabled=True)
+        self.service = NewBookService(accounts=self.accounts, cache=self.cache,
+                                      settings_provider=lambda: self.settings)
+
+    def tearDown(self):
+        self.cache.close()
+        self._tmp.cleanup()
+
+    def test_fetch_and_classify(self):
+        page = self.service.fetch_today()
+        self.assertEqual(len(page.books), 2)
+        self.assertEqual(page.books[0].language_classified, config.LANGUAGE_ZH_HANS)
+        self.assertTrue(all(not b.date for b in page.books), "不能把获取日期伪装成加入时间")
+        self.assertEqual(page.total_pages, 3)
+        form = self.session.calls[-1].form()
+        self.assertNotIn("message", form)
+        self.assertEqual(form["order"], "date")
+        self.assertEqual(form["languages[]"], ["chinese", "traditional chinese"])
+
+    def test_filter_and_cache(self):
+        page = self.service.fetch_today(language_filter=config.LANGUAGE_ZH_HANT)
+        self.assertEqual([b.id for b in page.books], ["2"])
+        cached = self.service.fetch_today(language_filter=config.LANGUAGE_ZH_HANT)
+        self.assertTrue(cached.from_cache)
+        self.assertEqual(len(self.session.calls), 1)
+        self.service.fetch_today(language_filter=config.LANGUAGE_ZH_HANT, force=True)
+        self.assertEqual(len(self.session.calls), 2)
+
+    def test_can_browse_without_account(self):
+        search = SearchService(anonymous_client=self.client)
+        service = NewBookService(cache=self.cache, settings_provider=lambda: self.settings, search_service=search)
+        self.assertEqual(len(service.fetch_today().books), 2)
+
+    def test_cache_separates_year_language_and_page(self):
+        self.service.fetch_today(year_from=2025, year_to=2026, page=1)
+        self.service.fetch_today(year_from=2025, year_to=2026, page=2)
+        self.service.fetch_today(year_from=2024, year_to=2026, page=1)
+        self.service.fetch_today(year_from=2025, year_to=2026, page=1, language_filter=config.LANGUAGE_ZH_HANT)
+        self.assertEqual(len(self.session.calls), 4)
+        self.assertEqual(self.session.calls[1].form()["page"], "2")
+        self.assertEqual(self.session.calls[2].form()["yearFrom"], "2024")
+        self.assertEqual(self.session.calls[3].form()["languages[]"], "traditional chinese")
+        self.assertTrue(self.service.fetch_today(year_from=2025, year_to=2026).from_cache)
+
+    def test_invalid_year_does_not_request_server(self):
+        with self.assertRaises(ValueError):
+            self.service.fetch_today(year_from=2026, year_to=2025)
+        self.assertFalse(self.session.calls)
+
+    def test_api_failure_message(self):
+        session = FakeSession()
+        session.add("POST", "/eapi/book/search", FakeResponse(500, b"oops", {"Content-Type": "text/plain"}))
+        client = ZLibraryClient(domain=DOMAIN, session=session)
+
+        class Accounts:
+            def select_available_account(self):
+                return FakeAccount(client)
+
+            def client_for(self, account):
+                return client
+
+        service = NewBookService(accounts=Accounts(), cache=self.cache,
+                                 settings_provider=lambda: self.settings)
+        with self.assertRaises(HTTPStatusError) as ctx:
+            service.fetch_today(force=True)
+        self.assertEqual(ctx.exception.status_code, 500)
+
+    def test_seconds_until_midnight(self):
+        from datetime import datetime
+
+        remaining = seconds_until_midnight(datetime(2026, 10, 6, 23, 59, 30))
+        self.assertGreaterEqual(remaining, 60)
+        self.assertLessEqual(remaining, 120)
+
+
+if __name__ == "__main__":
+    unittest.main()

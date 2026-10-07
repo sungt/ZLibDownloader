@@ -1,0 +1,530 @@
+# -*- coding: utf-8 -*-
+"""纯数据模型：Book / SearchPage / DownloadLimit / 账户 / 任务 / 域名检查 / 设置。
+
+这些类不包含任何网络与 IO，便于测试、缓存与 SQLite 序列化。
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Any, Dict, List, Optional
+
+from . import config
+
+
+def _text(value: Any) -> str:
+    """宽松转字符串：API 字段可能是数字/字符串/None。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+@dataclass
+class BookFormat:
+    id: str = ""
+    hash: str = ""
+    extension: str = ""
+    filesize: int = 0
+    filesize_string: str = ""
+
+    @classmethod
+    def from_api(cls, raw: Dict[str, Any]) -> "BookFormat":
+        return cls(
+            id=_text(raw.get("id")),
+            hash=_text(raw.get("hash")),
+            extension=_text(raw.get("extension")).lower(),
+            filesize=_int(raw.get("filesize")),
+            filesize_string=_text(raw.get("filesizeString")),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "BookFormat":
+        return cls(**_pick(raw, cls))
+
+
+@dataclass
+class Book:
+    id: str = ""
+    hash: str = ""
+    title: str = ""
+    author: str = ""
+    publisher: str = ""
+    year: str = ""
+    language: str = ""
+    language_classified: str = ""   # 本地二次判定：zh-Hans / zh-Hant / zh-unknown / en / other
+    extension: str = ""
+    filesize: int = 0
+    filesize_string: str = ""
+    cover: str = ""
+    description: str = ""
+    href: str = ""
+    download_url: str = ""
+    isbn: str = ""
+    md5: str = ""
+    sha256: str = ""
+    date: str = ""           # 加入/下载时间（新书与历史用）
+    series: str = ""
+    edition: str = ""
+    pages: str = ""
+    rating: str = ""
+    quality: str = ""
+    formats: List[BookFormat] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return "%s:%s" % (self.id, self.hash) if self.hash else self.id
+
+    @property
+    def display_extension(self) -> str:
+        return self.extension.upper()
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["formats"] = [f.to_dict() for f in self.formats]
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "Book":
+        data = _pick(raw, cls)
+        data["formats"] = [BookFormat.from_dict(f) for f in raw.get("formats") or []]
+        return cls(**data)
+
+    @classmethod
+    def from_api(cls, raw: Dict[str, Any], *, domain: str = "") -> "Book":
+        """映射 /eapi/book/search 与 /eapi/book/{id}/{hash} 的条目字段。
+
+        字段名严格取自参考项目 eapiBook（eapi.go），id/hash 缺失时兜底。
+        """
+        book_id = _text(raw.get("id"))
+        book_hash = _text(raw.get("hash"))
+        isbn = _text(raw.get("identifier")) or _text(raw.get("isbn"))
+        size = _text(raw.get("filesizeString"))
+        if not size:
+            size = _text(raw.get("filesize"))
+        href = _text(raw.get("href"))
+        download_url = ""
+        if book_id and book_hash and domain:
+            download_url = "%s%s" % (domain, config.EAPI_FILE_PATH_FORMAT.format(id=book_id, hash=book_hash))
+        elif raw.get("dl"):
+            dl = _text(raw.get("dl"))
+            download_url = dl if dl.startswith("http") else (domain + dl if domain else dl)
+        return cls(
+            id=book_id,
+            hash=book_hash,
+            title=_text(raw.get("title")),
+            author=_text(raw.get("author")),
+            publisher=_text(raw.get("publisher")),
+            year=_text(raw.get("year")),
+            language=_text(raw.get("language")),
+            language_classified=_text(raw.get("language_classified")),
+            extension=_text(raw.get("extension")).lower(),
+            filesize=_int(raw.get("filesize")),
+            filesize_string=size,
+            cover=_text(raw.get("cover")),
+            description=_text(raw.get("description")),
+            href=href,
+            download_url=download_url,
+            isbn=isbn,
+            md5=_text(raw.get("md5")),
+            sha256=_text(raw.get("sha256")),
+            date=_text(raw.get("date")) or _text(raw.get("downloaded_at")),
+            series=_text(raw.get("series")),
+            edition=_text(raw.get("edition")),
+            pages=_text(raw.get("pages")),
+            rating=_text(raw.get("interestScore")),
+            quality=_text(raw.get("qualityScore")),
+        )
+
+
+def _pick(raw: Dict[str, Any], cls) -> Dict[str, Any]:
+    """只保留 dataclass 声明的字段，忽略未来多出来的键。"""
+    names = set(getattr(cls, "__dataclass_fields__", {}).keys())
+    return {k: v for k, v in raw.items() if k in names}
+
+
+@dataclass
+class SearchPage:
+    books: List[Book] = field(default_factory=list)
+    page: int = 1
+    total_pages: int = 0
+    total_items: int = 0
+    query: str = ""
+    from_cache: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "books": [b.to_dict() for b in self.books],
+            "page": self.page,
+            "total_pages": self.total_pages,
+            "total_items": self.total_items,
+            "query": self.query,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "SearchPage":
+        page = cls(
+            books=[Book.from_dict(b) for b in raw.get("books") or []],
+            page=_int(raw.get("page")) or 1,
+            total_pages=_int(raw.get("total_pages")),
+            total_items=_int(raw.get("total_items")),
+            query=_text(raw.get("query")),
+        )
+        page.from_cache = True
+        return page
+
+
+@dataclass
+class DownloadLimit:
+    daily_amount: int = 0
+    daily_allowed: int = 0
+    daily_remaining: int = 0
+    daily_reset: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DownloadResult:
+    path: str = ""
+    size: int = 0
+    filename: str = ""
+    resumed: bool = False
+
+
+@dataclass
+class FileLink:
+    """`/eapi/book/{id}/{hash}/file` 的解析结果。"""
+
+    url: str = ""
+    filename: str = ""
+    extension: str = ""
+    size: int = 0
+    description: str = ""
+    author: str = ""
+
+
+# —— 域名 ——
+
+class DomainStatus(str, Enum):
+    HEALTHY = "healthy"
+    CHALLENGED = "challenged"
+    DIAMWALL_BLOCKED = "diamwall_blocked"
+    REDIRECT_LOOP = "redirect_loop"
+    HTTP_ERROR = "http_error"
+    NETWORK_ERROR = "network_error"
+    INVALID_DOMAIN = "invalid_domain"
+
+    @property
+    def usable(self) -> bool:
+        return self in (DomainStatus.HEALTHY, DomainStatus.CHALLENGED)
+
+    @property
+    def label(self) -> str:
+        return {
+            DomainStatus.HEALTHY: "健康",
+            DomainStatus.CHALLENGED: "有挑战（可用）",
+            DomainStatus.DIAMWALL_BLOCKED: "被 DiamWall 拦截",
+            DomainStatus.REDIRECT_LOOP: "重定向循环",
+            DomainStatus.HTTP_ERROR: "HTTP 错误",
+            DomainStatus.NETWORK_ERROR: "网络错误",
+            DomainStatus.INVALID_DOMAIN: "域名不合法",
+        }[self]
+
+
+@dataclass
+class DomainCheck:
+    domain: str = ""
+    status: DomainStatus = DomainStatus.NETWORK_ERROR
+    http_status: int = 0
+    final_url: str = ""
+    detail: str = ""
+    checked_at: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["status"] = self.status.value
+        return data
+
+    @property
+    def usable(self) -> bool:
+        return self.status.usable
+
+
+# —— 账户 ——
+
+class AccountStatus(str, Enum):
+    OK = "ok"
+    NOT_LOGGED_IN = "not_logged_in"
+    SESSION_EXPIRED = "session_expired"
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    NETWORK_ERROR = "network_error"
+    DOMAIN_ERROR = "domain_error"
+    DISABLED = "disabled"
+
+    @property
+    def label(self) -> str:
+        return {
+            AccountStatus.OK: "正常",
+            AccountStatus.NOT_LOGGED_IN: "未登录",
+            AccountStatus.SESSION_EXPIRED: "会话失效，请重新登录",
+            AccountStatus.QUOTA_EXHAUSTED: "今日额度已用完",
+            AccountStatus.NETWORK_ERROR: "网络异常",
+            AccountStatus.DOMAIN_ERROR: "域名异常",
+            AccountStatus.DISABLED: "暂时禁用",
+        }[self]
+
+
+@dataclass
+class AccountRecord:
+    """持久化的账户元数据（不含密码，不含 user key）。"""
+
+    id: str = ""
+    name: str = ""
+    email: str = ""
+    enabled: bool = True
+    mode: str = "eapi"
+    status: str = AccountStatus.NOT_LOGGED_IN.value
+    user_id: str = ""
+    domain: str = ""
+    downloads_today: int = 0
+    downloads_limit: int = 0
+    downloads_remaining: int = -1        # -1 表示未知
+    quota_refreshed_at: str = ""
+    last_success_at: str = ""
+    last_used_at: str = ""
+    last_error: str = ""
+    created_at: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "AccountRecord":
+        return cls(**_pick(raw, cls))
+
+
+# —— 下载任务 ——
+
+class TaskStatus(str, Enum):
+    PLANNED = "planned"
+    WAITING_ACCOUNT = "waiting_account"
+    WAITING_QUOTA = "waiting_quota"
+    WAITING_NETWORK = "waiting_network"
+    WAITING = "waiting"
+    DOWNLOADING = "downloading"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    PAUSED = "paused"
+    CANCELLED = "cancelled"
+    SKIPPED = "skipped"
+    RECORD_PENDING = "record_pending"
+
+    @property
+    def label(self) -> str:
+        return {
+            TaskStatus.WAITING: "等待",
+            TaskStatus.PLANNED: "待开始",
+            TaskStatus.WAITING_ACCOUNT: "等待账户",
+            TaskStatus.WAITING_QUOTA: "等待额度",
+            TaskStatus.WAITING_NETWORK: "等待网络",
+            TaskStatus.DOWNLOADING: "正在下载",
+            TaskStatus.COMPLETED: "完成",
+            TaskStatus.FAILED: "失败",
+            TaskStatus.PAUSED: "暂停",
+            TaskStatus.CANCELLED: "取消",
+            TaskStatus.SKIPPED: "跳过",
+            TaskStatus.RECORD_PENDING: "记录待修复",
+        }[self]
+
+
+@dataclass
+class DownloadTask:
+    id: str = ""
+    book_id: str = ""
+    book_hash: str = ""
+    requested_book_id: str = ""
+    requested_book_hash: str = ""
+    requested_extension: str = ""
+    force_download: bool = False
+    download_mode: str = "prefer"
+    batch_id: str = ""
+    has_started: bool = False
+    pause_reason: str = ""
+    priority: int = 0
+    retry_at: float = 0.0
+    error_kind: str = ""
+    cover: str = ""
+    title: str = ""
+    author: str = ""
+    language: str = ""
+    extension: str = ""
+    filesize: int = 0
+    source: str = "manual"           # search / newbooks / history / manual
+    status: str = TaskStatus.WAITING.value
+    account_id: str = ""
+    account_name: str = ""
+    downloaded: int = 0
+    total: int = 0
+    speed: float = 0.0
+    error: str = ""
+    retries: int = 0
+    file_path: str = ""
+    part_path: str = ""
+    download_url: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+    @property
+    def progress(self) -> float:
+        if self.total > 0:
+            return min(1.0, max(0.0, self.downloaded / self.total))
+        return 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "DownloadTask":
+        data = _pick(raw, cls)
+        for key in ("downloaded", "total", "retries"):
+            data[key] = _int(data.get(key))
+        try:
+            data["speed"] = float(data.get("speed") or 0.0)
+        except (TypeError, ValueError):
+            data["speed"] = 0.0
+        return cls(**data)
+
+
+@dataclass
+class HistoryEntry:
+    """下载历史（本地 SQLite）。"""
+
+    id: int = 0
+    book_id: str = ""
+    book_hash: str = ""
+    title: str = ""
+    author: str = ""
+    language: str = ""
+    extension: str = ""
+    filesize: int = 0
+    file_path: str = ""
+    account_id: str = ""
+    account_name: str = ""
+    downloaded_at: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "HistoryEntry":
+        data = _pick(raw, cls)
+        data["id"] = _int(data.get("id"))
+        data["filesize"] = _int(data.get("filesize"))
+        return cls(**data)
+
+
+# —— 设置 ——
+
+@dataclass
+class Settings:
+    download_dir: str = ""
+    download_mode: str = "prefer"
+    newbooks_filter: Dict[str, Any] = field(default_factory=dict)
+    format_preference: List[str] = field(default_factory=lambda: list(config.DEFAULT_FORMAT_PREFERENCE))
+    language_filter: str = config.LANGUAGE_ALL
+    max_concurrent: int = 1
+    network_timeout: float = config.DEFAULT_TIMEOUT
+    max_retries: int = config.DOWNLOAD_RETRIES
+    proxy: str = ""
+    domain: str = ""
+    auto_detect_domain: bool = True
+    refresh_quota_on_start: bool = True
+    notify_on_complete: bool = True
+    cache_enabled: bool = True
+    search_cache_ttl: int = config.SEARCH_CACHE_TTL
+    resume_enabled: bool = True
+    auto_resume: bool = True
+    table_layouts: Dict[str, Any] = field(default_factory=dict)
+    font_size: int = 10
+    density: str = "comfortable"
+    compact_nav: bool = False
+    selection_click_mode: str = "checkbox"
+    double_line_rows: bool = False
+    theme: str = "light"            # light / dark / system（跟随 Windows 应用模式）
+    close_to_background: bool = False
+    system_notifications: bool = False
+    show_batch_plan: bool = True
+    recent_searches: List[str] = field(default_factory=list)
+    saved_searches: List[Dict[str, Any]] = field(default_factory=list)
+    cover_cache_mb: int = 100
+    cover_cache_days: int = 30
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "Settings":
+        data = _pick(raw, cls)
+        pref = data.get("format_preference")
+        if not isinstance(pref, (list, tuple)) or not pref:
+            data["format_preference"] = list(config.DEFAULT_FORMAT_PREFERENCE)
+        else:
+            data["format_preference"] = [str(x).upper() for x in pref if str(x).strip()]
+        try:
+            data["max_concurrent"] = max(1, min(3, int(data.get("max_concurrent", 1))))
+        except (TypeError, ValueError):
+            data["max_concurrent"] = 1
+        try:
+            data["network_timeout"] = max(5.0, float(data.get("network_timeout", config.DEFAULT_TIMEOUT)))
+        except (TypeError, ValueError):
+            data["network_timeout"] = config.DEFAULT_TIMEOUT
+        try:
+            data["max_retries"] = max(0, min(10, int(data.get("max_retries", config.DOWNLOAD_RETRIES))))
+        except (TypeError, ValueError):
+            data["max_retries"] = config.DOWNLOAD_RETRIES
+        defaults = cls()
+        if data.get("download_mode") not in config.DOWNLOAD_MODES:
+            data["download_mode"] = "prefer"
+        if not isinstance(data.get("newbooks_filter"), dict):
+            data["newbooks_filter"] = {}
+        if not isinstance(data.get("table_layouts"), dict):
+            data["table_layouts"] = {}
+        data.setdefault("download_dir", defaults.download_dir)
+        for key, low, high in (("font_size", 9, 16), ("cover_cache_mb", 20, 500), ("cover_cache_days", 1, 365)):
+            try:
+                data[key] = max(low, min(high, int(data.get(key, getattr(defaults, key)))))
+            except (ValueError, TypeError):
+                data[key] = getattr(defaults, key)
+        if data.get("density") not in ("comfortable", "compact"):
+            data["density"] = "comfortable"
+        if data.get("theme") not in ("light", "dark", "system"):
+            data["theme"] = "light"
+        if data.get("selection_click_mode") not in ("checkbox", "row"):
+            data["selection_click_mode"] = "checkbox"
+        for key in ("recent_searches", "saved_searches"):
+            if not isinstance(data.get(key), list):
+                data[key] = []
+            data[key] = data[key][:50]
+        return cls(**data)

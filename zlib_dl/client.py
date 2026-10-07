@@ -1,0 +1,988 @@
+# -*- coding: utf-8 -*-
+"""ZLibraryClient：全程序唯一的 Z-Library 网络出口。
+
+移植自参考项目 client.go / eapi.go / eapi_book.go / eapi_profile.go / download.go：
+- EAPI 鉴权：remix_userid/remix_userkey 同时以 Cookie 与自定义 Header 发送；
+- 登录：POST /eapi/user/login，被拒时回退 POST /rpc.php（表单）并保持 EAPI 模式；
+- 每个实例持有独立 requests.Session（多账户 cookie 完全隔离）；
+- 重定向手动跟随：跨主机剥掉 remix 凭据，上限 10 跳；
+- 响应判定：DiamWall（513/517 或 diamwall 标题）、EAPI JSON 信封、登录页 = 会话失效；
+- 下载：先用 /file 解析新鲜 downloadLink，再流式写入 ".part"，支持 Range 续传与大小校验。
+
+本模块不 import tkinter、不 print。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import quote, urljoin, urlparse
+
+import requests
+
+from . import config
+from .challenge import (
+    is_bot_protection_response,
+    is_challenge_page,
+    is_login_page,
+    solve_challenge,
+)
+from .errors import (
+    AuthError,
+    BotProtectionError,
+    ChallengeError,
+    DownloadCancelledError,
+    DownloadContentError,
+    DownloadError,
+    DownloadIncompleteError,
+    DiskSpaceError,
+    EAPIError,
+    HTTPStatusError,
+    NetworkError,
+    ParseError,
+    RedirectLoopError,
+    SessionExpiredError,
+)
+from .synchronization import serialized
+from .logs import log
+from .models import (
+    Book,
+    BookFormat,
+    DownloadLimit,
+    DownloadResult,
+    FileLink,
+    SearchPage,
+)
+from .netutil import (
+    content_disposition_filename,
+    filename_from_url,
+    has_enough_space,
+    retry_delay,
+    sanitize_filename,
+    sleep_cancelable,
+    unique_path,
+)
+from .domains import normalize_domain
+from .file_validation import reject_webpage, validate_download
+
+_TRANSFER_GUARD = threading.RLock()
+_TRANSFER_LOCKS = {}
+_FINALIZE_GUARD = threading.RLock()
+
+
+@contextmanager
+def _transfer_lock(path, cancel_event):
+    key = os.path.normcase(os.path.abspath(path))
+    with _TRANSFER_GUARD:
+        lock, count = _TRANSFER_LOCKS.get(key, (threading.Lock(), 0))
+        _TRANSFER_LOCKS[key] = (lock, count + 1)
+    acquired = False
+    try:
+        while not acquired:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("下载取消")
+            acquired = lock.acquire(timeout=0.2)
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        with _TRANSFER_GUARD:
+            _, count = _TRANSFER_LOCKS[key]
+            if count == 1:
+                del _TRANSFER_LOCKS[key]
+            else:
+                _TRANSFER_LOCKS[key] = (lock, count - 1)
+
+
+class ClientMode(str):
+    EAPI = "eapi"
+    HTML = "html"
+
+
+def _to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _to_int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def mask_secret(value: str, keep: int = 4) -> str:
+    """日志用脱敏：只保留末尾几位。"""
+    value = str(value or "")
+    if len(value) <= keep:
+        return "*" * len(value)
+    return "*" * (len(value) - keep) + value[-keep:]
+
+
+def _wrap_request_exception(exc: requests.RequestException) -> NetworkError:
+    """把 requests 异常映射为可重试/不可重试的网络错误。"""
+    if isinstance(exc, requests.Timeout):
+        return NetworkError("请求超时：%s" % exc, retryable=True)
+    if isinstance(exc, requests.exceptions.SSLError):
+        return NetworkError("TLS 错误：%s" % exc, retryable=False)
+    if isinstance(exc, (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)):
+        return NetworkError("响应流中断：%s" % exc, retryable=True)
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return NetworkError("代理错误：%s" % exc, retryable=True)
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return NetworkError("连接失败：%s" % exc, retryable=True)
+    return NetworkError("网络请求失败：%s" % exc, retryable=True)
+
+
+class ZLibraryClient:
+    """一个账户一个实例。所有需要登录的调用都基于实例内置的凭据快照。"""
+
+    def __init__(
+        self,
+        *,
+        domain: str = "",
+        mode: str = ClientMode.EAPI,
+        cookies: Optional[Dict[str, str]] = None,
+        proxy: str = "",
+        timeout: float = config.DEFAULT_TIMEOUT,
+        download_retries: int = config.DOWNLOAD_RETRIES,
+        session=None,
+        user_agent: str = config.DEFAULT_USER_AGENT,
+    ) -> None:
+        self._io_lock = threading.RLock()
+        self._session = session if session is not None else requests.Session()
+        self.domain = normalize_domain(domain) or normalize_domain(config.env_domain()) or config.DEFAULT_DOMAIN
+        self.mode = mode or ClientMode.EAPI
+        self.timeout = float(timeout or config.DEFAULT_TIMEOUT)
+        self.download_retries = max(0, int(download_retries))
+        self.user_agent = user_agent
+
+        self._cookies: Dict[str, str] = {}
+        self.user_id = ""
+        self.email = ""
+        self.name = ""
+        self.kindle_email = ""
+        self._profile_cache: Tuple[float, DownloadLimit] = (0.0, DownloadLimit())
+
+        if proxy:
+            self._session.proxies.update({"http": proxy, "https": proxy})
+        if cookies:
+            self.set_cookies(dict(cookies))
+
+    # —— 会话与凭据 ——
+
+    @property
+    def cookies(self) -> Dict[str, str]:
+        return dict(self._cookies)
+
+    @property
+    def logged_in(self) -> bool:
+        return bool(self._cookies.get("remix_userid") and self._cookies.get("remix_userkey"))
+
+    @serialized
+    def set_cookies(self, cookies: Dict[str, str], *, domain: str = "") -> None:
+        target = normalize_domain(domain) or self.domain
+        host = urlparse(target).hostname or ""
+        for name, value in dict(cookies).items():
+            name, value = str(name), str(value)
+            self._cookies[name] = value
+            try:
+                self._session.cookies.set(name, value, domain=host, path="/")
+            except Exception:
+                pass
+
+    def set_domain(self, domain: str, *, validate: bool = True) -> str:
+        """切换本实例域名并把已有 cookie 重新绑定到新域（参考 SetDomain）。"""
+        from .domains import parse_allowed_domain
+
+        domain = normalize_domain(domain)
+        if validate and domain:
+            domain = parse_allowed_domain(domain)  # 非法直接抛 DomainError
+        if not domain:
+            domain = config.DEFAULT_DOMAIN
+        self.domain = domain
+        if self._cookies:
+            self.set_cookies(self._cookies, domain=domain)
+        return domain
+
+    def _absorb_jar_cookies(self) -> None:
+        """把服务端通过 Set-Cookie 下发的 cookie 收进快照（rpc.php 登录必需）。"""
+        host = urlparse(self.domain).hostname or ""
+        jar = getattr(self._session, "cookies", None)
+        if jar is None:
+            return
+        try:
+            found = jar.get_dict(domain=host)
+        except Exception:
+            found = {}
+        if not found:
+            try:
+                for cookie in jar:
+                    cookie_domain = (cookie.domain or "").lstrip(".")
+                    if host == cookie_domain or host.endswith("." + cookie_domain):
+                        found[cookie.name] = cookie.value
+            except Exception:
+                found = {}
+        for name, value in found.items():
+            self._cookies[str(name)] = str(value)
+
+    def _same_host(self, url: str) -> bool:
+        try:
+            return (urlparse(url).hostname or "").lower() == (urlparse(self.domain).hostname or "").lower()
+        except ValueError:
+            return False
+
+    def _credential_headers(self) -> Dict[str, str]:
+        headers = {}
+        user_id = self._cookies.get("remix_userid", "")
+        user_key = self._cookies.get("remix_userkey", "")
+        if user_id:
+            headers["remix-userid"] = user_id
+        if user_key:
+            headers["remix-userkey"] = user_key
+        return headers
+
+    def _base_headers(self) -> Dict[str, str]:
+        return {
+            "User-Agent": self.user_agent,
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+    # —— HTTP 基础 ——
+
+    def _observe_network(self, url, *, status=0, error=None, kind="api"):
+        observer = getattr(self, "network_observer", None)
+        if observer:
+            try:
+                observer(url, status=status, error=error, kind=kind)
+            except Exception:
+                pass
+
+    def _request(self, method: str, url: str, *, headers: Optional[Dict[str, str]] = None,
+                 data=None, params=None, credentials: bool = False, allow_redirects: bool = True,
+                 timeout=None, stream: bool = False, max_redirects: int = config.MAX_REDIRECTS):
+        """带手动重定向的请求。跨主机自动剥掉 remix 凭据。"""
+        current_url = url
+        current_method = method
+        current_data = data
+        request_timeout = timeout
+        if request_timeout is None:
+            connect = min(10.0, self.timeout)
+            request_timeout = (connect, self.timeout)
+
+        for redirect_count in range(max_redirects + 1):
+            request_headers = self._base_headers()
+            if headers:
+                request_headers.update(headers)
+            if credentials and self._same_host(current_url):
+                request_headers.update(self._credential_headers())
+            try:
+                response = self._session.request(
+                    current_method, current_url,
+                    headers=request_headers, data=current_data,
+                    params=params if redirect_count == 0 else None,
+                    allow_redirects=False, timeout=request_timeout, stream=stream,
+                )
+            except requests.RequestException as exc:
+                self._observe_network(current_url, error=exc)
+                raise _wrap_request_exception(exc) from exc
+
+            self._observe_network(current_url, status=response.status_code)
+
+            if not allow_redirects:
+                return response
+            status = response.status_code
+            location = response.headers.get("Location")
+            if status in (301, 302, 303, 307, 308) and location:
+                if not stream:
+                    _ = response.content
+                response.close()
+                if status in (301, 302, 303) and current_method != "GET":
+                    current_method = "GET"
+                    current_data = None
+                current_url = urljoin(current_url, location)
+                continue
+            return response
+        raise RedirectLoopError("超过 %d 次重定向：%s" % (max_redirects, url))
+
+    def _eapi_request(self, method: str, path: str, *, params=None, data=None) -> Dict[str, Any]:
+        url = self.domain + path
+        headers = {"Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        response = self._request(method, url, headers=headers, data=data, params=params, credentials=True)
+        body = response.content or b""
+        content_type = response.headers.get("Content-Type", "")
+        final_url = getattr(response, "url", url) or url
+        status = response.status_code
+        response.close()
+
+        if is_bot_protection_response(status, content_type, body):
+            raise BotProtectionError(status, final_url)
+
+        payload = None
+        if body:
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+
+        if not isinstance(payload, dict):
+            if status >= 300:
+                raise HTTPStatusError(status, final_url)
+            text = body.decode("utf-8", errors="replace")
+            if is_login_page(text):
+                raise SessionExpiredError("会话已失效（服务端返回登录页）")
+            raise ParseError(
+                "接口返回的不是 JSON（可能被拦截或接口已变化）",
+                status_code=status, content_type=content_type, snippet=text[:200],
+            )
+
+        if "success" in payload and _to_int(payload.get("success")) != 1:
+            message = _to_text(payload.get("error")) or "请求被服务端拒绝"
+            raise EAPIError(message, status_code=status, payload=payload)
+        if status >= 300:
+            raise HTTPStatusError(status, final_url)
+        return payload
+
+    def _html_request(self, method: str, url: str, *, data=None, headers=None):
+        """HTML 请求 + JS 挑战自动求解（移植 Client.get 的有界重试）。"""
+        wait = config.CHALLENGE_RETRY_BASE
+        request_headers = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                           "Accept-Encoding": "gzip",
+                           "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+                           "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1",
+                           "Upgrade-Insecure-Requests": "1"}
+        if headers:
+            request_headers.update(headers)
+        for attempt in range(1, config.MAX_CHALLENGE_ATTEMPTS + 1):
+            response = self._request(method, url, headers=request_headers, data=data, credentials=False)
+            body = response.content or b""
+            status = response.status_code
+            content_type = response.headers.get("Content-Type", "")
+            text = body.decode("utf-8", errors="replace")
+
+            if is_bot_protection_response(status, content_type, body):
+                response.close()
+                raise BotProtectionError(status, url)
+
+            if is_challenge_page(text):
+                if attempt >= config.MAX_CHALLENGE_ATTEMPTS:
+                    response.close()
+                    raise ChallengeError("仍被挑战页拦截（已尝试 %d 次）" % attempt)
+                token, error = solve_challenge(text)
+                if not token:
+                    response.close()
+                    raise ChallengeError(error or "挑战求解失败")
+                self.set_cookies({"c_token": token})
+                response.close()
+                log.debug("已求解 JS 挑战，等待 %.1fs 后重试（第 %d 次）", wait, attempt)
+                if not sleep_cancelable(wait):
+                    raise DownloadCancelledError("挑战重试被取消")
+                wait = min(wait * 2, config.CHALLENGE_RETRY_MAX)
+                continue
+
+            if is_login_page(text) and "/rpc.php" not in url:
+                response.close()
+                raise SessionExpiredError("会话已失效（服务端返回登录页）")
+            if status >= 300:
+                response.close()
+                raise HTTPStatusError(status, url)
+            return response
+        raise ChallengeError("挑战重试次数耗尽")
+
+    # —— 登录 ——
+
+    @serialized
+    def login(self, email: str, password: str) -> Dict[str, Any]:
+        """EAPI 登录；被拒时回退 /rpc.php。失败抛 AuthError（密码绝不落盘/落日志）。"""
+        email = (email or "").strip()
+        if not email or not password:
+            raise AuthError("邮箱和密码不能为空")
+        try:
+            payload = self._eapi_request("POST", config.EAPI_LOGIN_PATH,
+                                         data={"email": email, "password": password})
+        except EAPIError as exc:
+            log.warning("/eapi/user/login 被拒（%s），回退 /rpc.php 登录", exc)
+            return self._login_via_html(email, password, eapi_error=str(exc))
+
+        user = payload.get("user") or {}
+        user_id = _to_text(user.get("id"))
+        user_key = _to_text(user.get("remix_userkey")) or _to_text(user.get("remix_user_key"))
+        if not user_id or not user_key:
+            return self._login_via_html(email, password, eapi_error="EAPI 未返回 remix 凭据")
+
+        self.set_cookies({"remix_userid": user_id, "remix_userkey": user_key})
+        self.user_id = user_id
+        self.email = _to_text(user.get("email")) or email
+        self.name = _to_text(user.get("name"))
+        self.kindle_email = _to_text(user.get("kindle_email"))
+        self.mode = ClientMode.EAPI
+        log.info("登录成功：%s（user_id=%s）", self.email, mask_secret(user_id))
+        return payload
+
+    def _login_via_html(self, email: str, password: str, *, eapi_error: str = "") -> Dict[str, Any]:
+        data = {
+            "isModal": "true",
+            "email": email,
+            "password": password,
+            "site_mode": "books",
+            "action": "login",
+            "isSingleLogin": "1",
+            "redirectUrl": "",
+            "gg_json_mode": "1",
+        }
+        response = self._html_request("POST", self.domain + config.RPC_LOGIN_PATH, data=data)
+        body = response.content or b""
+        response.close()
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            payload = {}
+        validation_error = ((payload.get("response") or {}).get("validationError")
+                            if isinstance(payload, dict) else None)
+        if validation_error:
+            raise AuthError("登录失败：%s" % _to_text(validation_error))
+        error_text = _to_text(payload.get("error")) if isinstance(payload, dict) else ""
+        if error_text:
+            raise AuthError("登录失败：%s" % error_text)
+
+        self._absorb_jar_cookies()
+        if not self.logged_in:
+            detail = eapi_error or "登录被拒绝"
+            raise AuthError("EAPI 登录失败（%s），/rpc.php 也未返回 remix 凭据" % detail)
+        self.email = self.email or email
+        self.user_id = self._cookies.get("remix_userid", "")
+        self.mode = ClientMode.EAPI
+        log.info("登录成功（经 /rpc.php）：%s（user_id=%s）", self.email, mask_secret(self.user_id))
+        return {"success": 1, "user": {"id": self.user_id, "remix_userkey": self._cookies.get("remix_userkey", "")}}
+
+    @serialized
+    def login_with_cookies(self, cookies: Dict[str, str], *, verify: bool = True,
+                           domain: str = "") -> DownloadLimit:
+        """恢复已有会话。verify=True 时调用 profile 验证有效性。"""
+        self.set_cookies(dict(cookies), domain=domain)
+        self.user_id = self._cookies.get("remix_userid", "")
+        if verify:
+            return self.profile(force=True)
+        return DownloadLimit()
+
+    # —— Profile / 额度 ——
+
+    @serialized
+    def profile(self, *, force: bool = False) -> DownloadLimit:
+        if not force and self._profile_cache[0] and (time.time() - self._profile_cache[0]) < config.PROFILE_CACHE_TTL:
+            return self._profile_cache[1]
+        payload = self._eapi_request("GET", config.EAPI_PROFILE_PATH)
+        user = payload.get("user") or {}
+        daily = _to_int(user.get("downloads_today")) or _to_int(user.get("dailyDownloadsCount"))
+        allowed = _to_int(user.get("downloads_limit")) or _to_int(user.get("dailyDownloadLimit"))
+        remaining = max(0, allowed - daily)
+        limit = DownloadLimit(daily_amount=daily, daily_allowed=allowed, daily_remaining=remaining,
+                              daily_reset=_to_text(user.get("downloads_reset")))
+        self.email = _to_text(user.get("email")) or self.email
+        self.name = _to_text(user.get("name")) or self.name
+        self.kindle_email = _to_text(user.get("kindle_email")) or self.kindle_email
+        self.user_id = _to_text(user.get("id")) or self.user_id
+        self._profile_cache = (time.time(), limit)
+        return limit
+
+    # —— 搜索 / 详情 / 格式 ——
+
+    @serialized
+    def search(self, query: str, *, page: int = 1, limit: int = config.SEARCH_PAGE_SIZE,
+               exact: bool = False, year_from: int = 0, year_to: int = 0,
+               languages: Optional[Sequence[str]] = None, extensions: Optional[Sequence[str]] = None,
+               order: str = "") -> SearchPage:
+        query = (query or "").strip()
+        if not query and not (year_from or year_to or languages or extensions):
+            raise ParseError("搜索关键词为空")
+        page = max(1, int(page or 1))
+        limit = max(1, min(50, int(limit or config.SEARCH_PAGE_SIZE)))
+        data: List[Tuple[str, str]] = [
+            ("page", str(page)),
+            ("limit", str(limit)),
+        ]
+        if query:
+            data.append(("message", query))
+        if exact:
+            data.append(("e", "1"))
+        if year_from:
+            data.append(("yearFrom", str(int(year_from))))
+        if year_to:
+            data.append(("yearTo", str(int(year_to))))
+        for language in languages or ():
+            if language:
+                data.append(("languages[]", str(language).lower()))
+        for extension in extensions or ():
+            if extension:
+                data.append(("extensions[]", str(extension).lower()))
+        if order:
+            data.append(("order", str(order)))
+
+        payload = self._eapi_request("POST", config.EAPI_SEARCH_PATH, data=data)
+        books = [Book.from_api(item, domain=self.domain)
+                 for item in (payload.get("books") or []) if isinstance(item, dict)]
+        pagination = payload.get("pagination") or {}
+        current = _to_int(pagination.get("current")) or page
+        total_pages = _to_int(pagination.get("total_pages"))
+        total_items = _to_int(pagination.get("total_items"))
+        log.debug("搜索「%s」第 %d 页：%d 条结果（共 %s 页）", query, current, len(books), total_pages)
+        return SearchPage(books=books, page=current, total_pages=total_pages,
+                          total_items=total_items, query=query)
+
+    @serialized
+    def book(self, book_id: str, book_hash: str = "") -> Book:
+        book_id = _to_text(book_id)
+        book_hash = _to_text(book_hash)
+        if not book_id or not book_hash:
+            raise ParseError("图书详情需要 id:hash 引用")
+        path = config.EAPI_BOOK_PATH_FORMAT.format(id=quote(book_id, safe=""), hash=quote(book_hash, safe=""))
+        payload = self._eapi_request("GET", path)
+        raw = payload.get("book") or {}
+        if not isinstance(raw, dict):
+            raise ParseError("图书详情响应缺少 book 对象")
+        raw = dict(raw)
+        raw.setdefault("id", book_id)
+        raw.setdefault("hash", book_hash)
+        return Book.from_api(raw, domain=self.domain)
+
+    @serialized
+    def formats(self, book_id: str, book_hash: str) -> List[BookFormat]:
+        book_id, book_hash = _to_text(book_id), _to_text(book_hash)
+        if not book_id or not book_hash:
+            return []
+        path = config.EAPI_FORMATS_PATH_FORMAT.format(id=quote(book_id, safe=""), hash=quote(book_hash, safe=""))
+        payload = self._eapi_request("GET", path)
+        return [BookFormat.from_api(item) for item in (payload.get("books") or []) if isinstance(item, dict)]
+
+    @serialized
+    def choose_format(self, book_id: str, book_hash: str, preference: Sequence[str],
+                      *, fallback_extension: str = "") -> BookFormat:
+        """按首选格式顺序挑版本；接口不可用时退回原始版本。"""
+        fallback = BookFormat(id=book_id, hash=book_hash, extension=(fallback_extension or "").lower())
+        try:
+            formats = self.formats(book_id, book_hash)
+        except (EAPIError, NetworkError, HTTPStatusError, ParseError, BotProtectionError,
+                SessionExpiredError, ChallengeError, RedirectLoopError) as exc:
+            log.debug("获取多格式列表失败（%s），使用原版本", exc)
+            return fallback
+        if not formats:
+            return fallback
+        by_extension: Dict[str, BookFormat] = {}
+        if fallback.extension:
+            # 原始版本同样是候选；同格式时保留用户选中的版本。
+            by_extension[fallback.extension] = fallback
+        for fmt in formats:
+            by_extension.setdefault(fmt.extension.lower(), fmt)
+        wanted = [str(ext).lower() for ext in preference if str(ext).strip()]
+        if fallback.extension and fallback.extension.lower() not in wanted:
+            wanted.append(fallback.extension.lower())
+        for extension in wanted:
+            if extension and extension in by_extension:
+                return by_extension[extension]
+        return formats[0]
+
+    # —— 今日新书 / 历史 ——
+
+    def recently(self) -> List[Book]:
+        payload = self._eapi_request("GET", config.EAPI_RECENTLY_PATH)
+        items = (payload.get("books") or payload.get("recently")
+                 or payload.get("items") or payload.get("book") or [])
+        if isinstance(items, dict):
+            items = [items]
+        books = [Book.from_api(item, domain=self.domain) for item in items if isinstance(item, dict)]
+        log.debug("今日新书接口返回 %d 条", len(books))
+        return books
+
+    def history(self, *, page: int = 1, limit: int = config.HISTORY_PAGE_SIZE, order: str = "") -> SearchPage:
+        params: List[Tuple[str, str]] = [("page", str(max(1, int(page or 1)))), ("limit", str(max(1, int(limit))))]
+        if order:
+            params.append(("order", order))
+        payload = self._eapi_request("GET", config.EAPI_DOWNLOADED_PATH, params=params)
+        books = [Book.from_api(item, domain=self.domain)
+                 for item in (payload.get("books") or []) if isinstance(item, dict)]
+        pagination = payload.get("pagination") or {}
+        return SearchPage(books=books, page=_to_int(pagination.get("current")) or page,
+                          total_pages=_to_int(pagination.get("total_pages")),
+                          total_items=_to_int(pagination.get("total_items")))
+
+    def available_domains(self) -> List[str]:
+        """GET /eapi/info/domains（未登录可用），返回原始域名列表。"""
+        payload = self._eapi_request("GET", config.EAPI_DOMAINS_PATH)
+        result = []
+        for item in payload.get("domains") or []:
+            value = item.get("domain") if isinstance(item, dict) else item
+            if value:
+                result.append(str(value))
+        return result
+
+    # —— 下载 ——
+
+    def _is_eapi_file_url(self, url: str) -> bool:
+        if not self._same_host(url):
+            return False
+        path = urlparse(url).path
+        return path.startswith("/eapi/book/") and path.endswith("/file")
+
+    @serialized
+    def resolve_file_link(self, book: Book) -> FileLink:
+        if not book.id or not book.hash:
+            raise DownloadError("缺少 id/hash，无法解析下载地址")
+        path = config.EAPI_FILE_PATH_FORMAT.format(id=quote(book.id, safe=""), hash=quote(book.hash, safe=""))
+        payload = self._eapi_request("GET", path)
+        raw = payload.get("file") or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        link = (_to_text(raw.get("downloadLink")) or _to_text(payload.get("downloadLink"))
+                or _to_text(payload.get("url")) or _to_text(payload.get("link")))
+        if not link:
+            raise DownloadError("服务端未返回下载链接")
+        if not link.startswith("http"):
+            link = urljoin(self.domain + "/", link)
+        size = _to_int(raw.get("filesize"))
+        return FileLink(
+            url=link,
+            filename=_to_text(raw.get("description")) or book.title,
+            extension=_to_text(raw.get("extension")) or book.extension,
+            size=size or book.filesize,
+            description=_to_text(raw.get("description")),
+            author=_to_text(raw.get("author")),
+        )
+
+    @serialized
+    def download(self, target, dest_dir: str, *, filename: str = "", expected_size: int = 0,
+                 progress=None, cancel_event=None, resume: bool = True,
+                 max_retries: Optional[int] = None, book: Optional[Book] = None,
+                 transfer_id: str = "", on_part_ready=None, required_extension: str = "") -> DownloadResult:
+        """下载一本书。target 可以是 Book 或已解析的 URL。
+
+        可靠落盘：写任务独立的 .part，大小和内容校验后再改名。
+        支持 HTTP Range 续传；取消/网络错误都会保留 .part。
+        """
+        if isinstance(target, Book):
+            book = target
+        if book is not None:
+            link = self.resolve_file_link(book)
+            url = link.url
+            filename = filename or link.filename or book.title
+            expected_size = expected_size or link.size or book.filesize
+            extension = link.extension or book.extension
+        else:
+            url = str(target)
+            extension = ""
+            if self._is_eapi_file_url(url):
+                path = urlparse(url).path
+                parts = path.strip("/").split("/")
+                if len(parts) >= 5:
+                    pseudo = Book(id=parts[2], hash=parts[3])
+                    book = pseudo
+                    link = self.resolve_file_link(pseudo)
+                    url = link.url
+                    expected_size = expected_size or link.size
+                    extension = link.extension
+                    filename = filename or link.filename
+            elif book is None:
+                extension = ""
+
+        if not url:
+            raise DownloadError("没有可用的下载地址")
+        if not filename:
+            filename = filename_from_url(url) or "download"
+        from .netutil import clean_library_suffix
+
+        filename = clean_library_suffix(str(filename))
+        extension = str(extension or "").strip().lstrip(".").lower()
+        if required_extension and extension != required_extension.strip().lstrip(".").lower():
+            raise DownloadContentError("下载接口返回 %s，当前模式要求 %s，未下载文件" %
+                                       (extension.upper() or "未知格式", required_extension.upper()))
+        if extension:
+            stem, suffix = os.path.splitext(filename)
+            if suffix.lower() != "." + extension:
+                # 服务端 extension 描述真实文件格式；书名里的点号不算文件后缀。
+                if suffix.lstrip(".").upper() in config.SUPPORTED_EXTENSIONS:
+                    filename = stem
+                filename = "%s.%s" % (filename.rstrip(" ."), extension)
+        filename = sanitize_filename(filename)
+        dest_dir = os.path.abspath(os.path.expanduser(os.path.expandvars(dest_dir)))
+        os.makedirs(dest_dir, exist_ok=True)
+
+        if expected_size and not has_enough_space(dest_dir, expected_size):
+            raise DiskSpaceError("目标磁盘剩余空间不足（需要约 %d 字节）" % expected_size)
+
+        final_path = unique_path(dest_dir, filename)
+        part_path = self.partial_path(dest_dir, filename, book=book, transfer_id=transfer_id, url=url)
+        os.makedirs(os.path.dirname(part_path), exist_ok=True)
+        if on_part_ready:
+            on_part_ready(part_path)
+        attempts = self.download_retries if max_retries is None else max(0, int(max_retries))
+
+        with _transfer_lock(part_path, cancel_event):
+            for attempt in range(attempts + 1):
+                if attempt > 0:
+                    wait = retry_delay(attempt, base=1.0, cap=15.0)
+                    log.warning("下载重试第 %d 次（等待 %.1fs）：%s", attempt, wait, filename)
+                    if not sleep_cancelable(wait, cancel_event):
+                        raise DownloadCancelledError("下载取消")
+                try:
+                    return self._download_attempt(
+                        url, part_path, final_path, filename,
+                        expected_size=expected_size, progress=progress,
+                        cancel_event=cancel_event, resume=resume,
+                    )
+                except DownloadContentError:
+                    # 错误网页或错误格式不能当作断点继续拼接。
+                    try:
+                        os.remove(part_path)
+                    except OSError:
+                        pass
+                    from .resume import ResumeState
+                    ResumeState(part_path, "").remove()
+                    raise
+                except (NetworkError, HTTPStatusError) as exc:
+                    retryable = getattr(exc, "retryable", False)
+                    if not retryable or attempt >= attempts:
+                        raise
+                    log.warning("下载遇到可重试错误：%s", exc)
+                except DownloadIncompleteError:
+                    if attempt >= attempts:
+                        raise
+                    log.warning("下载未完整，准备续传重试：%s", filename)
+        raise DownloadError("下载在 %d 次尝试后仍然失败" % (attempts + 1))
+
+    @staticmethod
+    def partial_path(dest_dir: str, filename: str, *, book: Optional[Book] = None,
+                     transfer_id: str = "", url: str = "") -> str:
+        """断点归属任务和版本，不因同名书或最终文件重命名而互相复用。"""
+        identity = [str(transfer_id), str(book.id), str(book.hash)] if book and book.id else [str(transfer_id), url]
+        identity.append(os.path.splitext(filename)[1].lower())
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
+        return os.path.join(dest_dir, ".zlib-parts", key + config.PART_SUFFIX)
+
+    def _download_attempt(self, url: str, part_path: str, final_path: str, filename: str, *,
+                          expected_size: int, progress, cancel_event, resume: bool) -> Optional[DownloadResult]:
+        from .resume import ResumeState, content_range
+        state = ResumeState(part_path, url, expected_size)
+        offset = 0
+        if resume and os.path.exists(part_path):
+            try:
+                offset = os.path.getsize(part_path)
+            except OSError:
+                offset = 0
+        verified = state.load(offset) if offset else None
+        if offset and verified is None:
+            log.info("断点身份或校验标识无法确认，从头下载：%s", filename)
+            offset = 0
+
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": self.domain + "/",
+            "Accept-Encoding": "identity",
+        }
+        if offset > 0:
+            headers["Range"] = "bytes=%d-" % offset
+            headers["If-Range"] = verified["validator"]
+
+        try:
+            response = self._session.request(
+                "GET", url, headers=headers, allow_redirects=True, stream=True,
+                timeout=(config.DOWNLOAD_CONNECT_TIMEOUT, config.DOWNLOAD_READ_TIMEOUT),
+            )
+        except requests.RequestException as exc:
+            self._observe_network(url, error=exc, kind="download")
+            raise _wrap_request_exception(exc) from exc
+
+        status = response.status_code
+        self._observe_network(url, status=status, kind="download")
+        content_type = response.headers.get("Content-Type", "")
+        if is_bot_protection_response(status, content_type, b""):
+            response.close()
+            raise BotProtectionError(status, url)
+
+        if status == 416 and offset > 0:
+            total = self._parse_unsatisfied_total(response.headers.get("Content-Range", ""))
+            same_file = state.matches(verified, response.headers)
+            response.close()
+            if same_file and total == offset and (not verified.get("total") or verified["total"] == total):
+                reject_webpage(part_path, filename)
+                if expected_size > 0 and offset != expected_size:
+                    raise DownloadIncompleteError("文件大小校验失败：实际 %d，预期 %d" % (offset, expected_size))
+                return self._finalize(part_path, final_path, filename, offset, resumed=True,
+                                      cancel_event=cancel_event, progress=progress)
+            return self._download_attempt(url, part_path, final_path, filename,
+                expected_size=expected_size, progress=progress, cancel_event=cancel_event, resume=False)
+
+        if status not in (200, 206):
+            snippet = self._peek_body(response)
+            response.close()
+            if status in (401, 403):
+                if "login" in snippet.lower() or "authorization" in snippet.lower():
+                    raise SessionExpiredError("下载被拒绝：登录已失效")
+                raise DownloadError("下载被拒绝（HTTP %d）" % status)
+            if status in config.RETRYABLE_STATUS:
+                raise HTTPStatusError(status, url)
+            raise DownloadError("下载失败（HTTP %d）%s" % (status, ("：" + snippet[:120]) if snippet else ""))
+
+        if status == 200 and offset > 0:
+            offset = 0  # 服务器不支持续传，从头写
+        if status == 206:
+            span = content_range(response.headers.get("Content-Range", ""))
+            valid_range = span is not None and span[0] == offset
+            if offset:
+                valid_range = valid_range and state.matches(verified, response.headers)
+                valid_range = valid_range and (not verified.get("total") or span[2] == verified["total"])
+            if not valid_range:
+                response.close()
+                if offset:
+                    log.info("服务端文件或续传范围已变化，从头下载：%s", filename)
+                    return self._download_attempt(url, part_path, final_path, filename,
+                        expected_size=expected_size, progress=progress, cancel_event=cancel_event, resume=False)
+                raise DownloadError("服务器返回的文件范围无效，未拼接断点")
+
+        if response.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+            response.close()
+            raise DownloadError("服务器返回了压缩传输内容，无法安全校验或续传")
+
+        length = _to_int(response.headers.get("Content-Length"))
+        total = span[2] if status == 206 else length
+        if status == 206 and length and length != span[1] - span[0] + 1:
+            response.close()
+            raise DownloadError("服务器返回的内容长度与文件范围不一致")
+
+        mode = "ab" if (status == 206 and offset > 0) else "wb"
+        downloaded = offset
+        last_report = time.monotonic()
+        reported = downloaded
+        speed = 0.0
+        try:
+            with open(part_path, mode) as handle:
+                state.save(response.headers, total)
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError("下载取消")
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - last_report >= 0.5:
+                        speed = (downloaded - reported) / (now - last_report)
+                        reported = downloaded
+                        last_report = now
+                        if progress:
+                            progress(downloaded, total, speed)
+            if progress:
+                progress(downloaded, total, 0.0)
+        except DownloadCancelledError:
+            response.close()
+            raise
+        except requests.RequestException as exc:
+            response.close()
+            self._observe_network(url, error=exc, kind="download")
+            raise _wrap_request_exception(exc) from exc
+        except OSError as exc:
+            response.close()
+            raise DownloadError("写入文件失败：%s" % exc)
+        finally:
+            response.close()
+
+        reject_webpage(part_path, filename)
+        if total > 0 and downloaded != total:
+            raise DownloadIncompleteError("已下载 %d 字节，预期 %d 字节" % (downloaded, total))
+        if expected_size > 0 and downloaded != expected_size:
+            raise DownloadIncompleteError("文件大小校验失败：实际 %d，预期 %d" % (downloaded, expected_size))
+        if downloaded <= 0:
+            raise DownloadIncompleteError("下载得到空文件")
+
+        return self._finalize(part_path, final_path, filename, downloaded, resumed=offset > 0,
+                              cancel_event=cancel_event, progress=progress)
+
+    @staticmethod
+    def _finalize(part_path: str, final_path: str, filename: str, size: int, *, resumed: bool,
+                  cancel_event=None, progress=None) -> DownloadResult:
+        validate_download(part_path, filename, cancel_event=cancel_event,
+                          checkpoint=(lambda: progress(size, size, 0.0)) if progress else None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("下载取消")
+        # Windows rename 不覆盖已有文件；其它平台用原子硬链接同样避免覆盖。
+        with _FINALIZE_GUARD:
+            for _ in range(100):
+                target = unique_path(os.path.dirname(final_path), filename)
+                try:
+                    if os.name == "nt":
+                        os.rename(part_path, target)
+                    else:
+                        os.link(part_path, target)
+                        os.unlink(part_path)
+                    break
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    raise DownloadError("保存完成文件失败：%s" % exc) from exc
+            else:
+                raise DownloadError("同名文件过多，无法安全保存")
+        log.info("下载完成：%s（%d 字节）", os.path.basename(target), size)
+        from .resume import ResumeState
+        ResumeState(part_path, "").remove()
+        return DownloadResult(path=target, size=size, filename=os.path.basename(target), resumed=resumed)
+
+    @staticmethod
+    def _parse_content_range_start(value: str) -> Optional[int]:
+        # bytes 123-456/789
+        try:
+            unit, _, rest = value.partition(" ")
+            if unit.lower() != "bytes":
+                return None
+            span, _, _total = rest.partition("/")
+            start, _, _end = span.partition("-")
+            return int(start)
+        except (ValueError, AttributeError):
+            return None
+
+    @staticmethod
+    def _parse_unsatisfied_total(value: str) -> int:
+        # bytes */789
+        try:
+            _span, _, total = value.partition("/")
+            return int(total)
+        except (ValueError, AttributeError):
+            return 0
+
+    @staticmethod
+    def _peek_body(response) -> str:
+        try:
+            data = response.content
+            if isinstance(data, bytes):
+                return data.decode("utf-8", errors="replace")[:200]
+            return str(data)[:200]
+        except Exception:
+            return ""
+
+    @serialized
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
+
+    def __repr__(self) -> str:
+        return "<ZLibraryClient domain=%s user=%s logged_in=%s>" % (
+            self.domain, mask_secret(self.user_id) or "-", self.logged_in)

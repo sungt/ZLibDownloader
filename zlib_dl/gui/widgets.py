@@ -1,0 +1,837 @@
+# -*- coding: utf-8 -*-
+"""Tkinter 通用控件：数据表格、对话框、主题。
+
+规则：本模块（以及 gui/ 下所有文件）不做任何网络请求，只与 AppContext 交互；
+后台线程只往事件队列投递消息，由主线程处理。
+"""
+
+from __future__ import annotations
+
+import os
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from ..models import Book, DownloadTask, TaskStatus
+from ..netutil import human_size
+from .icons import button_icon
+from .theme import (FONT, PALETTE as P, apply_palette, install_elements, install_toplevel_hook,
+                    refresh_widgets, resolve_mode, on_theme_change)
+
+BUTTON_STYLES = {"primary": "Primary.TButton", "accent": "Accent.TButton", "danger": "Danger.TButton",
+                 "secondary": "TButton", "nav": "Nav.TButton", "nav_active": "NavActive.TButton"}
+def button_color(role: str) -> str:
+    """按钮图标颜色；每次从当前色板取，深浅主题切换后自动变化。"""
+    return P[{"primary": "on_accent", "accent": "accent", "danger": "danger", "secondary": "text",
+              "nav": "sidebar_text", "nav_active": "sidebar_brand"}[role]]
+BUTTON_SPECS = {
+    "搜索": ("search", "primary"), "查询": ("search", "primary"), "下载选中": ("download", "primary"),
+    "保存设置": ("save", "primary"), "添加账户": ("plus", "primary"), "添加": ("plus", "accent"),
+    "确定": ("check", "primary"), "刷新今日新书": ("refresh", "primary"), "继续全部": ("play", "primary"),
+    "加入下载队列": ("queue", "accent"), "解析并加入队列": ("queue", "accent"), "仍然重新下载": ("download", "primary"),
+    "保存日志": ("save", "primary"), "重新登录": ("user", "accent"),
+    "复制书名": ("copy", "secondary"), "复制作者": ("copy", "secondary"), "复制日志": ("copy", "secondary"),
+    "打开详情": ("book", "secondary"), "打开网页": ("external", "secondary"),
+    "打开下载目录": ("folder", "secondary"), "打开目录": ("folder", "secondary"),
+    "打开数据目录": ("folder", "secondary"), "打开": ("folder", "secondary"), "浏览…": ("folder", "secondary"),
+    "打开文件": ("book", "secondary"), "打开日志文件": ("file", "secondary"),
+    "暂停全部": ("pause", "secondary"), "取消任务": ("close", "danger"),
+    "删除任务": ("trash", "danger"), "删除账户": ("trash", "danger"),
+    "删除历史记录": ("trash", "danger"), "清空历史": ("trash", "danger"),
+    "清空已完成": ("trash", "secondary"), "清空日志": ("trash", "secondary"),
+    "清除搜索缓存": ("trash", "secondary"), "清除封面缓存": ("trash", "secondary"),
+    "重新下载失败项目": ("refresh", "accent"), "重新下载": ("download", "accent"),
+    "刷新状态": ("refresh", "secondary"), "刷新全部": ("refresh", "secondary"), "刷新": ("refresh", "secondary"),
+    "启用/禁用": ("power", "secondary"), "测试账户": ("check", "secondary"), "修改备注": ("edit", "secondary"),
+    "检测域名": ("globe", "accent"), "恢复默认": ("refresh", "secondary"), "重置": ("refresh", "secondary"),
+    "移除": ("minus", "secondary"), "↑ 上移": ("up", "secondary"), "↓ 下移": ("down", "secondary"),
+    "上一页": ("left", "secondary"), "下一页": ("right", "secondary"),
+    "只看简体中文": ("language", "secondary"), "只看繁体中文": ("language", "secondary"),
+    "全部今日新书": ("book", "secondary"), "到搜索页": ("search", "accent"),
+    "关闭": ("close", "secondary"), "取消": ("close", "secondary"),
+    "取消选择": ("close", "secondary"),
+    "显示列": ("settings", "secondary"),
+}
+
+
+def set_button_role(button, role: str) -> None:
+    button.configure(style=BUTTON_STYLES[role])
+    photo = button_icon(button, button._icon_name, button_color(role))
+    button._icon_photo = photo
+    if photo is not None:
+        disabled_photo = button_icon(button, button._icon_name, P["faint"])
+        button._disabled_icon_photo = disabled_photo
+        button.configure(image=(photo, "disabled", disabled_photo), compound="left")
+    button._semantic_role = role
+
+
+def action_button(parent, *, text="", role=None, icon=None, press_feedback=None, **kwargs):
+    icon_name, default_role = BUTTON_SPECS.get(text, ("sort" if not text else "check", "secondary"))
+    button = ttk.Button(parent, text=text, **kwargs)
+    button._icon_name = icon or icon_name
+    set_button_role(button, role or default_role)
+    if press_feedback or (press_feedback is None and button._icon_name == 'refresh' and text.startswith('刷新')):
+        from .button_motion import RefreshButtonMotion
+        button._refresh_motion = RefreshButtonMotion(button, kwargs.get('command'))
+    return button
+
+
+def setup_theme(root: tk.Misc, settings=None) -> ttk.Style:
+    style = ttk.Style(root)
+    try:
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+    except Exception:
+        pass
+    size = settings.font_size if settings is not None else 9
+    compact = settings is not None and settings.density == 'compact'
+    changed = apply_palette(resolve_mode(getattr(settings, 'theme', 'light')))
+    try:
+        _configure_styles(root, style, size, compact)
+    except Exception:
+        pass
+    try:
+        install_elements(root, style)
+    except Exception:
+        pass
+    install_toplevel_hook(root)
+    if changed or not getattr(root, '_zlib_theme_applied', False):
+        root._zlib_theme_applied = True
+        refresh_buttons(root)
+        refresh_widgets(root)
+    if settings is not None:
+        root._zlib_two_line_rows = settings.double_line_rows
+        scale = float(root.tk.call('tk', 'scaling'))
+        rowheight = int((size * 1.5 + (6 if compact else 12)) * scale)
+        if settings.double_line_rows:
+            rowheight *= 2
+        style.configure('Treeview', rowheight=max(28, rowheight))
+    return style
+
+
+def _configure_styles(root, style, size, compact):
+    """全部 ttk 样式。颜色只从 theme.PALETTE 取。"""
+    base = (FONT, size)
+    bold = (FONT, size, "bold")
+    small = (FONT, max(8, size - 1))
+    try:
+        root.configure(background=P["bg"])
+    except Exception:
+        pass
+    # 经典 tk 控件（菜单、列表、文本、弹窗）也跟随色板
+    for pattern, value in (
+            ("*Toplevel.background", P["bg"]),
+            ("*Menu.background", P["surface"]), ("*Menu.foreground", P["text"]),
+            ("*Menu.activeBackground", P["selection"]), ("*Menu.activeForeground", P["selection_fg"]),
+            ("*Menu.disabledForeground", P["faint"]), ("*Menu.selectColor", P["accent"]),
+            ("*Menu.relief", "flat"), ("*Menu.borderWidth", 1), ("*Menu.activeBorderWidth", 0),
+            ("*Menu.font", base),
+            ("*Listbox.background", P["surface"]), ("*Listbox.foreground", P["text"]),
+            ("*Listbox.selectBackground", P["selection"]), ("*Listbox.selectForeground", P["selection_fg"]),
+            ("*Listbox.highlightThickness", 1), ("*Listbox.highlightColor", P["accent"]),
+            ("*Listbox.highlightBackground", P["border"]), ("*Listbox.relief", "flat"),
+            ("*Listbox.borderWidth", 0), ("*Listbox.activeStyle", "none"), ("*Listbox.font", base),
+            ("*Text.background", P["surface"]), ("*Text.foreground", P["text"]),
+            ("*Text.selectBackground", P["selection"]), ("*Text.selectForeground", P["selection_fg"]),
+            ("*Text.insertBackground", P["accent"]), ("*Text.relief", "flat"), ("*Text.borderWidth", 0),
+            ("*Text.highlightThickness", 1), ("*Text.highlightColor", P["accent_border"]),
+            ("*Text.highlightBackground", P["border"]), ("*Text.padX", 8), ("*Text.padY", 6),
+            ("*TCombobox*Listbox.background", P["surface"]),
+            ("*TCombobox*Listbox.selectBackground", P["selection"]),
+            ("*TCombobox*Listbox.selectForeground", P["selection_fg"]),
+            ("*TCombobox*Listbox.font", base), ("*TCombobox*Listbox.highlightThickness", 0)):
+        root.option_add(pattern, value)
+
+    style.configure(".", font=base, background=P["bg"], foreground=P["text"],
+                    bordercolor=P["border"], lightcolor=P["border"], darkcolor=P["border"],
+                    troughcolor=P["subtle"], selectbackground=P["selection"],
+                    selectforeground=P["selection_fg"], insertcolor=P["accent"],
+                    focuscolor=P["accent_border"], fieldbackground=P["surface"])
+    style.configure("TFrame", background=P["bg"])
+    style.configure("TLabel", background=P["bg"], foreground=P["text"])
+    style.configure("Muted.TLabel", foreground=P["muted"])
+    style.configure("Hint.TLabel", foreground=P["muted"], font=small)
+    style.configure("Info.TLabel", foreground=P["accent"], font=bold)
+    style.configure("Error.TLabel", foreground=P["danger"])
+    style.configure("Heading.TLabel", font=(FONT, size + 7, "bold"), foreground=P["ink"])
+    style.configure("Display.TLabel", font=(FONT, size + 11, "bold"), foreground=P["ink"])
+
+    # 卡片
+    style.configure("Card.TFrame", background=P["surface"], relief="flat", borderwidth=0)
+    style.configure("CardBorder.TFrame", background=P["border"], relief="flat", borderwidth=0)
+    style.configure("Card.TLabel", background=P["surface"], foreground=P["text"])
+    style.configure("CardValue.TLabel", background=P["surface"], font=(FONT, size + 10, "bold"),
+                    foreground=P["ink"])
+    style.configure("CardTitle.TLabel", background=P["surface"], foreground=P["muted"], font=small)
+    style.configure("CardAccent.TFrame", background=P["accent"])
+    style.configure("Onboard.TFrame", background=P["ochre_soft"])
+    style.configure("Onboard.TLabel", background=P["ochre_soft"], foreground=P["text"], font=base)
+
+    # 分组框
+    style.configure("TLabelframe", background=P["bg"], bordercolor=P["bg"], lightcolor=P["bg"],
+                    darkcolor=P["bg"], relief="flat", borderwidth=0, padding=(0, 4, 0, 0))
+    style.configure("TLabelframe.Label", background=P["bg"], foreground=P["ink"], font=bold)
+
+    # 输入
+    for name in ("TEntry", "TCombobox", "TSpinbox"):
+        style.configure(name, fieldbackground=P["surface"], foreground=P["text"], bordercolor=P["border_strong"],
+                        lightcolor=P["surface"], darkcolor=P["surface"], insertcolor=P["accent"],
+                        arrowcolor=P["muted"], selectbackground=P["selection"], selectforeground=P["selection_fg"])
+        style.map(name,
+                  bordercolor=[("focus", P["accent"]), ("hover", P["accent_border"]), ("disabled", P["border"])],
+                  lightcolor=[("focus", P["accent_soft"])],
+                  fieldbackground=[("readonly", P["surface"]), ("disabled", P["subtle"])],
+                  foreground=[("disabled", P["faint"])],
+                  arrowcolor=[("disabled", P["faint"]), ("active", P["accent"])],
+                  selectbackground=[("readonly", P["surface"]), ("!focus", P["selection"])],
+                  selectforeground=[("readonly", P["text"])])
+    style.configure("TEntry", padding=(8, 6))
+    style.configure("TSpinbox", padding=(8, 5), arrowsize=12, background=P["subtle"])
+    style.map("TSpinbox", background=[("active", P["subtle_hover"])])
+
+    for name in ("TCheckbutton", "TRadiobutton"):
+        style.configure(name, background=P["bg"], foreground=P["text"], indicatorbackground=P["surface"],
+                        indicatorforeground=P["accent"], indicatormargin=(0, 0, 6, 0), padding=(2, 3),
+                        focusthickness=0)
+        style.map(name, background=[("active", P["bg"])], foreground=[("disabled", P["faint"])],
+                  indicatorbackground=[("selected", P["accent"]), ("pressed", P["accent_soft"])])
+
+    # 标签页
+    style.configure("TNotebook", background=P["bg"], bordercolor=P["border"], lightcolor=P["bg"],
+                    darkcolor=P["bg"], tabmargins=(0, 0, 0, 0), padding=0)
+    style.configure("TNotebook.Tab", background=P["bg"], foreground=P["muted"], padding=(16, 8),
+                    bordercolor=P["bg"], lightcolor=P["bg"], darkcolor=P["bg"], font=base, focuscolor=P["bg"])
+    style.map("TNotebook.Tab",
+              background=[("selected", P["surface"]), ("active", P["subtle"])],
+              foreground=[("selected", P["accent"]), ("active", P["ink"])],
+              bordercolor=[("selected", P["border"])],
+              lightcolor=[("selected", P["accent"])],
+              font=[("selected", bold)])
+
+    # 表格
+    style.configure("Treeview", background=P["surface"], fieldbackground=P["surface"], foreground=P["text"],
+                    bordercolor=P["border"], lightcolor=P["surface"], darkcolor=P["surface"],
+                    borderwidth=1, relief="solid", font=base)
+    style.map("Treeview", background=[("selected", P["selection"])],
+              foreground=[("selected", P["selection_fg"])])
+    style.configure("Treeview.Heading", font=(FONT, max(8, size - 1), "bold"), background=P["subtle"],
+                    foreground=P["muted"], padding=(10, 7), relief="flat", bordercolor=P["border"],
+                    lightcolor=P["subtle"], darkcolor=P["border"])
+    style.map("Treeview.Heading", background=[("active", P["subtle_hover"])],
+              foreground=[("active", P["ink"])])
+
+    style.configure("TPanedwindow", background=P["bg"])
+    style.configure("Sash", sashthickness=10, gripcount=0, background=P["bg"], lightcolor=P["bg"],
+                    bordercolor=P["bg"])
+    style.configure("TSeparator", background=P["border"])
+    style.configure("Tooltip.TLabel", background=P["surface"], foreground=P["text"], relief="solid",
+                    borderwidth=1, bordercolor=P["border_strong"], lightcolor=P["surface"], darkcolor=P["surface"])
+    style.configure("Horizontal.TProgressbar", troughcolor=P["subtle"], background=P["accent"],
+                    bordercolor=P["subtle"], lightcolor=P["accent"], darkcolor=P["accent"], thickness=6)
+
+    # 状态栏
+    style.configure("Status.TFrame", background=P["surface"])
+    style.configure("StatusLine.TFrame", background=P["border"])
+    style.configure("Status.TLabel", foreground=P["muted"], background=P["surface"], font=small)
+    style.configure("StatusStrong.TLabel", foreground=P["ink"], background=P["surface"], font=(FONT, max(8, size - 1), "bold"))
+
+    # 侧栏
+    style.configure("Sidebar.TFrame", background=P["sidebar"])
+    style.configure("SidebarLine.TFrame", background=P["sidebar_line"])
+    style.configure("Brand.TLabel", background=P["sidebar"], foreground=P["sidebar_brand"],
+                    font=("Segoe UI Semibold", size + 6))
+    style.configure("Sidebar.TLabel", background=P["sidebar"], foreground=P["sidebar_muted"], font=small)
+    style.configure("SidebarSection.TLabel", background=P["sidebar"], foreground=P["sidebar_muted"],
+                    font=(FONT, max(7, size - 2)))
+
+    # 按钮：底色、文字、边框、悬停、按下
+    palettes = {
+        "secondary": (P["surface"], P["text"], P["border_button"], P["subtle"], P["subtle_hover"]),
+        "primary": (P["accent"], P["on_accent"], P["accent"], P["accent_hover"], P["accent_pressed"]),
+        "accent": (P["accent_soft"], P["accent"], P["accent_border"], P["accent_soft_hover"], P["accent_soft_pressed"]),
+        "danger": (P["danger_soft"], P["danger"], P["danger_border"], P["danger_hover"], P["danger_pressed"]),
+        "nav": (P["sidebar"], P["sidebar_text"], P["sidebar"], P["sidebar_hover"], P["sidebar_pressed"]),
+        "nav_active": (P["sidebar_active"], P["sidebar_brand"], P["sidebar_active"], P["sidebar_active"], P["sidebar_pressed"]),
+    }
+    for role, (bg, fg, border, hover, pressed) in palettes.items():
+        name = BUTTON_STYLES[role]
+        nav = role.startswith("nav")
+        style.configure(name, background=bg, foreground=fg, bordercolor=border, lightcolor=bg,
+                        darkcolor=bg, relief="flat" if nav else "solid", borderwidth=1, padding=(12, 6), width=0,
+                        focuscolor=P["accent_border"] if not nav else bg, focusthickness=0 if nav else 1,
+                        font=(FONT, size, "bold" if role in ("primary", "nav_active") else "normal"))
+        style.map(name,
+                  background=[("disabled", P["subtle"] if not nav else bg), ("pressed", pressed), ("active", hover)],
+                  lightcolor=[("disabled", P["subtle"] if not nav else bg), ("pressed", pressed), ("active", hover)],
+                  darkcolor=[("disabled", P["subtle"] if not nav else bg), ("pressed", pressed), ("active", hover)],
+                  foreground=[("disabled", P["faint"]), ("active", P["on_accent"] if role == "primary" else
+                                                         P["sidebar_brand"] if nav else fg)],
+                  bordercolor=[("disabled", P["border"] if not nav else bg),
+                               ("focus", P["accent"] if not nav else border),
+                               ("active", P["border_strong"] if role == "secondary" else border)])
+    for name in ("Nav.TButton", "NavActive.TButton"):
+        style.configure(name, anchor="w", padding=(14, 6 if compact else 9))
+
+
+def refresh_buttons(root) -> None:
+    """主题切换后重绘所有按钮图标（图标按颜色缓存，换色即换图）。"""
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        try:
+            stack.extend(widget.winfo_children())
+        except tk.TclError:
+            continue
+        role = getattr(widget, '_semantic_role', None)
+        if role is None or not hasattr(widget, '_icon_name'):
+            continue
+        try:
+            motion = getattr(widget, '_refresh_motion', None)
+            set_button_role(widget, role)
+            if motion is not None:
+                widget.configure(style=motion.name)
+                motion.recolor()
+        except tk.TclError:
+            continue
+
+
+class ScrollablePanel(ttk.Frame):
+    """表单可滚动，底部保存入口由外层保留；滚轮只作用于本面板。"""
+    def __init__(self, parent, *, padding=14):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, background=P['bg'], highlightthickness=0)
+        bar = ttk.Scrollbar(self, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side='right', fill='y')
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.content = ttk.Frame(self.canvas, padding=padding)
+        self.window = self.canvas.create_window(0, 0, anchor='nw', window=self.content)
+        self.content.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.window, width=e.width))
+        self.winfo_toplevel().bind('<MouseWheel>', self.scroll, add='+')
+
+    def scroll(self, event):
+        widget = event.widget
+        if widget.winfo_class() in ('TCombobox', 'TSpinbox', 'Listbox'):
+            return
+        while widget is not None:
+            if widget is self:
+                self.canvas.yview_scroll(-int(event.delta / 120), 'units')
+                return 'break'
+            widget = getattr(widget, 'master', None)
+
+
+class DataTable:
+    """带滚动条与斑马纹的 Treeview 封装；#0 列用于封面/图标。"""
+
+    def __init__(self, parent: tk.Misc, columns: Sequence[Tuple[str, str, int]],
+                 *, height: int = 12, selectmode: str = "extended",
+                 on_double_click: Optional[Callable] = None,
+                 on_right_click: Optional[Callable] = None,
+                 show_tree: bool = True) -> None:
+        self.frame = ttk.Frame(parent)
+        self.columns = list(columns)
+        self._layout_callback = None
+        self._default_display = []
+        self._default_widths = {}
+        self._manual_widths = False
+        self._resize = None
+        self._fit_job = None
+        keys = [c[0] for c in self.columns]
+        self.tree = ttk.Treeview(self.frame, columns=keys, show=("tree headings" if show_tree else "headings"),
+                                 selectmode=selectmode, height=height)
+        if show_tree:
+            self.tree.heading("#0", text="")
+            self.tree.column("#0", width=64, minwidth=44, stretch=False, anchor="center")
+        for key, title, width in self.columns:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=width, minwidth=80 if key == 'title' else 40, stretch=False)
+        self._default_display = list(keys)
+        self._column_order = list(keys)
+        self._required_columns = [key for key in ('checked', 'title') if key in keys]
+        self._default_widths = {key: width for key, _, width in self.columns}
+        self.vbar = ttk.Scrollbar(self.frame, orient="vertical", command=self.tree.yview)
+        self.hbar = ttk.Scrollbar(self.frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=self.vbar.set, xscrollcommand=self.hbar.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.vbar.grid(row=0, column=1, sticky="ns")
+        self.hbar.grid(row=1, column=0, sticky="ew")
+        self.frame.rowconfigure(0, weight=1)
+        self.frame.columnconfigure(0, weight=1)
+        self.apply_theme()
+        on_theme_change(self.apply_theme)
+        if on_double_click is not None:
+            self.tree.bind("<Double-1>", on_double_click)
+        if on_right_click is not None:
+            self.tree.bind("<Button-3>", on_right_click)
+        self._bind_rest()
+
+    def apply_theme(self):
+        """表格行状态色；主题切换时重新设定。"""
+        self.tree.tag_configure("odd", background=P["surface_alt"])
+        self.tree.tag_configure("failed", foreground=P["danger"])
+        self.tree.tag_configure("completed", foreground=P["success"])
+        self.tree.tag_configure("paused", foreground=P["warning"])
+        self.tree.tag_configure("cancelled", foreground=P["faint"])
+        self.tree.tag_configure("disabled", foreground=P["faint"])
+        self.tree.tag_configure("downloaded", foreground=P["success"])
+        self.tree.tag_configure("download_missing", foreground=P["warning"])
+        self.tree.tag_configure("queued", foreground=P["accent"])
+        self.tree.tag_configure("record_pending", foreground=P["warning"])
+
+    def _bind_rest(self):
+        self.tree.bind('<ButtonPress-1>', self._resize_begin, add='+')
+        self.tree.bind('<B1-Motion>', self._resize_move, add='+')
+        self.tree.bind('<ButtonRelease-1>', self._resize_end, add='+')
+        self.tree.bind('<Configure>', self._schedule_fit_title, add='+')
+        self.tree.bind('<Destroy>', self._cancel_fit_title, add='+')
+        from .table_tools import CellTooltip
+        self.tooltip = CellTooltip(self.tree)
+
+    def configure_layout(self, default_columns, *, saved=None, on_change=None):
+        keys = [c[0] for c in self.columns]
+        self._default_display = [key for key in default_columns if key in keys]
+        self._column_order = self._default_display + [key for key in keys if key not in self._default_display]
+        self._required_columns = [key for key in ("checked", "title") if key in keys]
+        widths = {"title": 240, "author": 116, "publisher": 150, "language": 100,
+                  "extension": 56, "size": 80, "status": 82 if "progress" in keys else 126,
+                  "checked": 40, "progress": 60, "speed": 76, "error": 144,
+                  "time": 146, "account": 100}
+        self._default_widths = {key: widths.get(key, width) for key, _, width in self.columns}
+        saved = saved if isinstance(saved, dict) else {}
+        raw_columns = saved.get("columns")
+        visible = [key for key in raw_columns if isinstance(key, str) and key in keys] if isinstance(raw_columns, list) else self._default_display
+        visible = list(dict.fromkeys(visible))
+        for key in self._required_columns:
+            if key not in visible:
+                visible.insert(0, key)
+        if "checked" in visible:
+            visible = ["checked"] + [key for key in visible if key != "checked"]
+        self.tree.configure(displaycolumns=visible)
+        saved_widths = saved.get("widths") if isinstance(saved.get("widths"), dict) else {}
+        self._manual_widths = bool(saved.get('manual_widths', bool(saved_widths)))
+        for key, _, _ in self.columns:
+            try:
+                width = max(80 if key == 'title' else 40, min(4096, int(saved_widths.get(key, self._default_widths[key]))))
+            except (TypeError, ValueError, OverflowError):
+                width = self._default_widths[key]
+            self.tree.column(key, width=width, minwidth=80 if key == "title" else 40, stretch=False)
+        self.tree.column("#0", width=48, minwidth=48, stretch=False)
+        self._layout_callback = on_change
+        self._schedule_fit_title()
+
+    def layout(self):
+        return {"columns": list(self.tree.cget("displaycolumns")),
+                'manual_widths': self._manual_widths,
+                "widths": {key: int(self.tree.column(key, "width")) for key, _, _ in self.columns}}
+
+    def _save_layout(self):
+        if self._layout_callback:
+            self._layout_callback(self.layout())
+
+    def _cancel_fit_title(self, event=None):
+        if self._fit_job is not None:
+            self.tree.after_cancel(self._fit_job)
+            self._fit_job = None
+
+    def _schedule_fit_title(self, event=None):
+        self._cancel_fit_title()
+        if not self._manual_widths and 'title' in self.tree['columns']:
+            self._fit_job = self.tree.after_idle(self._fit_title)
+
+    def _fit_title(self):
+        self._fit_job = None
+        if self._manual_widths or not self.tree.winfo_ismapped():
+            return
+        visible = self.tree.cget('displaycolumns')
+        if visible == ('#all',):
+            visible = self.tree['columns']
+        if 'title' not in visible:
+            return
+        used = sum(self.tree.column(key, 'width') for key in visible if key != 'title')
+        if 'tree' in [str(part) for part in self.tree.cget('show')]:
+            used += self.tree.column('#0', 'width')
+        self.tree.column('title', width=max(80, self.tree.winfo_width() - used - 4))
+
+    def _resize_begin(self, event):
+        if self.tree.identify_region(event.x, event.y) != 'separator':
+            return
+        column = self.tree.identify_column(event.x)
+        if not column:
+            return
+        key = '#0' if column == '#0' else self.tree.column(column, 'id')
+        self._manual_widths = True
+        self._cancel_fit_title()
+        self._resize = (key, event.x, self.tree.column(key, 'width'))
+        self.tree.configure(cursor='sb_h_double_arrow')
+        return 'break'
+
+    def _resize_move(self, event):
+        if self._resize is None:
+            return
+        key, start_x, width = self._resize
+        minimum = self.tree.column(key, 'minwidth')
+        self.tree.column(key, width=max(minimum, min(4096, width + event.x - start_x)), stretch=False)
+        return 'break'
+
+    def _resize_end(self, event):
+        if self._resize is None:
+            return
+        self._resize_move(event)
+        self._resize = None
+        self.tree.configure(cursor='')
+        self._save_layout()
+        return 'break'
+
+    def _toggle_column(self, key):
+        visible = set(self.tree.cget("displaycolumns"))
+        if key in visible:
+            visible.remove(key)
+        else:
+            visible.add(key)
+        visible.update(self._required_columns)
+        self.tree.configure(displaycolumns=[column for column in self._column_order if column in visible])
+        self._schedule_fit_title()
+        self._save_layout()
+
+    def reset_columns(self):
+        self._manual_widths = False
+        self.tree.configure(displaycolumns=self._default_display)
+        for key, width in self._default_widths.items():
+            self.tree.column(key, width=width)
+        self._fit_title()
+        self._save_layout()
+
+    def adjust_column_widths(self):
+        dialog = tk.Toplevel(self.tree)
+        dialog.title('调整列宽')
+        dialog.transient(self.tree.winfo_toplevel())
+        dialog.geometry('460x480')
+        ttk.Label(dialog, text='单位：像素。也可拖动表头分隔线调整；手动列宽不会自动撑回。',
+                  wraplength=420, padding=12).pack(fill='x')
+        panel = ScrollablePanel(dialog)
+        panel.pack(fill='both', expand=True)
+        variables = {}
+        for row, (key, title, _) in enumerate(self.columns):
+            ttk.Label(panel.content, text=title).grid(row=row, column=0, sticky='w', padx=8, pady=4)
+            variables[key] = tk.StringVar(master=dialog, value=str(self.tree.column(key, 'width')))
+            ttk.Spinbox(panel.content, from_=80 if key == 'title' else 40, to=4096,
+                        textvariable=variables[key], width=12).grid(row=row, column=1, padx=8, pady=4)
+        def apply():
+            try:
+                widths = {key: int(value.get()) for key, value in variables.items()}
+                if any(not (80 if key == 'title' else 40) <= width <= 4096 for key, width in widths.items()):
+                    raise ValueError()
+            except ValueError:
+                messagebox.showinfo('列宽', '请输入 40–4096 的整数，书名列至少 80 像素。', parent=dialog)
+                return
+            self._manual_widths = True
+            self._cancel_fit_title()
+            for key, width in widths.items():
+                self.tree.column(key, width=width, stretch=False)
+            self._save_layout()
+            dialog.destroy()
+        controls = ttk.Frame(dialog, padding=12)
+        controls.pack(fill='x')
+        action_button(controls, text='应用列宽', role='primary', command=apply).pack(side='left')
+        action_button(controls, text='取消', command=dialog.destroy).pack(side='right')
+        self._width_dialog = dialog
+
+    def show_columns_menu(self, event=None):
+        if not self._default_display:
+            return
+        menu = getattr(self, "columns_menu", None)
+        if menu is None:
+            menu = self.columns_menu = tk.Menu(self.tree, tearoff=False)
+        menu.delete(0, "end")
+        visible = set(self.tree.cget("displaycolumns"))
+        self._column_vars = {}
+        for key, title, _ in self.columns:
+            variable = self._column_vars[key] = tk.BooleanVar(master=self.tree, value=key in visible)
+            menu.add_checkbutton(label=title, variable=variable,
+                                 state="disabled" if key in self._required_columns else "normal",
+                                 command=lambda column=key: self._toggle_column(column))
+        menu.add_separator()
+        menu.add_command(label='调整列宽…', command=self.adjust_column_widths)
+        menu.add_command(label="恢复默认列与列宽", command=self.reset_columns)
+        x = event.x_root if event else self.tree.winfo_rootx() + max(0, self.tree.winfo_width() - 180)
+        y = event.y_root if event else self.tree.winfo_rooty() + 20
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    # —— 常用操作 ——
+
+    def clear(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+
+    def title_text(self, text):
+        if not getattr(self.tree.winfo_toplevel(), '_zlib_two_line_rows', False) or '\n' in text:
+            return text
+        from tkinter.font import Font
+        font = Font(master=self.tree, font=ttk.Style(self.tree).lookup('Treeview', 'font'))
+        available = max(80, self.tree.column('title', 'width') - 16)
+        cut = 0
+        for index in range(1, len(text)):
+            if font.measure(text[:index + 1]) > available:
+                cut = index
+                break
+        return text[:cut] + '\n' + text[cut:] if cut else text
+
+    def _format_values(self, values):
+        values = list(values)
+        if self.columns[0][0] == 'checked' and len(values) == len(self.columns) - 1:
+            values = ['☐', *values]
+        for index, (key, _, _) in enumerate(self.columns):
+            if key == 'title' and index < len(values):
+                values[index] = self.title_text(str(values[index]))
+        return values
+
+    def add(self, values: Sequence, *, iid: Optional[str] = None, image=None, tags=(), text: str = "") -> str:
+        kwargs = {"iid": iid, "values": self._format_values(values), "tags": tags, "text": text}
+        if image is not None:
+            kwargs["image"] = image
+        return self.tree.insert("", "end", **kwargs)
+
+    def set(self, iid: str, values: Sequence) -> None:
+        if self.tree.exists(iid):
+            if self.columns[0][0] == 'checked' and len(values) == len(self.columns) - 1:
+                values = ['☑' if iid in self.tree.selection() else '☐', *values]
+            self.tree.item(iid, values=self._format_values(values))
+
+    def delete(self, iid: str) -> None:
+        if self.tree.exists(iid):
+            self.tree.delete(iid)
+
+    def exists(self, iid: str) -> bool:
+        return bool(self.tree.exists(iid))
+
+    def selected(self) -> List[str]:
+        return list(self.tree.selection())
+
+    def selected_index(self, iid: str) -> int:
+        return self.tree.index(iid)
+
+
+def card(parent: tk.Misc, title: str) -> Tuple[ttk.Frame, ttk.Label]:
+    """首页统计卡片：返回 (frame, value_label)。左侧一道黛青色条作强调。"""
+    frame = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
+    inner = ttk.Frame(frame, style="Card.TFrame")
+    inner.pack(fill="both", expand=True)
+    ttk.Frame(inner, style="CardAccent.TFrame", width=3).pack(side="left", fill="y", padx=(0, 14))
+    body = ttk.Frame(inner, style="Card.TFrame", padding=(0, 11, 14, 11))
+    body.pack(side="left", fill="both", expand=True)
+    ttk.Label(body, text=title, style="CardTitle.TLabel").pack(anchor="w")
+    value = ttk.Label(body, text="-", style="CardValue.TLabel")
+    value.pack(anchor="w", pady=(2, 0))
+    return frame, value
+
+
+def ask_string(parent: tk.Misc, title: str, prompt: str, *, initial: str = "",
+               show: Optional[str] = None) -> Optional[str]:
+    dialog = tk.Toplevel(parent)
+    dialog.title(title)
+    dialog.transient(parent)
+    dialog.resizable(False, False)
+    result: Dict[str, Optional[str]] = {"value": None}
+    ttk.Label(dialog, text=prompt).grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 4))
+    var = tk.StringVar(master=dialog, value=initial)
+    entry = ttk.Entry(dialog, textvariable=var, width=42, show=show)
+    entry.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12)
+    entry.focus_set()
+
+    def ok(event=None):
+        result["value"] = var.get()
+        dialog.destroy()
+
+    def cancel(event=None):
+        dialog.destroy()
+
+    buttons = ttk.Frame(dialog)
+    buttons.grid(row=2, column=0, columnspan=2, sticky="e", padx=12, pady=12)
+    action_button(buttons, text="确定", command=ok).pack(side="right", padx=(6, 0))
+    action_button(buttons, text="取消", command=cancel).pack(side="right")
+    dialog.bind("<Return>", ok)
+    dialog.bind("<Escape>", cancel)
+    dialog.grab_set()
+    dialog.wait_window()
+    return result["value"]
+
+
+def show_text_dialog(parent: tk.Misc, title: str, text: str, *, width: int = 90, height: int = 24) -> None:
+    dialog = tk.Toplevel(parent)
+    dialog.title(title)
+    dialog.transient(parent)
+    frame = ttk.Frame(dialog, padding=8)
+    frame.pack(fill="both", expand=True)
+    widget = tk.Text(frame, width=width, height=height, wrap="word", font=(FONT, 9))
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
+    widget.configure(yscrollcommand=scroll.set)
+    widget.grid(row=0, column=0, sticky="nsew")
+    scroll.grid(row=0, column=1, sticky="ns")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
+    widget.insert("1.0", text)
+    widget.configure(state="disabled")
+    action_button(dialog, text="关闭", command=dialog.destroy).pack(pady=(0, 8))
+    dialog.grab_set()
+
+
+def show_busy(parent: tk.Misc, title: str, message: str) -> tk.Toplevel:
+    dialog = tk.Toplevel(parent)
+    dialog.title(title)
+    dialog.transient(parent)
+    dialog.resizable(False, False)
+    ttk.Label(dialog, text=message, padding=(24, 18)).pack()
+    progress = ttk.Progressbar(dialog, mode="indeterminate", length=260, style="Horizontal.TProgressbar")
+    progress.pack(padx=24, pady=(0, 18))
+    progress.start(12)
+    try:
+        dialog.grab_set()
+    except Exception:
+        pass
+    return dialog
+
+
+def format_task_row(task: DownloadTask) -> Tuple:
+    size = task.filesize or task.total
+    size_text = human_size(size) or (task.extension or "").upper()
+    progress_text = "%.0f%%" % (task.progress * 100) if task.total else ("%.1f MB" % (task.downloaded / 1048576) if task.downloaded else "-")
+    speed_text = ("%.1f MB/s" % (task.speed / 1048576)) if task.speed > 0 else ("%.0f KB/s" % (task.speed / 1024) if task.speed > 0 else "")
+    downloaded = human_size(task.downloaded) if task.downloaded else ""
+    return (
+        task.status and TaskStatus(task.status).label or task.status,
+        task.title or task.book_id,
+        task.author,
+        (task.extension or "").upper(),
+        size_text,
+        task.account_name,
+        progress_text,
+        speed_text,
+        downloaded,
+        task.error,
+    )
+
+
+def task_tags(task: DownloadTask) -> Tuple[str]:
+    try:
+        status = TaskStatus(task.status)
+    except ValueError:
+        return ()
+    return {
+        TaskStatus.FAILED: ("failed",),
+        TaskStatus.COMPLETED: ("completed",),
+        TaskStatus.PAUSED: ("paused",),
+        TaskStatus.CANCELLED: ("cancelled",),
+        TaskStatus.SKIPPED: ("cancelled",),
+        TaskStatus.RECORD_PENDING: ("record_pending",),
+    }.get(status, ())
+
+
+def format_quota(record) -> Tuple[str, str]:
+    today = str(record.downloads_today or 0)
+    if record.downloads_remaining < 0:
+        remaining = "未知"
+    else:
+        remaining = str(record.downloads_remaining)
+    return today, remaining
+
+
+def language_label(book: Book) -> str:
+    from ..config import LANGUAGE_LABELS
+
+    if not book.language:
+        return "未提供"
+    code = book.language_classified or ""
+    if code in LANGUAGE_LABELS:
+        return LANGUAGE_LABELS[code]
+    return book.language or ""
+
+
+def find_book_download_record(book: Book, db):
+    if db is None:
+        return None
+    return (db.find_download(book.id, book.hash, book.extension.strip().lstrip("."), exact=True)
+            or db.find_download(book.id, book.hash, exact=True)
+            or db.find_download(book.id, book.hash)
+            or db.find_related_download(book.title, book.author))
+
+
+def book_download_status(book: Book, db=None, queue=None) -> str:
+    status = ""
+    if queue is not None and queue.find_active_book(book) is not None:
+        return "已在队列"
+    if queue is not None:
+        key = queue._book_key(book.id, book.hash, book.extension)
+        for task in queue.all():
+            if task.status == TaskStatus.RECORD_PENDING.value and key == queue._book_key(task.book_id, task.book_hash, task.extension):
+                return "已保存，记录待修复" if os.path.isfile(task.file_path) else "已保存，文件缺失"
+    if db is not None:
+        try:
+            record = find_book_download_record(book, db)
+            if record is not None:
+                exact_version = (str(record.get("book_id")) == str(book.id)
+                                 and str(record.get("book_hash") or "") == str(book.hash or ""))
+                exists = os.path.isfile(record.get("file_path") or "")
+                if not exists:
+                    status = "曾下载，文件缺失" if exact_version else "其他版本文件缺失"
+                elif not exact_version:
+                    status = "✓ 已下载其他版本"
+                else:
+                    status = "✓ 已下载"
+                    if (record.get("extension") or "").lower() != book.extension.strip().lstrip(".").lower():
+                        status += "（%s）" % (record.get("extension") or "其他格式").upper()
+        except Exception:
+            status = ""
+    return status
+
+
+def book_status_title(book: Book, status: str) -> str:
+    prefix = "✓ " if status.startswith("✓") else "! " if "文件缺失" in status else "→ " if status == "已在队列" else ""
+    return prefix + book.title
+
+
+def book_status_tags(status: str) -> tuple:
+    if status.startswith("✓"):
+        return ("downloaded",)
+    if "记录待修复" in status:
+        return ("record_pending",)
+    if "文件缺失" in status:
+        return ("download_missing",)
+    return ("queued",) if status == "已在队列" else ()
+
+
+def book_row(book: Book, db=None, queue=None) -> Tuple:
+    status = book_download_status(book, db, queue)
+    return (
+        book_status_title(book, status),
+        book.author,
+        book.publisher,
+        book.year,
+        language_label(book),
+        book.display_extension,
+        book.filesize_string or human_size(book.filesize),
+        book.id,
+        book.hash,
+        status,
+    )
+
+
+BOOK_COLUMNS = [
+    ("title", "书名", 240),
+    ("author", "作者", 130),
+    ("publisher", "出版社", 130),
+    ("year", "年份", 56),
+    ("language", "语言", 100),
+    ("extension", "格式", 56),
+    ("size", "大小", 76),
+    ("book_id", "Book ID", 84),
+    ("hash", "Hash", 64),
+    ("status", "下载状态", 70),
+]
+
+
+def book_iid(prefix: str, book: Book) -> str:
+    return "%s-%s-%s" % (prefix, book.id, book.hash or "0")

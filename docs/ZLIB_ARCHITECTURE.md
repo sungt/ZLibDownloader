@@ -1,0 +1,203 @@
+# 第 2 阶段：Z-Library 图书管理与下载工具 — 架构与目录设计
+
+目标平台：Windows 11 x64，Python 3.10+（Tkinter，零 GUI 依赖），长期运行。
+设计原则：`稳定性 > 数据正确性 > 下载可靠性 > 使用方便 > 界面美观`。
+与现有微信读书程序共存：**不改动** `weread_dl/` 与 `WeReadDownloader_GUI.py`，新增独立包 `zlib_dl/` 与独立入口。
+
+## 1. 分层
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ GUI (zlib_dl/gui)  Tkinter：导航页、表格、状态栏、日志面板      │
+│  只发事件 / 收事件，绝不直接 HTTP                             │
+├─────────────────────────────────────────────────────────────┤
+│ Services         SearchService / NewBookService              │
+│                  DownloadManager + DownloadQueue             │
+│                  CoverCache                                  │
+├─────────────────────────────────────────────────────────────┤
+│ Account Layer    Account / AccountManager(AccountPool)       │
+│                  SessionManager（每账户独立文件与会话）         │
+├─────────────────────────────────────────────────────────────┤
+│ Domain Layer     DomainManager：探测/选择/按账户切换域名        │
+├─────────────────────────────────────────────────────────────┤
+│ API Client       ZLibraryClient（唯一网络出口）                │
+│                  challenge.py / netutil.py                   │
+├─────────────────────────────────────────────────────────────┤
+│ Persistence      DatabaseManager(SQLite) / storage.py(JSON)  │
+│                  ConfigManager / Logger                      │
+└─────────────────────────────────────────────────────────────┘
+依赖方向单向向下；内核（除 gui/ 外）不 import tkinter、不 print。
+```
+
+## 2. 抽象与职责
+
+| 抽象 | 文件 | 职责 |
+|---|---|---|
+| `ZLibraryClient` | `zlib_dl/client.py` | 一个账户一个实例：cookie jar、User-Agent、超时、代理、域名；login/search/book/formats/recently/profile/history/resolve_file/download。所有 HTTP 只在这里发生 |
+| `Account` | `zlib_dl/accounts.py` | 账户状态机 + 额度快照 + 最近使用时间；绑定一个 `ZLibraryClient` 与一个 `SessionRecord` |
+| `AccountManager` | `zlib_dl/accounts.py` | 账户池 CRUD、加载/保存 `config/accounts.json`、`select_available_account()` 调度、额度刷新、禁用/启用、状态更新 |
+| `SessionManager` | `zlib_dl/session.py` | `sessions/account_NNN.json` 原子读写（0600）；cookie 只进文件不进日志；账号删除时同步删除 |
+| `DomainManager` | `zlib_dl/domains.py` | 白名单校验、`probe_domain()`（移植 domain_probe.go）、候选域名列表（内置 + `/eapi/info/domains` 动态补充）、`pick_best()`；**按账户下发**而不是改全局 |
+| `SearchService` | `zlib_dl/services/search.py` | 搜索 + 短时缓存 + 强制刷新 + 语言筛选（简繁二次判定委托 `language.py`） |
+| `NewBookService` | `zlib_dl/services/newbooks.py` | 年份/简繁筛选 + `order=date` 的 EAPI 搜索浏览、分页及当天缓存 |
+| `DownloadTask` | `zlib_dl/services/download.py` | 任务状态机：等待/正在下载/完成/失败/暂停/取消；进度、速度、账号、错误、重试次数 |
+| `DownloadQueue` | `zlib_dl/services/download.py` | 线程安全任务表、同时下载数控制、暂停全部/继续全部/取消/删除/重下失败；持久化到 SQLite |
+| `DatabaseManager` | `zlib_dl/db.py` | SQLite：`downloads`（本地已下书库）、`tasks`（队列持久化/断点续传）、`history`（下载历史）。WAL、迁移版本号 |
+| `ConfigManager` | `zlib_dl/config.py` + `storage.py` | 设置读写（原子、备份恢复）、默认值 |
+| `Logger` | `zlib_dl/logs.py` | `logging` logger `"zlib"`，INFO/WARNING/ERROR/DEBUG，GUI 队列 handler，文件轮转 |
+| `Book` / 各数据类 | `zlib_dl/models.py` | 与 API 无关的纯数据 |
+
+## 3. 多账户隔离设计（关键）
+
+```
+config/accounts.json          # 账户元数据（无密码、无 key）
+{
+  "version": 1,
+  "accounts": [
+    {"id":"account_001","name":"主账号","email":"a@x.com","enabled":true,
+     "mode":"eapi","status":"ok","user_id":"123","domain":"https://zlib.bz",
+     "downloads_today":3,"downloads_limit":10,"quota_refreshed_at":"...",
+     "last_success_at":"...","last_error":"","created_at":"..."}
+  ]
+}
+sessions/account_001.json     # 只有这个账户的 cookies + domain + mode + user_id
+{"cookies":{"remix_userid":"123","remix_userkey":"..."},"domain":"https://zlib.bz","mode":"eapi","user_id":"123","email":"a@x.com"}
+```
+
+- 每个账户拥有**独立** `requests.Session`（独立 cookie jar），登录/下载互不可见。
+- 账户 A 的 `remix_userkey` 绝不写入账户 B 的请求；`ZLibraryClient` 构造时即锁定账户凭据快照。
+- 域名和 session 的关系：`Account.domain` 是该账户当前使用的域名；切换域名时先在新域名上验证
+  （profile 成功）再写回该账户 session，失败则保留旧值。**绝不全局改域名**。
+- 日志脱敏：只显示 user_id 后 4 位和 key 的存在性，绝不输出 cookie/key 值。
+
+## 4. 账户调度（DownloadQueue → AccountManager）
+
+```
+select_available_account(exclude=[...]) 优先级：
+1. enabled 且 status ∈ {ok, network_error?} ── network_error 不参与选择
+2. domain healthy/challenged
+3. quota_remaining > 0（当天已刷新；未知额度先刷新一次）
+4. 最近最少使用（round-robin）避免集中在同一账号
+额度用完 → status=quota_exhausted，第二天按本地日期自动回 ok
+Session 失效/profile 报未登录 → status=session_expired，尝试重登（有 cookie 无需密码时直接复用；否则标记未登录）
+```
+
+任务开始前调用一次 `select_available_account()`；**不在任务创建时绑定账号**。
+下载中错误分类（`errors.py` 提供 `classify()`）：
+
+| 错误 | 处理 |
+|---|---|
+| 超时/DNS/TLS/断流/502/503/504 | 网络重试（指数退避），**不切换账号** |
+| `Please login` / session expired / 401/403 | 暂停任务 → 刷新该账户状态 → 换账户重试（保留已下载字节） |
+| 额度不足（error 文本含 limit/limit reached） | 标记 `quota_exhausted` → 换账户 |
+| 挑战失败 / DiamWall | 域名问题 → 标记域名 → 为该账户选新域名后再试 |
+| 解析失败/参数错误 | 不换账号，任务失败并记录 |
+
+## 5. 下载可靠性
+
+- 先 `GET /eapi/book/{id}/{hash}/file` 拿新鲜 `downloadLink`（**不复用旧 URL**），再下载。
+- 落盘 `目标名.ext.part`；支持 `Range: bytes=N-` 续传（服务器返回 206 时追加，200 时截断重下）。
+- 完成后校验：`Content-Length`（已知时）与实际字节数一致，且大小 > 0；否则保留 `.part` 供续传，不生成成品。
+- 文件名校验：非法字符 `<>:"/\|?*`、控制字符、Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）、
+  尾部点/空格、超长（按 UTF-16 单字符计数截断到 180，保留扩展名）；中文名不做转码。
+- 磁盘空间：下载前检查目标盘剩余空间 ≥ 文件大小 × 1.1（未知大小则跳过），不足则任务失败并提示。
+- 同名文件：`name.epub`（已存在则 `name (2).epub`…）；有本地库记录时走“重复下载”交互。
+
+## 6. 排队与并发
+
+- `DownloadQueue` 内部：一份任务 dict（含锁）、`max_concurrent`（设置项，默认 1）个 worker 线程。
+- 每个任务状态：`waiting / downloading / completed / failed / paused / cancelled`。
+- 暂停支持任务级与全局；取消可中断（`threading.Event` + 分块读取检查）。
+- 队列持久化：每个状态变化写 SQLite `tasks` 表；退出时保存，启动时恢复：
+  - `downloading` → `paused`（下次手动/自动继续）
+  - `waiting` 保持；`completed/failed/cancelled` 保留最近记录但不再调度
+- 恢复任务重新调 `/file` 获取下载地址，用 `.part` 已有字节续传。
+
+## 7. 今日新书策略
+
+- 使用 `POST /eapi/book/search`，省略 `message`，传入 `yearFrom/yearTo`、`languages[]` 及 `order=date`。
+- 默认去年至今年、简繁中文；服务端决定新增时间顺序，界面支持修改年份和翻页。
+- 无关键词浏览必须省略 `message`，传空字符串会被服务端拒绝。保留有效 ID/Hash 以供下载和详情使用。
+- `NewBookService` 对外返回 `SearchPage`，保留真实分页；字段没有加入日期时留空，不以获取日期冒充。
+- **不用 HTML CSS selector 抓取**；如未来必须走 HTML，独立 parser + 结构探测 + 失败提示，不影响搜索/下载。
+- 缓存：按本地日期、年份、语言、页码分键，当天有效，刷新按钮强制绕过。GUI 使用请求编号防止旧请求覆盖新结果。
+
+## 8. 语言筛选（简繁二次判定）
+
+```
+第一层：服务端 language
+  "Chinese"/"zh"/"chinese" → 进入第二层；"English" 等直接归英文/其他
+第二层（language.py）：
+  取书名 + 简介 + 出版社文本，统计简体特征字（们/这/说/国/学/汉/书/体…）
+  与繁体特征字（們/這/說/國/學/漢/書/體…）出现次数
+  简体分高 → zh-Hans；繁体分高 → zh-Hant；打平/无特征 → zh-Hans? 不，标 “中文（未确定）”
+过滤规则：“简体中文”只排除确定是繁体者；未确定者**保留**（避免误杀）
+```
+
+## 9. 目录结构（代码与用户数据）
+
+代码（`G:\WeReadDownloader_4.24.0\`）：
+```
+ZLibraryDownloader_GUI.py       GUI 入口
+ZLibraryDownloader_GUI.pyw      无控制台入口
+启动ZLibrary.bat                Windows 便捷启动
+zlib_dl/
+  __init__.py  config.py  errors.py  models.py  logs.py  netutil.py
+  challenge.py domains.py client.py session.py accounts.py language.py
+  storage.py db.py covercache.py
+  services/__init__.py search.py newbooks.py download.py
+  gui/__init__.py app.py widgets.py
+      home_view.py search_view.py newbooks_view.py queue_view.py
+      history_view.py accounts_view.py settings_view.py logs_view.py
+tests/zlib/                    不联网测试（假 HTTP 传输层）
+docs/ZLIB_ANALYSIS.md  docs/ZLIB_ARCHITECTURE.md
+```
+
+用户数据（`%APPDATA%\ZLibraryDownloader\`，可用设置覆盖根目录）：
+```
+config/accounts.json  config/settings.json
+sessions/account_001.json ...
+zlibrary.db                    下载历史 / 任务 / 本地书库
+cache/search.sqlite3           搜索缓存        cache/covers/<hash>.jpg
+logs/zlibrary.log
+```
+
+## 10. 分阶段验收（每阶段先测后进）
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 1 | 源码分析 | ✅ `docs/ZLIB_ANALYSIS.md` |
+| 2 | 架构设计 | ✅ 本文件 |
+| 3 | 单账号 client：登录→搜索→详情→formats→file→下载 | ✅ `zlib_dl/client.py` + `tests/zlib/test_client.py` / `test_download.py` |
+| 4 | AccountManager / SessionManager 多账户 | ✅ `zlib_dl/accounts.py` / `session.py` + `test_accounts.py`（含会话隔离、调度、每日重置） |
+| 5 | DownloadQueue + 持久化 + 断点续传 | ✅ `zlib_dl/services/download.py` / `db.py` + `test_queue.py`（重启恢复、账号切换、503 重试） |
+| 6 | 今日新书 + 简繁筛选 | ✅ `zlib_dl/services/newbooks.py` / `language.py` + `test_services.py` |
+| 7 | SQLite 历史 + 缓存 + 续传整合 | ✅ `zlib_dl/db.py` / `cache.py` + 上述测试 |
+| 8 | Windows GUI | ✅ `zlib_dl/gui/*` + `ZLibraryDownloader_GUI.py` + `test_gui_smoke.py` |
+| 9 | 异常矩阵测试 | ✅ `tests/zlib/test_resilience.py` |
+
+## 11. 设置项（settings.json）
+
+下载目录、首选格式顺序（EPUB>Azw3>PDF>MOBI>TXT>任意）、语言筛选、同时下载数量（1-3）、
+网络超时（秒）、自动重试次数、代理（http/https/socks5）、自定义域名（可留空=自动检测）、
+自动检测域名开关、启动时刷新额度开关、下载完成通知开关、缓存开关、断点续传开关、
+启动时自动继续未完成任务。
+
+## 12. 验证记录（2026-10-06）
+
+- **真实 API 只读冒烟**：`zlib.bz` 上 `/eapi/book/search`（463 条结果）、
+  `/eapi/book/{id}/{hash}`、`/formats`（9 个版本）、`/eapi/info/domains` 全部成功；
+  未登录访问 profile/file/downloaded 返回 `{"success":0,"error":"Please login"}`，
+  与实现中的会话失效判定一致；域名探测将 zlib.bz 判为 healthy。
+- **单元测试**：`python run_tests.py` 全量 389 项通过（其中 Z-Library 158 项），
+  不联网、不使用真实账号（tests/zlib/fake_http.py 提供假传输层）。
+- **GUI 冒烟**：真实 Tk 窗口依次打开全部 8 个页面、状态栏/队列事件/日志事件正常，无异常关闭。
+- **修复的并发缺陷**：`atomic_write_json` 原临时文件名固定，多个线程同时写账户/会话会
+  在 Windows 上触发 PermissionError；已改为带线程后缀 + 短暂重试，并给
+  AccountManager/SessionStore 加写锁；worker 领取任务移到 try 内，避免线程静默死亡。
+
+## 13. 已知边界
+
+- 新书默认范围是近两年中文书目，按新增时间排序，不保证都在今天出版；页面总数以服务端返回为准。
+- 2026-10-06 在 article.sk 匿名实时验证此筛选返回 50 本有效 ID/Hash 的书目；其它镜像仍可能受网络或服务状态影响。
+- 搜索页已移除手动 Book ID 输入行。

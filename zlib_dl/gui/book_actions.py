@@ -1,0 +1,302 @@
+# -*- coding: utf-8 -*-
+"""书目右键菜单及封面预览，所有 Tk 操作在主线程执行。"""
+from __future__ import annotations
+
+import tkinter as tk
+import os
+from tkinter import ttk
+from urllib.parse import urlencode
+
+from ..models import Book, TaskStatus
+from .icons import button_icon
+from .theme import PALETTE
+from .widgets import book_download_status, book_status_title, book_status_tags, find_book_download_record
+
+
+class CoverPreview:
+    def __init__(self, app, table, books):
+        self.app, self.tree, self.books = app, table.tree, books
+        self.window = self.photo = self.after_id = None
+        self.iid = ""
+        self.tree.bind("<Motion>", self.motion, add="+")
+        for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<MouseWheel>", "<Unmap>", "<Configure>"):
+            self.tree.bind(event, self.hide, add="+")
+
+    def hide(self, event=None):
+        if self.after_id:
+            self.tree.after_cancel(self.after_id)
+            self.after_id = None
+        if self.window:
+            self.window.destroy()
+            self.window = None
+        self.photo = None
+        self.iid = ""
+
+    def motion(self, event):
+        iid = self.tree.identify_row(event.y)
+        if self.tree.identify_column(event.x) != "#0" or not iid or not self.tree.bbox(iid):
+            self.hide()
+            return
+        if self.iid == iid and (self.window or self.after_id):
+            return
+        self.hide()
+        self.iid = iid
+        self.after_id = self.tree.after(300, lambda: self.show(iid, event.x_root, event.y_root))
+
+    def show(self, iid, x, y):
+        self.after_id = None
+        if self.app._closing or not self.tree.winfo_ismapped() or iid != self.iid:
+            return
+        path = self.app._cover_paths.get(iid)
+        book = self.books().get(iid)
+        if not path or book is None:
+            return
+        try:
+            from PIL import Image, ImageTk
+            with Image.open(path) as source:
+                cover = source.copy()
+            scale = min(220 / cover.width, 300 / cover.height)
+            size = (max(1, round(cover.width * scale)), max(1, round(cover.height * scale)))
+            cover = cover.resize(size, getattr(Image, "Resampling", Image).LANCZOS)
+            self.photo = ImageTk.PhotoImage(cover, master=self.app.root)
+            popup = self.window = tk.Toplevel(self.app.root)
+            popup.overrideredirect(True)
+            popup.attributes("-topmost", True)
+            border = ttk.Frame(popup, padding=1, style="CardBorder.TFrame")
+            border.pack()
+            frame = ttk.Frame(border, padding=8, style="Card.TFrame")
+            frame.pack()
+            ttk.Label(frame, image=self.photo, style="Card.TLabel").pack()
+            ttk.Label(frame, text=book.title, wraplength=220, justify="center", style="Card.TLabel").pack(pady=(6, 0))
+            popup.update_idletasks()
+            width, height = popup.winfo_reqwidth(), popup.winfo_reqheight()
+            left = x + 18
+            if left + width > popup.winfo_screenwidth():
+                left = x - width - 18
+            top = min(y + 12, popup.winfo_screenheight() - height - 12)
+            popup.geometry("+%d+%d" % (max(0, left), max(0, top)))
+        except Exception:
+            self.hide()
+
+
+class BookActionsMixin:
+    def open_douban_page(self, book):
+        query = (book.title or '').strip() or (book.isbn or '').strip()
+        if not query:
+            from tkinter import messagebox
+            messagebox.showwarning('打开豆瓣链接', '这本书没有书名或 ISBN，无法在豆瓣检索。', parent=self.root)
+            return
+        self.open_url('https://search.douban.com/book/subject_search?' +
+                      urlencode({'search_text': query, 'cat': '1001'}))
+
+    @staticmethod
+    def _book_from_record(record):
+        return Book(id=record.book_id, hash=record.book_hash, title=record.title, author=record.author,
+                    extension=record.extension, language=record.language)
+
+    def _install_book_actions(self):
+        self._cover_previews = []
+        self._book_tables = [
+            (self.search_table, lambda: self._search_books, "search"),
+            (self.newbooks_table, lambda: self._newbooks_books, "newbooks"),
+            (self.home_new_table, lambda: self._home_new_books, "newbooks"),
+            (self.home_recent_table,
+             lambda: {"hr-%d" % e.id: self._book_from_record(e) for e in self.ctx.db.history(limit=1000)}, "history"),
+            (self.history_table,
+             lambda: {iid: self._book_from_record(e) for iid, e in self._history_entries.items()}, "history"),
+            (self.queue_table,
+             lambda: {"task-" + t.id: self._book_from_record(t) for t in self.ctx.downloads.queue.all()}, "search"),
+            (self.library_table, lambda: {iid: self.library_book(r) for iid, r in self._library_records.items()}, 'history'),
+        ]
+        for table, books, source in self._book_tables:
+            self.bind_book_table_actions(table, books, source)
+            self._cover_previews.append(CoverPreview(self, table, books))
+
+    def bind_book_table_actions(self, table, books, source='search'):
+        table.tree.bind('<Button-3>', lambda event: self._book_context_menu(event, table, books, source))
+        table.tree.bind('<Shift-F10>', lambda event: self._keyboard_book_menu(table, books, source))
+
+    def _book_saved_path(self, table, iid, book):
+        if table is getattr(self, 'queue_table', None):
+            task = self.ctx.downloads.queue.get(iid.removeprefix('task-'))
+            if task and task.status in (TaskStatus.COMPLETED.value, TaskStatus.RECORD_PENDING.value) and task.file_path:
+                return task.file_path
+        if table is getattr(self, 'history_table', None):
+            entry = self._history_entries.get(iid)
+            if entry and entry.file_path:
+                return entry.file_path
+        if table is getattr(self, 'home_recent_table', None):
+            for entry in self.ctx.db.history(limit=1000):
+                if iid == 'hr-%d' % entry.id and entry.file_path:
+                    return entry.file_path
+        if table is getattr(self, 'library_table', None):
+            record = self._library_records.get(iid)
+            if record and record.get('file_path'):
+                return record['file_path']
+        record = find_book_download_record(book, self.ctx.db)
+        if record and record.get('file_path'):
+            return record['file_path']
+        for task in self.ctx.downloads.queue.all():
+            if (str(task.book_id), str(task.book_hash)) == (str(book.id), str(book.hash)) and task.file_path and task.status in (
+                    TaskStatus.COMPLETED.value, TaskStatus.RECORD_PENDING.value):
+                return task.file_path
+        return ''
+
+    def reveal_downloaded_book(self, book, *, table=None, iid=''):
+        from tkinter import messagebox
+        path = self._book_saved_path(table, iid, book)
+        if not path:
+            messagebox.showinfo('打开所在目录', '这本书没有可用的本地下载记录。', parent=self.root)
+            return
+        self.reveal_file(path)
+
+    def _keyboard_book_menu(self, table, getter, source):
+        from types import SimpleNamespace
+        iid = table.tree.focus() or (table.selected()[0] if table.selected() else '')
+        if not iid:
+            return 'break'
+        table.tree.see(iid)
+        box = table.tree.bbox(iid)
+        if box:
+            x, y, width, height = box
+            event = SimpleNamespace(x=x + 10, y=y + height // 2, x_root=table.tree.winfo_rootx() + x + 20,
+                y_root=table.tree.winfo_rooty() + y + height)
+            return self._book_context_menu(event, table, getter, source)
+        return 'break'
+
+    def _clear_book_selection(self, table):
+        table.tree.selection_remove(*table.tree.selection())
+        if hasattr(table, 'checks'):
+            table.checks.sync()
+        if table is self.search_table:
+            self._sync_search_selection()
+
+    def _book_context_menu(self, event, table, books_for_rows, source):
+        for preview in self._cover_previews:
+            preview.hide()
+        tree = table.tree
+        if tree.identify_region(event.x, event.y) in ("heading", "separator"):
+            return table.show_columns_menu(event)
+        iid = tree.identify_row(event.y)
+        books = books_for_rows()
+        if iid not in books:
+            return
+        if iid not in tree.selection():
+            chosen_rows = [iid]
+        else:
+            chosen_rows = tree.selection()
+        tree.focus(iid)
+        if table is self.search_table:
+            self._sync_search_selection()
+        selected = set(chosen_rows)
+        chosen = [books[row] for row in tree.get_children() if row in selected and row in books]
+        clicked = books[iid]
+        menu = getattr(table, "book_menu", None)
+        if menu is None:
+            menu = table.book_menu = tk.Menu(tree, tearoff=False)
+        menu.delete(0, "end")
+
+        def command(text, icon, callback, *, state='normal'):
+            photo = button_icon(tree, icon, PALETTE["text"])
+            kwargs = {"image": photo, "compound": "left"} if photo else {}
+            menu.add_command(label=text, command=callback, state=state, **kwargs)
+
+        if table is self.queue_table:
+            ids = [row.removeprefix('task-') for row in chosen_rows]
+            command('从队列移出', 'minus', lambda: self.remove_selected_tasks(ids))
+        else:
+            command("加入下载队列", "queue", lambda: self.add_books_to_queue(chosen, source=source))
+            command('加入待开始队列', 'queue', lambda: self.add_books_to_queue(chosen, source=source, planned=True))
+        command('暂存到跨页清单', 'queue', lambda: self.stage_books(chosen))
+        command("打开书目链接", "external", lambda: self.open_book_page(clicked))
+        command('打开豆瓣链接', 'external', lambda: self.open_douban_page(clicked))
+        command("复制书名", "copy", lambda: self._copy_book_titles(chosen))
+        menu.add_separator()
+        command("取消选择", "close", lambda: self._clear_book_selection(table))
+        menu.add_separator()
+        path = self._book_saved_path(table, iid, clicked)
+        command('打开所在目录并选中文件', 'folder',
+                lambda: self.reveal_file(path), state='normal' if path else 'disabled')
+        command("重新定位已下载文件", "folder", lambda: self._relink_downloaded_book(clicked))
+        if table is self.queue_table:
+            ids = [row[len('task-'):] for row in chosen_rows]
+            menu.add_separator()
+            for label, callback in [('暂停所指任务', lambda: [self.ctx.downloads.pause(i) for i in ids]),
+                ('开始 / 继续所指任务', lambda: [self.ctx.downloads.resume(i) for i in ids]),
+                ('重试所指失败任务', lambda: self.ctx.downloads.retry_failed(ids)),
+                ('置顶未开始任务', lambda: self.ctx.downloads.reorder(ids, 'top'))]:
+                menu.add_command(label=label, command=callback)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _copy_book_titles(self, books):
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(book.title for book in books))
+
+    def _refresh_book_download_markers(self):
+        self._marker_request_id = getattr(self, "_marker_request_id", 0) + 1
+        request_id = self._marker_request_id
+        rows = []
+        for table, getter in ((self.search_table, lambda: self._search_books),
+                              (self.newbooks_table, lambda: self._newbooks_books),
+                              (self.home_new_table, lambda: self._home_new_books)):
+            for iid, book in getter().items():
+                if not table.exists(iid):
+                    continue
+                rows.append((table, getter, iid, book))
+
+        if not rows:
+            return
+
+        def work():
+            return [book_download_status(book, self.ctx.db, self.ctx.downloads.queue) for _, _, _, book in rows]
+
+        def done(markers):
+            if request_id != self._marker_request_id:
+                return
+            for (table, getter, iid, book), marker in zip(rows, markers):
+                if getter().get(iid) is not book or not table.exists(iid):
+                    continue
+                table.tree.set(iid, "title", table.title_text(book_status_title(book, marker)))
+                if "status" in table.tree["columns"]:
+                    table.tree.set(iid, "status", marker)
+                tags = tuple(tag for tag in table.tree.item(iid, "tags") if tag not in ("downloaded", "download_missing", "queued"))
+                table.tree.item(iid, tags=tags + book_status_tags(marker))
+
+        self.run_async(work, on_done=done, name="刷新文件状态", silent_error=True)
+
+    def _relink_downloaded_book(self, book):
+        from tkinter import filedialog, messagebox
+        import os
+        from ..file_validation import validate_download
+
+        record = find_book_download_record(book, self.ctx.db)
+        if record is None:
+            messagebox.showinfo("重新定位文件", "这本书没有下载记录", parent=self.root)
+            return
+        extension = (record.get("extension") or "").strip().lstrip(".").lower()
+        path = filedialog.askopenfilename(title="选择已移动的原文件：%s" % book.title, parent=self.root,
+                                         filetypes=[(extension.upper() or "书籍", "*." + extension if extension else "*.*"),
+                                                    ("所有文件", "*.*")])
+        if not path:
+            return
+
+        def work():
+            if extension and os.path.splitext(path)[1].lower() != "." + extension:
+                raise ValueError("选中文件的格式与下载记录不一致")
+            size = os.path.getsize(path)
+            if record.get("filesize") and size != record["filesize"]:
+                raise ValueError("选中文件大小与记录不一致，请选择原来下载的文件")
+            validate_download(path, path)
+            self.ctx.db.relink_download(record["id"], path)
+
+        def done(_):
+            self._refresh_book_download_markers()
+            self.refresh_history()
+            self.refresh_library()
+            messagebox.showinfo("重新定位文件", "文件位置已更新", parent=self.root)
+
+        self.run_async(work, on_done=done, name="重新定位文件")

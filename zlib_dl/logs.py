@@ -1,0 +1,97 @@
+# -*- coding: utf-8 -*-
+"""日志：logger 名 "zlib"。
+
+- 文件日志：logs/zlibrary.log，1 MiB × 3 轮转；
+- 控制台：纯文本；
+- GUI：QueueLogHandler 投递 ("log", 文本) 事件（线程安全，主线程消费）。
+内核（除 gui/ 外）只写日志、不 print。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import threading
+from functools import wraps
+from logging.handlers import RotatingFileHandler
+from .secrets import redact
+
+log = logging.getLogger("zlib")
+log.addHandler(logging.NullHandler())
+log.setLevel(logging.DEBUG)
+log.propagate = False
+
+_FORMAT = "[%(asctime)s] %(levelname)s %(message)s"
+_DATEFMT = "%H:%M:%S"
+_task_context = threading.local()
+
+
+def with_task_logging(method):
+    @wraps(method)
+    def call(self, task, *args, **kwargs):
+        previous = getattr(_task_context, 'id', '')
+        _task_context.id = task.id
+        try:
+            return method(self, task, *args, **kwargs)
+        finally:
+            _task_context.id = previous
+    return call
+
+
+class _PlainFormatter(logging.Formatter):
+    def __init__(self, with_level: bool = True) -> None:
+        super().__init__(_FORMAT if with_level else "%(message)s", datefmt=_DATEFMT)
+
+    def format(self, record):
+        record.task_id = getattr(_task_context, 'id', '')
+        text = super().format(record)
+        if record.task_id:
+            text = '[任务 %s] ' % record.task_id + text
+        return redact(text)
+
+
+_file_handler: RotatingFileHandler | None = None
+
+
+def setup_file_logging(path: str, level: int = logging.DEBUG) -> RotatingFileHandler:
+    """配置文件日志（幂等：重复调用只更新路径）。"""
+    global _file_handler
+    if _file_handler is not None:
+        try:
+            log.removeHandler(_file_handler)
+            _file_handler.close()
+        except Exception:
+            pass
+        _file_handler = None
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(_PlainFormatter())
+    handler.setLevel(level)
+    log.addHandler(handler)
+    _file_handler = handler
+    return handler
+
+
+def setup_console_logging(stream=None, level: int = logging.INFO) -> logging.Handler:
+    handler = logging.StreamHandler(stream or sys.stdout)
+    handler.setFormatter(_PlainFormatter())
+    handler.setLevel(level)
+    log.addHandler(handler)
+    return handler
+
+
+class QueueLogHandler(logging.Handler):
+    """把日志投递到 GUI 事件队列（与 weread_dl.logs.QueueLogHandler 相同模式）。"""
+
+    def __init__(self, event_queue, level: int = logging.DEBUG) -> None:
+        super().__init__(level)
+        self.event_queue = event_queue
+        self.setFormatter(_PlainFormatter())
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            text = self.format(record) + '\n'
+            self.event_queue.put(("log", {"level": record.levelname, "text": text, 'task_id': record.task_id}))
+        except Exception:
+            self.handleError(record)

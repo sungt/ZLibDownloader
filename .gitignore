@@ -20,3 +20,7 @@ _to_delete/
 
 # 本地 EPUBCheck（自行下载，不进版本库）
 epubcheck*/
+
+# ZLibrary 构建产物
+zlib-build/
+zlib-dist/

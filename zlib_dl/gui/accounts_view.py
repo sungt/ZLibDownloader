@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""账户管理页面：多账户池的增删改查、重登、刷新、启用/禁用、测试。"""
+
+from __future__ import annotations
+
+import re
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import Dict, List, Optional
+
+from ..logs import log
+from ..models import AccountStatus
+from .widgets import action_button, DataTable, ask_string, format_quota
+
+
+def parse_cookie_input(text: str) -> Dict[str, str]:
+    """解析 "remix_userid=..; remix_userkey=.." 或换行分隔的键值对。"""
+    result: Dict[str, str] = {}
+    text = (text or "").strip()
+    if not text:
+        return result
+    # 先整体尝试；否则按行/分号拆
+    for chunk in re.split(r"[;\n\r]+", text):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        key, _, value = chunk.partition("=")
+        key, value = key.strip(), value.strip().strip('"')
+        if key:
+            result[key] = value
+    return result
+
+
+class AccountsMixin:
+    def _build_accounts_page(self, parent) -> None:
+        ttk.Label(parent, text="账户管理", style="Heading.TLabel").pack(anchor="w", pady=(0, 10))
+        toolbar = ttk.Frame(parent)
+        toolbar.pack(fill="x", pady=(0, 6))
+        action_button(toolbar, text="添加账户", command=self.add_account_dialog).pack(side="left", padx=2)
+        secondary = ttk.Frame(parent)
+        secondary.pack(fill='x', pady=(0, 6))
+        self.account_action_buttons = {}
+        for row, label, callback in [(toolbar, '重新登录', self.relogin_selected_account),
+                (toolbar, '刷新状态', lambda: self.refresh_accounts(selected_only=True)),
+                (secondary, '启用/禁用', self.toggle_selected_account),
+                (secondary, '测试账户', self.test_selected_account),
+                (secondary, '修改备注', self.rename_selected_account),
+                (secondary, '删除账户', self.delete_selected_account)]:
+            button = action_button(row, text=label, command=callback)
+            button.pack(side='left', padx=2)
+            self.account_action_buttons[label] = button
+        action_button(toolbar, text="刷新全部", command=lambda: self.refresh_accounts(selected_only=False)).pack(side="left", padx=2)
+
+        self.accounts_table = DataTable(parent, columns=[
+            ("name", "账号", 180), ("status", "状态", 110), ("today", "今日已用", 80),
+            ("remaining", "今日剩余", 80), ("domain", "当前域名", 160), ("last_used", "最近使用", 140),
+            ("email", "邮箱", 180), ("last_error", "最近错误", 240),
+        ], height=18, on_double_click=lambda event: self.test_selected_account())
+        self.accounts_table.frame.pack(fill="both", expand=True)
+        self.accounts_status_var = tk.StringVar(master=self.root, value="")
+        ttk.Label(parent, textvariable=self.accounts_status_var, style="Muted.TLabel").pack(
+            side="bottom", before=self.accounts_table.frame, fill="x", pady=(6, 0))
+        self._account_ids: Dict[str, str] = {}
+        self.accounts_table.tree.bind('<<TreeviewSelect>>', self.sync_account_actions)
+        self.sync_account_actions()
+
+    def sync_account_actions(self, event=None):
+        count = len(self._selected_account_ids())
+        for label, button in self.account_action_buttons.items():
+            enabled = count == 1 if label in ('重新登录', '修改备注', '测试账户') else count > 0
+            button.configure(state='normal' if enabled else 'disabled')
+
+    def _on_show_accounts(self) -> None:
+        self._refresh_accounts_table()
+
+    # —— 表格 ——
+
+    def _refresh_accounts_table(self) -> None:
+        table = getattr(self, "accounts_table", None)
+        if table is None:
+            return
+        selected = table.selected()
+        table.clear()
+        self._account_ids.clear()
+        accounts = self.ctx.accounts.accounts()
+        for index, account in enumerate(accounts):
+            iid = "acc-" + account.record.id
+            self._account_ids[iid] = account.record.id
+            today, remaining = format_quota(account.record)
+            tags = ("odd",) if index % 2 else ()
+            if not account.record.enabled:
+                tags = tags + ("disabled",)
+            table.add((
+                account.display_name,
+                account.status.label,
+                today,
+                remaining,
+                account.record.domain or account.session.domain or "（自动）",
+                account.record.last_used_at or account.record.last_success_at or "",
+                account.record.email,
+                account.record.last_error,
+            ), iid=iid, tags=tags, text="户")
+        self.accounts_status_var.set("共 %d 个账户（%d 个启用）" % (
+            len(accounts), len([a for a in accounts if a.record.enabled])))
+        table.tree.selection_set([i for i in selected if table.exists(i)])
+        self.sync_account_actions()
+
+    def _selected_account_ids(self) -> List[str]:
+        table = getattr(self, "accounts_table", None)
+        if table is None:
+            return []
+        return [self._account_ids[iid] for iid in table.selected() if iid in self._account_ids]
+
+    # —— 增删改 ——
+
+    def add_account_dialog(self) -> None:
+        from .login_dialog import show_login_dialog
+        show_login_dialog(self)
+
+    def delete_selected_account(self) -> None:
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("删除账户", "请先选择账户", parent=self.root)
+            return
+        account = self.ctx.accounts.get(ids[0])
+        if account is None:
+            return
+        if not messagebox.askyesno("删除账户", "确定删除账户「%s」吗？\n会话文件会一并删除。" % account.display_name,
+                                   parent=self.root):
+            return
+        self.ctx.accounts.delete_account(ids[0])
+        self._refresh_accounts_table()
+
+    def rename_selected_account(self) -> None:
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("修改备注", "请先选择账户", parent=self.root)
+            return
+        account = self.ctx.accounts.get(ids[0])
+        name = ask_string(self.root, "修改备注", "账户备注名称：", initial=account.display_name if account else "")
+        if name:
+            self.ctx.accounts.rename_account(ids[0], name)
+            self._refresh_accounts_table()
+
+    def toggle_selected_account(self) -> None:
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("启用/禁用", "请先选择账户", parent=self.root)
+            return
+        for account_id in ids:
+            account = self.ctx.accounts.get(account_id)
+            if account is not None:
+                self.ctx.accounts.set_enabled(account_id, not account.record.enabled)
+        self._refresh_accounts_table()
+
+    # —— 登录 / 刷新 / 测试 ——
+
+    def relogin_selected_account(self) -> None:
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("重新登录", "请先选择账户", parent=self.root)
+            return
+        account = self.ctx.accounts.get(ids[0])
+        if account is None:
+            return
+        from .login_dialog import show_login_dialog
+        show_login_dialog(self, account_id=ids[0])
+
+    def refresh_accounts(self, *, selected_only: bool) -> None:
+        ids = self._selected_account_ids() if selected_only else \
+            [a.record.id for a in self.ctx.accounts.accounts() if a.record.enabled]
+        if not ids:
+            messagebox.showinfo("刷新状态", "没有可刷新的账户", parent=self.root)
+            return
+        busy = self.show_busy("刷新状态", "正在刷新 %d 个账户的额度…" % len(ids))
+
+        def work():
+            results = {}
+            for account_id in ids:
+                try:
+                    limit = self.ctx.accounts.refresh_status(account_id, force=True)
+                    results[account_id] = "剩余 %s" % limit.daily_remaining
+                except BaseException as exc:  # noqa: BLE001
+                    results[account_id] = str(exc)
+            return results
+
+        def done(results):
+            self.hide_busy(busy)
+            self._refresh_accounts_table()
+            log.info("账户刷新完成：%s", results)
+            messagebox.showinfo("刷新状态", "刷新完成：\n" + "\n".join(
+                "%s：%s" % ((self.ctx.accounts.get(account_id).display_name if self.ctx.accounts.get(account_id) else account_id), result)
+                for account_id, result in results.items()), parent=self.root)
+
+        self.run_async(work, on_done=done, on_error=lambda exc: self.hide_busy(busy), name="刷新账户状态")
+
+    def test_selected_account(self) -> None:
+        ids = self._selected_account_ids()
+        if not ids:
+            messagebox.showinfo("测试账户", "请先选择账户", parent=self.root)
+            return
+        account_id = ids[0]
+        busy = self.show_busy("测试账户", "正在连接并读取额度…")
+
+        def work():
+            limit = self.ctx.accounts.refresh_status(account_id, force=True)
+            account = self.ctx.accounts.get(account_id)
+            return account, limit
+
+        def done(result):
+            self.hide_busy(busy)
+            account, limit = result
+            self._refresh_accounts_table()
+            messagebox.showinfo("测试账户", "账户：%s\n状态：%s\n今日已用：%d\n今日额度：%d\n剩余：%d\n域名：%s" % (
+                account.display_name, account.status.label, limit.daily_amount,
+                limit.daily_allowed, limit.daily_remaining, account.record.domain), parent=self.root)
+
+        def failed(exc):
+            self.hide_busy(busy)
+            self._refresh_accounts_table()
+            messagebox.showerror("测试账户失败", "%s" % exc, parent=self.root)
+
+        self.run_async(work, on_done=done, on_error=failed, name="测试账户", silent_error=True)
