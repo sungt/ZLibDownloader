@@ -132,6 +132,10 @@ class YearGuiTest(unittest.TestCase):
             tree = getattr(self.app, name).tree
             with self.subTest(page=page):
                 self.assertGreaterEqual(tree.column("title", "width"), 110)
+                if os.name != "nt":
+                    # Windows 实测比 Linux 窄约 35 像素（v1.3.6 收录页 Linux 127 → Windows 92）：
+                    # 在 Linux 上按 150 把关，避免只有到 Windows 打包时才发现
+                    self.assertGreaterEqual(tree.column("title", "width"), 150)
                 self.assertAlmostEqual(tree.xview()[1], 1.0, places=2)
 
     def test_saved_layout_from_older_version_gets_year_once(self):
