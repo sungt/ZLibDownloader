@@ -11,6 +11,7 @@ from .. import config
 from ..models import Book, normalize_year
 from ..netutil import human_size
 from .widgets import action_button, DataTable, book_iid, book_download_status, card, language_label
+from .newbooks_view import _first_seen_text
 
 RECENT_COLUMNS = [
     ("time", "时间", 130), ("title", "书名", 220), ("author", "作者", 120), ("year", "年份", 56),
@@ -18,7 +19,7 @@ RECENT_COLUMNS = [
 ]
 TODAY_COLUMNS = [
     ("title", "书名", 220), ("author", "作者", 120), ("year", "年份", 56), ("language", "语言", 90),
-    ("extension", "格式", 56), ("date", "加入时间", 90),
+    ("extension", "格式", 56), ("date", "首次发现", 118),
 ]
 
 
@@ -133,10 +134,10 @@ class HomeMixin:
                 tags = (("odd",) if index % 2 else ())
                 self.home_new_table.add((book.title, book.author, normalize_year(book.year),
                                          language_label(book),
-                                         book.display_extension, book.date or '未提供'),
+                                         book.display_extension, _first_seen_text(self.ctx.newbooks.arrival(book.id))),
                                         iid=iid, tags=tags, text="新")
                 cover_pairs.append((book.cover, iid))
-            self.home_new_status.set("共 %s 本（%s，不保证今天添加）" % (page.total_items or '未知', "缓存" if page.from_cache else "本次结果"))
+            self.home_new_status.set("共 %s 本（%s，新出现的在前）" % (page.total_items or '未知', "缓存" if page.from_cache else "本次结果"))
             self.load_covers(cover_pairs)
             self._refresh_book_download_markers()
             self.backfill_years_from(books)

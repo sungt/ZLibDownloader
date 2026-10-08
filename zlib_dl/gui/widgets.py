@@ -502,8 +502,8 @@ class DataTable:
         self._layout_callback = on_change
         self._schedule_fit_title()
 
-    # 保存布局之后才新增的列（例如 v1.3.1 的“年份”）：旧布局里没有记录，首次显示一次，之后尊重用户选择
-    ADDED_COLUMNS = ("year",)
+    # 保存布局之后才新增的列（v1.3.1 “年份”、v1.3.6 收录页“首次发现”）：旧布局里没有记录，首次显示一次，之后尊重用户选择
+    ADDED_COLUMNS = ("year", "first_seen")
 
     def _add_new_default_columns(self, visible, known, keys):
         if isinstance(known, list):

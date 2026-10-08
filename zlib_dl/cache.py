@@ -83,6 +83,21 @@ class SearchCache:
                 if isinstance(book, dict):
                     yield book
 
+    def entries(self, kind_prefix: str = ""):
+        """遍历缓存条目：(键字典, 写入时间, 内容字典)，按写入时间先后；损坏条目跳过。"""
+        with self._lock:
+            rows = self._conn.execute("SELECT key, created_at, value FROM cache ORDER BY created_at").fetchall()
+        for key, created_at, value in rows:
+            try:
+                parts, payload = json.loads(key), json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parts, dict) or not isinstance(payload, dict):
+                continue
+            if kind_prefix and not str(parts.get("kind", "")).startswith(kind_prefix):
+                continue
+            yield parts, float(created_at or 0), payload
+
     def clear(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM cache")

@@ -50,7 +50,7 @@ class AppContext:
                                     settings_provider=self.get_settings)
         self.search.network_observer = self.network.record
         self.newbooks = NewBookService(accounts=self.accounts, cache=self.cache,
-                                       settings_provider=self.get_settings, search_service=self.search)
+                                       settings_provider=self.get_settings, search_service=self.search, db=self.db)
         self.downloads = DownloadManager(accounts=self.accounts, db=self.db,
                                          settings_provider=self.get_settings)
         restored = self.downloads.queue.load(self.db.load_tasks())

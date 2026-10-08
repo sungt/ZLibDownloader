@@ -505,7 +505,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
     def _configure_table_layouts(self):
         profiles = {
             "search": (self.search_table, ["checked", "title", "author", "year", "extension", "size", "status"]),
-            "newbooks": (self.newbooks_table, ["title", "author", "year", "language", "extension", "size", "status"]),
+            "newbooks": (self.newbooks_table, ["title", "author", "year", "language", "extension", "size", "first_seen", "status"]),
             "queue": (self.queue_table, ["status", "title", "year", "extension", "size", "progress", "speed", "error"]),
             "history": (self.history_table, ["time", "title", "author", "year", "extension", "size", "account"]),
             "home_recent": (self.home_recent_table, ["time", "title", "year", "extension", "account"]),
@@ -513,7 +513,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             'library': (self.library_table, ['checked', 'status', 'title', 'year', 'extension', 'read', 'tags']),
         }
         # 队列列较多：格式列不需要搜索页“EPUB +2”的宽度，其它列也略收，最小窗口下给书名留足空间
-        column_widths = {"queue": {"status": 74, "year": 46, "extension": 56, "size": 74, "speed": 70, "error": 116}}
+        column_widths = {"queue": {"status": 74, "year": 46, "extension": 56, "size": 74, "speed": 70, "error": 116},
+                         # 收录页多了“首次发现”列：语言、状态列略收，最小窗口下书名仍有空间
+                         "newbooks": {"first_seen": 88, "language": 80, "status": 100}}
         for key, (table, columns) in profiles.items():
             table.configure_layout(columns, saved=self.ctx.settings.table_layouts.get(key),
                                    column_widths=column_widths.get(key),

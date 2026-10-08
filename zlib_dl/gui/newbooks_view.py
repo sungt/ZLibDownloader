@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from datetime import date
+from datetime import date, datetime
 from tkinter import messagebox, ttk
 from typing import Dict, List, Optional
 
@@ -24,11 +24,19 @@ NEW_BOOK_COLUMNS = [
     ("year", "年份", 56),
     ("extension", "格式", 56),
     ("size", "大小", 76),
-    ("date", "网站加入时间", 96),
+    ("first_seen", "首次发现", 118),
     ("book_id", "Book ID", 84),
     ("hash", "Hash", 64),
     ("status", "下载状态", 70),
 ]
+
+
+def _first_seen_text(arrival) -> str:
+    """本机首次发现该书的时间；无从判断出现时间的较早书目显示“较早”。"""
+    if not arrival:
+        return ""
+    when, not_before = arrival
+    return datetime.fromtimestamp(when).strftime("%m-%d %H:%M") if not_before > 0 else "较早"
 
 
 class NewBooksMixin:
@@ -38,7 +46,7 @@ class NewBooksMixin:
         ttk.Label(toolbar, text="最近收录", style="Heading.TLabel").pack(side="left", padx=(0, 10))
         self.newbooks_refresh_button = action_button(toolbar, text="刷新收录", icon='refresh', role='primary', command=lambda: self.refresh_newbooks(force=True))
         self.newbooks_refresh_button.pack(side="left", padx=2)
-        ttk.Label(toolbar, text="按网站新增顺序；不保证今天添加", style="Muted.TLabel").pack(side="left", padx=12)
+        ttk.Label(toolbar, text="新出现的书排在前面（含审核较晚、编号较小的书）", style="Muted.TLabel").pack(side="left", padx=12)
         action_button(toolbar, text="显示列", command=lambda: self.newbooks_table.show_columns_menu()).pack(side="right")
         filters = ttk.Frame(parent)
         filters.pack(fill="x", pady=(6, 10))
@@ -180,7 +188,7 @@ class NewBooksMixin:
             iid = book_iid("n", book)
             self._newbooks_books[iid] = book
             values = dict(zip((c[0] for c in BOOK_COLUMNS), book_row(book)))
-            values["date"] = book.date or "未提供"
+            values["first_seen"] = _first_seen_text(self.ctx.newbooks.arrival(book.id))
             row = [values[key] for key, title, width in NEW_BOOK_COLUMNS]
             tags = (("odd",) if index % 2 else ())
             self.newbooks_table.add(row, iid=iid, tags=tags, text="新")

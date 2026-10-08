@@ -107,6 +107,23 @@ class DatabaseManager:
                 );
                 CREATE INDEX IF NOT EXISTS idx_history_time ON history(downloaded_at);
                 CREATE INDEX IF NOT EXISTS idx_history_title ON history(title);
+                CREATE TABLE IF NOT EXISTS newbook_seen (
+                    book_id TEXT PRIMARY KEY,
+                    first_seen REAL NOT NULL,
+                    not_before REAL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS newbook_observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    seen_at REAL NOT NULL,
+                    languages TEXT DEFAULT '',
+                    wanted TEXT DEFAULT '',
+                    year_from INTEGER DEFAULT 0,
+                    year_to INTEGER DEFAULT 0,
+                    low_id INTEGER DEFAULT 0,
+                    high_id INTEGER DEFAULT 0,
+                    top INTEGER DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_newbook_obs_range ON newbook_observations(low_id, high_id);
                 CREATE TABLE IF NOT EXISTS tasks (
                     task_id TEXT PRIMARY KEY,
                     status TEXT DEFAULT '',
@@ -134,6 +151,51 @@ class DatabaseManager:
             self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                                (str(SCHEMA_VERSION),))
             self._conn.commit()
+
+    # —— 最近收录：首次发现时间（v1.3.6，新表，不改 schema 版本）——
+
+    def newbook_arrivals(self, ids) -> Dict[str, Tuple[float, float]]:
+        """书目 ID → (首次发现时间, 确认此前尚未出现的最晚时间；0 表示无从判断)。没记录的不在结果里。"""
+        ids = [str(i) for i in dict.fromkeys(ids) if i]
+        found: Dict[str, Tuple[float, float]] = {}
+        with self._lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                rows = self._conn.execute("SELECT book_id, first_seen, not_before FROM newbook_seen WHERE book_id IN (%s)"
+                                          % ",".join("?" * len(chunk)), chunk).fetchall()
+                found.update({row[0]: (float(row[1]), float(row[2] or 0)) for row in rows})
+        return found
+
+    def newbook_observations_before(self, before: float, low: int) -> List[Dict[str, Any]]:
+        """before 之前的历次列表观察中，可能涉及 ID ≥ low 的那些（覆盖范围在其上方的不相关）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seen_at, languages, wanted, year_from, year_to, low_id, high_id, top FROM newbook_observations "
+                "WHERE seen_at < ? AND (high_id >= ? OR top = 1)", (before, low)).fetchall()
+        return [{"seen_at": r[0], "languages": [x for x in (r[1] or "").split("|") if x], "wanted": r[2] or "",
+                 "year_from": int(r[3] or 0), "year_to": int(r[4] or 0), "low": int(r[5]), "high": int(r[6]),
+                 "top": bool(r[7])} for r in rows]
+
+    def record_newbook_observation(self, *, seen_at: float, languages, wanted: str, year_from: int, year_to: int,
+                                   low: int, high: int, top: bool, arrivals: Dict[str, Tuple[float, float]]) -> None:
+        """写入一次列表观察及其中新出现书目的首次发现时间（已有记录不覆盖）。"""
+        with self._lock, self._conn:
+            self._conn.executemany("INSERT OR IGNORE INTO newbook_seen(book_id, first_seen, not_before) VALUES(?, ?, ?)",
+                                   [(book_id, when, bound) for book_id, (when, bound) in arrivals.items()])
+            if high:
+                self._conn.execute(
+                    "INSERT INTO newbook_observations(seen_at, languages, wanted, year_from, year_to, low_id, high_id, top) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (seen_at, "|".join(languages or []), wanted or "", int(year_from or 0), int(year_to or 0),
+                     low, high, 1 if top else 0))
+            # 只保留近 60 天的观察记录与首次发现时间，表不会无限增长
+            horizon = seen_at - 60 * 86400
+            self._conn.execute("DELETE FROM newbook_observations WHERE seen_at < ?", (horizon,))
+            self._conn.execute("DELETE FROM newbook_seen WHERE first_seen < ?", (horizon,))
+
+    def newbook_tracking_empty(self) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM newbook_seen LIMIT 1").fetchone() is None
 
     # —— 本地书库（重复下载检测）——
 
