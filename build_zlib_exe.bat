@@ -14,15 +14,20 @@ echo [3/3] Building ZLibrary only (onedir)...
 python -m PyInstaller --noconfirm --clean --workpath zlib-build --distpath zlib-dist ZLibraryDownloader.spec || goto :error
 echo.
 echo Finished: zlib-dist\ZLibraryDownloader\ZLibraryDownloader.exe
+python -c "import json;print('Built version: v'+json.load(open(r'docs\version.json',encoding='utf-8'))['version'])"
 echo Share the whole zlib-dist\ZLibraryDownloader folder, not the EXE alone.
 pause
 exit /b 0
 
 :testfail
 echo.
-type zlib-build\test-log.txt
+echo ===== Failed tests =====
+findstr /B /C:"FAIL:" /C:"ERROR:" /C:"AssertionError" /C:"Ran " zlib-build\test-log.txt
 echo.
 echo Tests failed. Build stopped. Full log: zlib-build\test-log.txt
+echo NOTE: no new EXE was built. zlib-dist still holds the OLD version:
+if exist "zlib-dist\ZLibraryDownloader\_internal\version.json" python -c "import json;print('  old version in zlib-dist: v'+json.load(open(r'zlib-dist\ZLibraryDownloader\_internal\version.json',encoding='utf-8'))['version'])"
+python -c "import json;print('  source version (not built): v'+json.load(open(r'docs\version.json',encoding='utf-8'))['version'])"
 pause
 exit /b 1
 
