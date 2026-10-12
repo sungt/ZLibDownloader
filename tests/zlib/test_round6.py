@@ -10,7 +10,7 @@ from dataclasses import replace
 from unittest import mock
 
 from tests.zlib import test_gui_smoke as gui_fixture
-from tests.zlib.test_queue import BOOK, ManagerTestCase
+from tests.zlib.test_queue import ManagerTestCase
 from zlib_dl.models import Book, DownloadTask, SearchPage, TaskStatus
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

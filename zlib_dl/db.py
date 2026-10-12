@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -17,10 +18,13 @@ import time
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import config
 from .logs import log
 from .models import HistoryEntry
 
 SCHEMA_VERSION = 3
+REFRESH_SUMMARY_KEEP_DAYS = 400   # “最近收录”刷新摘要保留天数（约一年）
+REFRESH_BOOKS_KEEP_DAYS = 180     # 每次刷新的书目明细保留天数（相同内容复用，不会因自动刷新膨胀）
 
 
 def _like(text: str) -> str:
@@ -40,6 +44,9 @@ class DatabaseManager:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
+        # 数据版本号：每次写入自增。界面用它判断“统计缓存还能不能用”，
+        # 避免每秒轮询都去查一遍 SQLite（history_stats 是全表 COUNT，随历史增长变慢）。
+        self._revision = 0
         try:
             with self._lock:
                 exists = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
@@ -124,6 +131,52 @@ class DatabaseManager:
                     top INTEGER DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_newbook_obs_range ON newbook_observations(low_id, high_id);
+                CREATE TABLE IF NOT EXISTS newbook_refreshes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    refreshed_at REAL NOT NULL,
+                    day TEXT DEFAULT '',
+                    source TEXT DEFAULT '',
+                    year_from INTEGER DEFAULT 0,
+                    year_to INTEGER DEFAULT 0,
+                    languages TEXT DEFAULT '',
+                    wanted TEXT DEFAULT '',
+                    page INTEGER DEFAULT 1,
+                    total_pages INTEGER DEFAULT 0,
+                    total_items INTEGER DEFAULT 0,
+                    book_count INTEGER DEFAULT 0,
+                    new_count INTEGER DEFAULT 0,
+                    content_key TEXT DEFAULT '',
+                    books_ref INTEGER DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_newbook_refreshes_day ON newbook_refreshes(day, id);
+                CREATE INDEX IF NOT EXISTS idx_newbook_refreshes_at ON newbook_refreshes(refreshed_at);
+                CREATE TABLE IF NOT EXISTS newbook_refresh_books (
+                    refresh_id INTEGER NOT NULL,
+                    book_id TEXT NOT NULL,
+                    book_hash TEXT DEFAULT '',
+                    is_new INTEGER DEFAULT 0,
+                    title TEXT DEFAULT '',
+                    author TEXT DEFAULT '',
+                    publisher TEXT DEFAULT '',
+                    year TEXT DEFAULT '',
+                    language TEXT DEFAULT '',
+                    extension TEXT DEFAULT '',
+                    filesize INTEGER DEFAULT 0,
+                    PRIMARY KEY(refresh_id, book_id)
+                );
+                CREATE TABLE IF NOT EXISTS newbook_refreshed (
+                    book_id TEXT PRIMARY KEY,
+                    book_hash TEXT DEFAULT '',
+                    title TEXT DEFAULT '',
+                    author TEXT DEFAULT '',
+                    publisher TEXT DEFAULT '',
+                    year TEXT DEFAULT '',
+                    language TEXT DEFAULT '',
+                    extension TEXT DEFAULT '',
+                    first_refreshed_at REAL NOT NULL,
+                    last_refreshed_at REAL NOT NULL,
+                    refresh_count INTEGER DEFAULT 1
+                );
                 CREATE TABLE IF NOT EXISTS tasks (
                     task_id TEXT PRIMARY KEY,
                     status TEXT DEFAULT '',
@@ -132,6 +185,17 @@ class DatabaseManager:
                     title TEXT DEFAULT '',
                     payload TEXT NOT NULL,
                     updated_at TEXT DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS douban_ratings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT DEFAULT '',
+                    count INTEGER DEFAULT 0,
+                    subject_id TEXT DEFAULT '',
+                    subject_url TEXT DEFAULT '',
+                    matched_title TEXT DEFAULT '',
+                    matched_year TEXT DEFAULT '',
+                    status TEXT DEFAULT 'missing',
+                    fetched_at REAL DEFAULT 0
                 );
                 """
             )
@@ -148,9 +212,28 @@ class DatabaseManager:
             # 出版年份（v1.3.1）：只新增可空列，不改 schema 版本，旧版程序仍可打开同一数据库
             if "year" not in {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}:
                 self._conn.execute("ALTER TABLE history ADD COLUMN year TEXT DEFAULT ''")
+            # 语言/简繁归类（v1.9.0）：只新增可空列，不改 schema 版本
+            for table in ("downloads", "history"):
+                if "language_classified" not in {row[1] for row in self._conn.execute("PRAGMA table_info(%s)" % table)}:
+                    self._conn.execute("ALTER TABLE %s ADD COLUMN language_classified TEXT DEFAULT ''" % table)
+            # 首页统计（history_stats）是高频读：覆盖索引让全表 COUNT 走索引扫描，5 万行从 9ms 降到 3ms。
+            # 只新增索引，不改 schema 版本，旧版程序仍能打开同一数据库。
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_history_lang ON history(language_classified)")
             self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                                (str(SCHEMA_VERSION),))
             self._conn.commit()
+
+    # —— 数据版本号 ——
+
+    def revision(self) -> int:
+        """当前数据版本；写入后自增。读操作不改变它。"""
+        return self._revision
+
+    def bump_revision(self) -> int:
+        """手工标记数据已变化（例如恢复备份、外部改库）。"""
+        with self._lock:
+            self._revision += 1
+            return self._revision
 
     # —— 最近收录：首次发现时间（v1.3.6，新表，不改 schema 版本）——
 
@@ -197,6 +280,184 @@ class DatabaseManager:
         with self._lock:
             return self._conn.execute("SELECT 1 FROM newbook_seen LIMIT 1").fetchone() is None
 
+    # —— 最近收录：刷新记录（v1.8.0，新表，不改 schema 版本）——
+
+    def record_newbook_refresh(self, *, refreshed_at: float, source: str, books, new_ids=(),
+                               year_from: int = 0, year_to: int = 0, languages=(), wanted: str = "",
+                               page: int = 1, total_pages: int = 0, total_items: int = 0) -> Dict[str, Any]:
+        """记录一次“最近收录”刷新：摘要、本次书目与该书累计被刷到次数，返回最新统计。
+
+        同一筛选、同一页的书目没变化时不重复存明细，指向最近一次相同内容（books_ref），
+        自动刷新不会把数据库撑大。新出现的书由 new_ids 标记。
+        """
+        from .models import normalize_year
+        stamp = float(refreshed_at)
+        new_ids = {str(value) for value in (new_ids or ())}
+        rows = []
+        for book in books:
+            book_id = str(getattr(book, "id", "") or "")
+            if not book_id:
+                continue
+            rows.append((book_id, str(getattr(book, "hash", "") or ""), 1 if book_id in new_ids else 0,
+                         str(getattr(book, "title", "") or ""), str(getattr(book, "author", "") or ""),
+                         str(getattr(book, "publisher", "") or ""), normalize_year(getattr(book, "year", "")),
+                         str(getattr(book, "language", "") or ""),
+                         str(getattr(book, "extension", "") or "").lower(),
+                         int(getattr(book, "filesize", 0) or 0)))
+        fingerprint = "|".join("%s:%d" % (row[0], row[2]) for row in rows)
+        content_key = hashlib.sha1(fingerprint.encode("utf-8")).hexdigest()
+        day = time.strftime("%Y-%m-%d", time.localtime(stamp))
+        summary_horizon = stamp - REFRESH_SUMMARY_KEEP_DAYS * 86400
+        books_horizon = stamp - REFRESH_BOOKS_KEEP_DAYS * 86400
+        with self._lock, self._conn:
+            reuse = None
+            if rows:
+                # 指向真正保存明细的那条记录（可能被后续刷新复用），保证只查一层就能拿到书目
+                reuse = self._conn.execute(
+                    "SELECT COALESCE(NULLIF(books_ref,0), id) FROM newbook_refreshes "
+                    "WHERE content_key=? AND book_count=? AND refreshed_at>=? "
+                    "AND (books_ref<>0 OR EXISTS(SELECT 1 FROM newbook_refresh_books b WHERE b.refresh_id=newbook_refreshes.id)) "
+                    "ORDER BY id DESC LIMIT 1", (content_key, len(rows), books_horizon)).fetchone()
+            books_ref = int(reuse[0]) if reuse else 0
+            cursor = self._conn.execute(
+                "INSERT INTO newbook_refreshes(refreshed_at, day, source, year_from, year_to, languages, wanted, "
+                "page, total_pages, total_items, book_count, new_count, content_key, books_ref) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (stamp, day, str(source or ""), int(year_from or 0), int(year_to or 0),
+                 "|".join(dict.fromkeys(str(value).lower() for value in (languages or ()))),
+                 str(wanted or ""), max(1, int(page or 1)), int(total_pages or 0), int(total_items or 0),
+                 len(rows), sum(row[2] for row in rows), content_key, books_ref))
+            refresh_id = int(cursor.lastrowid)
+            if rows and not books_ref:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO newbook_refresh_books(refresh_id, book_id, book_hash, is_new, title, "
+                    "author, publisher, year, language, extension, filesize) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    [(refresh_id, *row) for row in rows])
+            if rows:
+                self._conn.executemany(
+                    "INSERT INTO newbook_refreshed(book_id, book_hash, title, author, publisher, year, language, "
+                    "extension, first_refreshed_at, last_refreshed_at, refresh_count) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(book_id) DO UPDATE SET "
+                    "book_hash=excluded.book_hash, title=excluded.title, author=excluded.author, "
+                    "publisher=excluded.publisher, "
+                    "year=CASE WHEN excluded.year<>'' THEN excluded.year ELSE newbook_refreshed.year END, "
+                    "language=excluded.language, extension=excluded.extension, "
+                    "last_refreshed_at=excluded.last_refreshed_at, "
+                    "refresh_count=newbook_refreshed.refresh_count+1",
+                    [(row[0], row[1], row[3], row[4], row[5], row[6], row[7], row[8], stamp, stamp) for row in rows])
+            # 先删明细再删摘要，并清掉指向已清理明细的引用，避免留下查不到书目的空记录
+            self._conn.execute("DELETE FROM newbook_refresh_books WHERE refresh_id IN "
+                               "(SELECT id FROM newbook_refreshes WHERE refreshed_at < ?)", (books_horizon,))
+            self._conn.execute("DELETE FROM newbook_refreshes WHERE refreshed_at < ?", (summary_horizon,))
+            self._conn.execute("DELETE FROM newbook_refresh_books WHERE refresh_id NOT IN "
+                               "(SELECT id FROM newbook_refreshes)")
+            self._conn.execute("UPDATE newbook_refreshes SET books_ref=0 WHERE books_ref<>0 AND books_ref NOT IN "
+                               "(SELECT DISTINCT refresh_id FROM newbook_refresh_books)")
+        self._revision += 1   # 刷新记录变化：首页“当日新增书目”需重算
+        return {"id": refresh_id, "books_ref": books_ref, "new_count": sum(row[2] for row in rows),
+                **self.newbook_refresh_summary(now=stamp)}
+
+    def newbook_refresh_summary(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """今日与累计统计：刷新次数、刷到的书（去重）、新出现数量、首末刷新时间。"""
+        stamp = time.time() if now is None else float(now)
+        day = time.strftime("%Y-%m-%d", time.localtime(stamp))
+        with self._lock:
+            today = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(new_count),0), COALESCE(SUM(book_count),0), "
+                "MIN(refreshed_at), MAX(refreshed_at) FROM newbook_refreshes WHERE day=?", (day,)).fetchone()
+            today_books = int(self._conn.execute(
+                "SELECT COUNT(DISTINCT book_id) FROM newbook_refresh_books WHERE refresh_id IN "
+                "(SELECT COALESCE(NULLIF(books_ref,0), id) FROM newbook_refreshes WHERE day=?)",
+                (day,)).fetchone()[0])
+            total = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(MIN(refreshed_at),0), COALESCE(MAX(refreshed_at),0) "
+                "FROM newbook_refreshes").fetchone()
+            total_books = int(self._conn.execute("SELECT COUNT(*) FROM newbook_refreshed").fetchone()[0])
+        return {"day": day, "today_count": int(today[0] or 0), "today_new": int(today[1] or 0),
+                "today_books": today_books, "today_received": int(today[2] or 0),
+                "today_first_at": float(today[3] or 0), "today_last_at": float(today[4] or 0),
+                "total_refreshes": int(total[0] or 0), "total_books": total_books,
+                "first_refreshed_at": float(total[1] or 0), "last_refreshed_at": float(total[2] or 0)}
+
+    def newbook_refresh_events(self, *, limit: int = 1000, day: str = "") -> List[Dict[str, Any]]:
+        """刷新摘要列表（最新在前），附带该记录在当天是第几次（daily_index）。"""
+        index = ("(SELECT COUNT(*) FROM newbook_refreshes earlier WHERE earlier.day = r.day "
+                 "AND earlier.id <= r.id) AS daily_index")
+        with self._lock:
+            if day:
+                rows = self._conn.execute(
+                    "SELECT r.*, %s FROM newbook_refreshes r WHERE r.day=? ORDER BY r.id DESC LIMIT ?" % index,
+                    (str(day), max(1, int(limit)))).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT r.*, %s FROM newbook_refreshes r ORDER BY r.id DESC LIMIT ?" % index,
+                    (max(1, int(limit)),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def newbook_refresh_books(self, refresh_id: int) -> List[Dict[str, Any]]:
+        """某次刷新取到的书目明细；内容相同的刷新会读到被复用的那份。"""
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(NULLIF(books_ref,0), id) FROM newbook_refreshes WHERE id=?",
+                                     (int(refresh_id),)).fetchone()
+            if row is None or not row[0]:
+                return []
+            rows = self._conn.execute(
+                "SELECT book_id, book_hash, is_new, title, author, publisher, year, language, extension, filesize "
+                "FROM newbook_refresh_books WHERE refresh_id=? ORDER BY rowid", (int(row[0]),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def clear_newbook_refreshes(self) -> int:
+        """清空刷新摘要、书目明细和累计书目；不影响“首次发现”时间。返回删除的摘要条数。"""
+        with self._lock, self._conn:
+            count = int(self._conn.execute("SELECT COUNT(*) FROM newbook_refreshes").fetchone()[0])
+            for table in ("newbook_refresh_books", "newbook_refreshes", "newbook_refreshed"):
+                self._conn.execute("DELETE FROM " + table)
+            self._revision += 1
+        return count
+
+    # —— 豆瓣评分（v1.9.5，新表，不改 schema 版本）——
+
+    def douban_ratings(self, keys) -> Dict[str, Dict[str, Any]]:
+        """按缓存键批量读豆瓣评分（键见 services/douban.py 的 rating_key）。"""
+        keys = [str(key) for key in dict.fromkeys(keys) if key]
+        found: Dict[str, Dict[str, Any]] = {}
+        if not keys:
+            return found
+        with self._lock:
+            for start in range(0, len(keys), 400):
+                chunk = keys[start:start + 400]
+                rows = self._conn.execute("SELECT * FROM douban_ratings WHERE key IN (%s)"
+                                          % ",".join("?" * len(chunk)), chunk).fetchall()
+                found.update({row["key"]: dict(row) for row in rows})
+        return found
+
+    def save_douban_rating(self, key: str, *, value: str = "", count: int = 0, subject_id: str = "",
+                           subject_url: str = "", matched_title: str = "", matched_year: str = "",
+                           status: str = "missing", fetched_at: float = 0.0) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO douban_ratings(key, value, count, subject_id, subject_url, matched_title, "
+                "matched_year, status, fetched_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(key), str(value or ""), int(count or 0), str(subject_id or ""), str(subject_url or ""),
+                 str(matched_title or ""), str(matched_year or ""), str(status or "missing"), float(fetched_at or 0.0)))
+
+    def clear_douban_ratings(self) -> int:
+        """清空豆瓣评分缓存，返回删除的条数。"""
+        with self._lock, self._conn:
+            count = int(self._conn.execute("SELECT COUNT(*) FROM douban_ratings").fetchone()[0])
+            self._conn.execute("DELETE FROM douban_ratings")
+        return count
+
+    def clear_douban_missing(self) -> int:
+        """只删除“没找到”的缓存（保留有评分/暂无评分），返回删除条数。
+
+        用于修复旧版把豆瓣限流误当缺书的假阴性缓存。
+        """
+        with self._lock, self._conn:
+            count = int(self._conn.execute("SELECT COUNT(*) FROM douban_ratings WHERE status='missing'").fetchone()[0])
+            self._conn.execute("DELETE FROM douban_ratings WHERE status='missing'")
+        return count
+
     # —— 本地书库（重复下载检测）——
 
     def find_download(self, book_id: str, book_hash: str = "", extension: str = "", *,
@@ -231,10 +492,13 @@ class DatabaseManager:
     def record_download(self, *, book_id: str, book_hash: str, extension: str, title: str, author: str,
                         language: str = "", filesize: int = 0, file_path: str = "",
                         account_id: str = "", account_name: str = "", event: str = "download", task_id: str = "", cover: str = "",
-                        year: str = "") -> None:
+                        year: str = "", language_classified: str = "") -> None:
         stamp = _now()
         from .models import normalize_year
         year = normalize_year(year)
+        if not language_classified:
+            from .language import classify_language
+            language_classified = classify_language(language, title=title, author=author)
         with self._lock, self._conn:
             if not year:
                 # 本次没带年份（如旧任务）时沿用书库里已知的年份，历史记录也不留空
@@ -243,27 +507,31 @@ class DatabaseManager:
                     (str(book_id), str(book_hash))).fetchone()
                 year = row[0] if row else ""
             self._conn.execute(
-                """INSERT INTO downloads(book_id, book_hash, extension, title, author, language, filesize,
-                        file_path, account_id, account_name, downloaded_at, year)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """INSERT INTO downloads(book_id, book_hash, extension, title, author, language, language_classified,
+                        filesize, file_path, account_id, account_name, downloaded_at, year)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(book_id, book_hash, extension) DO UPDATE SET
                         title=excluded.title, author=excluded.author, language=excluded.language,
+                        language_classified=CASE WHEN excluded.language_classified<>'' THEN excluded.language_classified
+                                                 ELSE downloads.language_classified END,
                         filesize=excluded.filesize, file_path=excluded.file_path,
                         account_id=excluded.account_id, account_name=excluded.account_name,
                         downloaded_at=excluded.downloaded_at,
                         year=CASE WHEN excluded.year<>'' THEN excluded.year ELSE downloads.year END""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
-                 language or "", int(filesize or 0), file_path or "", account_id or "", account_name or "", stamp, year))
+                 language or "", language_classified or "", int(filesize or 0), file_path or "", account_id or "",
+                 account_name or "", stamp, year))
             self._conn.execute(
-                """INSERT OR IGNORE INTO history(book_id, book_hash, extension, title, author, language, filesize,
-                        file_path, account_id, account_name, downloaded_at, event, task_id, year)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT OR IGNORE INTO history(book_id, book_hash, extension, title, author, language,
+                        language_classified, filesize, file_path, account_id, account_name, downloaded_at, event, task_id, year)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
-                 language or "", int(filesize or 0), file_path or "", account_id or "", account_name or "",
-                 stamp, event or "download", task_id or "", year))
+                 language or "", language_classified or "", int(filesize or 0), file_path or "", account_id or "",
+                 account_name or "", stamp, event or "download", task_id or "", year))
             if cover:
                 self._conn.execute("UPDATE downloads SET cover=? WHERE book_id=? AND book_hash=? AND lower(extension)=?",
                     (cover, str(book_id), str(book_hash), str(extension).lower().lstrip('.')))
+            self._revision += 1   # 新增下载记录：首页统计与历史列表需重算
 
     def backfill_years(self, items) -> int:
         """为缺少年份的书库与历史记录补年份。items: [(book_id, book_hash, year), ...]
@@ -289,6 +557,8 @@ class DatabaseManager:
                 cursor = self._conn.executemany(
                     "UPDATE %s SET year=? WHERE book_id=? AND book_hash=? AND (year IS NULL OR year='')" % table, rows)
                 changed += max(0, cursor.rowcount)
+            if changed:
+                self._revision += 1
         return changed
 
     def missing_year_ids(self) -> set:
@@ -308,6 +578,7 @@ class DatabaseManager:
             else:
                 self._conn.execute("DELETE FROM downloads WHERE book_id=? AND book_hash=?", (book_id, book_hash))
             self._conn.commit()
+            self._revision += 1
 
     def relink_download(self, record_id: int, file_path: str) -> None:
         if not os.path.isfile(file_path):
@@ -325,16 +596,49 @@ class DatabaseManager:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0])
 
+    def history_stats(self) -> Dict[str, int]:
+        """下载历史总数与简繁分布（按下载时归类的 language_classified；老记录由后台回补）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(language_classified='%s'),0), "
+                "COALESCE(SUM(language_classified='%s'),0) FROM history" % (
+                    config.LANGUAGE_ZH_HANS, config.LANGUAGE_ZH_HANT)).fetchone()
+        return {"total": int(row[0] or 0), "hans": int(row[1] or 0), "hant": int(row[2] or 0)}
+
+    def backfill_language_classified(self) -> int:
+        """为缺归类的书库和历史记录补语言/简繁归类；只填空值，返回更新行数。"""
+        from .language import classify_language
+        changed = 0
+        with self._lock:
+            for table in ("downloads", "history"):
+                rows = self._conn.execute(
+                    "SELECT id, language, title, author FROM %s "
+                    "WHERE language_classified IS NULL OR language_classified=''" % table).fetchall()
+                updates = [(classify_language(row["language"], title=row["title"], author=row["author"]), row["id"])
+                           for row in rows]
+                if updates:
+                    with self._conn:
+                        self._conn.executemany("UPDATE %s SET language_classified=? WHERE id=?" % table, updates)
+                    changed += len(updates)
+            if changed:
+                self._revision += 1
+        return changed
+
     # —— 下载历史 ——
 
     @staticmethod
-    def _history_where(*, query="", author="", account="", extension="", date_from="", date_to=""):
+    def validate_history_dates(date_from: str = "", date_to: str = "") -> None:
+        """只校验日期格式与先后顺序，不查库；供界面线程在发起后台查询前先给出提示。"""
         for stamp in (date_from, date_to):
             if stamp:
                 if len(stamp) != 10 or date.fromisoformat(stamp).isoformat() != stamp:
                     raise ValueError("日期请填写 YYYY-MM-DD，例如 2026-10-07")
         if date_from and date_to and date_from > date_to:
             raise ValueError("起始日期不能晚于结束日期")
+
+    @staticmethod
+    def _history_where(*, query="", author="", account="", extension="", date_from="", date_to="", year_state=""):
+        DatabaseManager.validate_history_dates(date_from, date_to)
         clauses, params = [], []
         if query:
             clauses.append("(title LIKE ? ESCAPE '\\' OR book_id LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')")
@@ -348,6 +652,10 @@ class DatabaseManager:
         if extension:
             clauses.append("lower(extension)=?")
             params.append(extension.lower())
+        if year_state == "none":
+            clauses.append("(year IS NULL OR TRIM(year)='')")
+        elif year_state == "has":
+            clauses.append("(year IS NOT NULL AND TRIM(year)<>'')")
         if date_from:
             clauses.append("downloaded_at >= ?")
             params.append(date_from)
@@ -375,7 +683,7 @@ class DatabaseManager:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM history" + where, params).fetchone()[0])
 
-    def library(self, *, query="", extension="", favorite=False, read_state="", limit=100, offset=0):
+    def library(self, *, query="", extension="", favorite=False, read_state="", year_state="", limit=100, offset=0):
         clauses, params = [], []
         if query:
             clauses.append("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
@@ -388,6 +696,10 @@ class DatabaseManager:
         if read_state:
             clauses.append("read_state=?")
             params.append(read_state)
+        if year_state == "none":
+            clauses.append("(year IS NULL OR TRIM(year)='')")
+        elif year_state == "has":
+            clauses.append("(year IS NOT NULL AND TRIM(year)<>'')")
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._lock:
             count = int(self._conn.execute("SELECT COUNT(*) FROM downloads" + where, params).fetchone()[0])
@@ -416,11 +728,13 @@ class DatabaseManager:
         with self._lock:
             self._conn.execute("DELETE FROM history WHERE id=?", (int(entry_id),))
             self._conn.commit()
+            self._revision += 1
 
     def clear_history(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM history")
             self._conn.commit()
+            self._revision += 1
 
     # —— 任务持久化 ——
 

@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import queue
 import subprocess
-import sys
 import threading
 import time
 import tkinter as tk
@@ -23,7 +22,6 @@ from ..config import APP_NAME, APP_VERSION
 from .. import config
 from ..logs import QueueLogHandler, log
 from ..models import Book, DownloadTask, TaskStatus
-from ..netutil import human_size
 from .accounts_view import AccountsMixin
 from .book_actions import BookActionsMixin
 from .history_view import HistoryMixin
@@ -37,12 +35,16 @@ from .library_view import LibraryMixin
 from .data_actions import DataActionsMixin
 from .about_view import AboutMixin
 from .settings_view import SettingsMixin
-from .widgets import action_button, set_button_role, DataTable, setup_theme, show_busy
+from .widgets import action_button, set_button_role, setup_theme, show_busy, install_input_context_menu
 from .theme import brand_mark, current_mode, THEME_LABELS
 
-from .covers import CoverLoader, HAVE_PIL
-from .pages import NAV_ITEMS, PAGES
+from .covers import CoverLoader
+from .douban_ratings import DoubanRatingLoader
+from .nav_panel import NavPanel
+from .pages import PAGES
 from .statusbar import StatusBar
+from .taskbar import TaskbarProgress
+from .tray import TrayIcon, newbook_notice, play_notice_sound
 
 
 class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
@@ -54,6 +56,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.ttk = ttk
         self.queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self.covers = CoverLoader(self)
+        self.douban_loader = DoubanRatingLoader(self)
         # 兼容旧属性：与组件共用同一批对象
         self._cover_refs = self.covers.refs
         self._cover_paths = self.covers.paths
@@ -68,11 +71,21 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self._closing = False
         self._after_poll: Optional[str] = None
         self._after_status: Optional[str] = None
+        self._after_tray: Optional[str] = None
         self._after_startup: List[str] = []
         self.root.report_callback_exception = self._report_callback_exception
 
         self._setup_window()
+        # 托盘常驻：最小化/关闭收进托盘，气泡提示浮出在托盘处
+        self.tray = TrayIcon(tooltip="%s v%s" % (APP_NAME, APP_VERSION))
+        self.tray.start()
+        self._tray_tip_shown = False
+        self._tray_zoomed = False
+        self._tray_menu: Optional[tk.Menu] = None
+        self.root.bind("<Unmap>", self._on_window_unmap, add="+")
+        self.taskbar = TaskbarProgress(self.root)
         self._build_layout()
+        install_input_context_menu(self.root)
         self._install_log_handler()
         self._hook_download_events()
         self._build_all_pages()
@@ -84,6 +97,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.ctx.start_downloads()
         self._after_poll = self.root.after(100, self._poll_queue)
         self._after_status = self.root.after(500, self._refresh_status_loop)
+        self._after_tray = self.root.after(150, self._poll_tray)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         # 启动时刷新账户额度（设置开关）与后台域名探测
         if self.ctx.settings.refresh_quota_on_start:
@@ -93,6 +107,10 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         # 用本机已有数据为旧记录回补出版年份（不联网）
         self._after_startup.append(self.root.after(1500, lambda: self.run_async(
             self.ctx.backfill_years, on_done=self._after_year_backfill, name="回补出版年份", silent_error=True)))
+        # 为旧记录补简繁/语言归类（只读本地文本，不联网）
+        self._after_startup.append(self.root.after(1800, lambda: self.run_async(
+            self.ctx.db.backfill_language_classified, on_done=self._after_language_backfill,
+            name="回补简繁归类", silent_error=True)))
 
     # —— 窗口 ——
 
@@ -135,28 +153,122 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                 pass
 
     def _save_window_state(self) -> None:
+        """保存窗口尺寸与位置；最小化时 Tk 仍返回上次几何，因此也能安全保存。"""
         try:
-            state = self.root.state()
-            if state == "iconic" or not self.root.winfo_exists():
+            if not self.root.winfo_exists():
                 return
-            zoomed = state == "zoomed"
-            changes = {"window_zoomed": zoomed}
-            if not zoomed:
-                changes["window_geometry"] = self.root.geometry()
-            self.ctx.settings = self.ctx.config_manager.update(**changes)
+            state = self.root.state()
+            changes: Dict[str, Any] = {}
+            if state == "zoomed":
+                changes["window_zoomed"] = True
+            else:
+                # 最小化/收进托盘时无从判断最大化状态，保留上次记录
+                if state not in ("iconic", "withdrawn"):
+                    changes["window_zoomed"] = False
+                geometry = self.root.geometry()
+                if geometry:
+                    changes["window_geometry"] = geometry
+            if changes:
+                self.ctx.settings = self.ctx.config_manager.update(**changes)
         except Exception as exc:  # noqa: BLE001 - 位置记忆失败不影响退出
             log.debug("保存窗口位置失败：%s", exc)
+
+    # —— 系统托盘 ——
+
+    def _poll_tray(self) -> None:
+        if self._closing:
+            return
+        try:
+            for event in self.tray.poll():
+                self._handle_tray_event(event)
+        except Exception as exc:  # noqa: BLE001 - 托盘事件处理失败不能停定时器
+            log.debug("处理托盘事件失败：%s", exc)
+        if not self._closing:
+            self._after_tray = self.root.after(150, self._poll_tray)
+
+    def _handle_tray_event(self, event: str) -> None:
+        if event in ("show", "balloon_click"):
+            self.restore_from_tray()
+        elif event == "menu":
+            self._show_tray_menu()
+
+    def _show_tray_menu(self) -> None:
+        """右键托盘图标：Tk 菜单在鼠标处弹出（菜单必须由主线程创建）。"""
+        menu = self._tray_menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="显示主窗口", command=self.restore_from_tray)
+        menu.add_command(label="刷新最近收录",
+                         command=lambda: self.refresh_newbooks(force=True, background=True, source="manual"))
+        menu.add_separator()
+        menu.add_command(label="退出程序", command=self.quit_explicitly)
+        try:
+            menu.tk_popup(*self.root.winfo_pointerxy())
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _on_window_unmap(self, event=None) -> None:
+        """用户点任务栏最小化：收进托盘，而不是留在任务栏。"""
+        if self._closing or event is None or event.widget is not self.root:
+            return
+        try:
+            minimized = self.root.state() == "iconic"
+        except tk.TclError:
+            return
+        if minimized:
+            self._hide_to_tray("最小化")
+
+    def _hide_to_tray(self, reason: str = "") -> bool:
+        """隐藏窗口但保持后台运行；托盘不可用时返回 False，调用方按原行为处理。"""
+        tray = getattr(self, "tray", None)
+        if tray is None or not getattr(tray, "available", False):
+            return False
+        try:
+            self._tray_zoomed = self.root.state() == "zoomed"
+        except tk.TclError:
+            self._tray_zoomed = False
+        self._save_window_state()   # 在隐藏前记住尺寸/位置/最大化状态
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            return False
+        if not self._tray_tip_shown:
+            self._tray_tip_shown = True
+            tray.notify("%s 仍在后台运行" % APP_NAME,
+                        "窗口已收进系统托盘：单击或双击托盘图标恢复；右键可退出程序。")
+        log.info("窗口已收进系统托盘（%s）", reason or "后台")
+        return True
+
+    def restore_from_tray(self) -> None:
+        """从托盘恢复主窗口，并还原收起前的最大化状态。"""
+        try:
+            self.root.deiconify()
+            if getattr(self, "_tray_zoomed", False):
+                self.root.state("zoomed")
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            return
+        log.debug("已从系统托盘恢复窗口")
 
     def _build_layout(self) -> None:
         outer = ttk.Frame(self.root)
         outer.pack(fill="both", expand=True)
 
-        # 左侧导航
+        # 左侧导航：内容高于窗口时自动滚动，1024×640 下也不会丢掉“日志/帮助与关于”
         compact = self.ctx.settings.compact_nav
-        nav = self.nav_frame = ttk.Frame(outer, width=self.nav_width(), padding=(10, 18, 10, 14), style="Sidebar.TFrame")
+        nav = self.nav_panel = NavPanel(outer, width=self.nav_width())
         nav.pack(side="left", fill="y")
-        nav.pack_propagate(False)
-        brand = ttk.Frame(nav, style="Sidebar.TFrame")
+        self.nav_frame = nav
+        # 底部固定区：主题切换与退出始终可见，不随导航项滚动
+        action_button(nav.footer, text='退出程序', icon='power', role='nav', command=self.quit_explicitly).pack(side='bottom', fill='x', padx=10, pady=(4, 14))
+        self.theme_toggle = action_button(nav.footer, text='深色模式', icon='moon', role='nav', command=self.toggle_theme)
+        self.theme_toggle.pack(side='bottom', fill='x', padx=10, pady=(4, 0))
+        self.update_theme_toggle()
+        ttk.Frame(nav.footer, style="SidebarLine.TFrame", height=1).pack(side='bottom', fill="x", padx=18, pady=(8, 4))
+        scroller = nav.content
+        brand = ttk.Frame(scroller, style="Sidebar.TFrame")
         brand.pack(fill="x", padx=8)
         mark = brand_mark(brand, round(30 * self._ui_scale))
         mark.pack(side="left", padx=(0, 10))
@@ -165,17 +277,12 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         ttk.Label(words, text="Z-Library", style="Brand.TLabel").pack(anchor="w")
         if not compact:
             ttk.Label(words, text="图书管理与下载", style="Sidebar.TLabel").pack(anchor="w")
-        ttk.Frame(nav, style="SidebarLine.TFrame", height=1).pack(fill="x", padx=8, pady=(16, 10))
-        action_button(nav, text='退出程序', icon='power', role='nav', command=self.quit_explicitly).pack(side='bottom', fill='x', pady=(4, 0))
-        self.theme_toggle = action_button(nav, text='深色模式', icon='moon', role='nav', command=self.toggle_theme)
-        self.theme_toggle.pack(side='bottom', fill='x', pady=(4, 0))
-        self.update_theme_toggle()
-        ttk.Frame(nav, style="SidebarLine.TFrame", height=1).pack(side='bottom', fill="x", padx=8, pady=(8, 4))
+        ttk.Frame(scroller, style="SidebarLine.TFrame", height=1).pack(fill="x", padx=8, pady=(16, 10))
         for index, page in enumerate(PAGES):
             if page.section and not compact:
-                ttk.Label(nav, text=page.section, style="SidebarSection.TLabel").pack(
+                ttk.Label(scroller, text=page.section, style="SidebarSection.TLabel").pack(
                     anchor="w", padx=14, pady=((0 if index == 0 else 10), 3))
-            button = action_button(nav, text=page.label, role="nav", icon=page.icon,
+            button = action_button(scroller, text=page.label, role="nav", icon=page.icon,
                                    command=lambda k=page.key: self.show_page(k))
             button.pack(fill="x", pady=1)
             self._nav_buttons[page.key] = button
@@ -190,13 +297,19 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         # 状态栏与侧栏角标（独立组件，见 statusbar.py）
         self.statusbar = StatusBar(self, body, scale=self._ui_scale)
         self.statusbar.frame.pack(side="bottom", fill="x")
-        self.statusbar.attach_badge(nav, self._nav_buttons["queue"])
+        self.statusbar.attach_badge(scroller, self._nav_buttons["queue"])
         self.status_vars = self.statusbar.vars
         self.page_container.pack(fill="both", expand=True, padx=22, pady=(18, 12))
 
     def toast(self, message: str, kind: str = "info") -> None:
         """不打断操作的浮动提示；需要阅读细节或做决定时仍使用对话框。"""
         self._toast.show(message, kind)
+
+    def _schedule_douban_ratings(self) -> None:
+        """列表刷新后统一补豆瓣评分（合并触发、读缓存优先；设置里可关闭联网获取）。"""
+        loader = getattr(self, "douban_loader", None)
+        if loader is not None:
+            loader.schedule()
 
     def _post_action_done(self, data) -> None:
         if not data or not data.get("message"):
@@ -223,6 +336,13 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self.refresh_library()
         elif page == "home":
             self._refresh_home_recent()
+
+    def _after_language_backfill(self, changed) -> None:
+        if not changed or self._closing:
+            return
+        log.info("已为 %d 条书库/历史记录补上语言/简繁归类", changed)
+        if getattr(self, "current_page", "") == "home":
+            self._refresh_home_cards()
 
     def nav_width(self) -> int:
         return round((136 if self.ctx.settings.compact_nav else 184) * self._ui_scale)
@@ -282,12 +402,16 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.current_page = key
         for name, button in self._nav_buttons.items():
             set_button_role(button, "nav_active" if name == key else "nav")
+        panel = getattr(self, "nav_panel", None)
+        if panel is not None and key in self._nav_buttons:
+            panel.ensure_visible(self._nav_buttons[key])   # 小窗口下把当前页滚进可视区
         handler = getattr(self, "_on_show_%s" % key, None)
         if handler is not None:
             try:
                 handler()
             except Exception as exc:  # noqa: BLE001
                 log.warning("页面切换处理失败（%s）：%s", key, exc)
+        self._schedule_douban_ratings()
 
     # —— 日志 ——
 
@@ -310,6 +434,30 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.root.bind('<Control-f>', search)
         self.root.bind('<Control-Return>', download)
         self.root.bind('<Control-q>', lambda e: self.quit_explicitly())
+        self.root.bind('<F5>', lambda e: self.refresh_current_page())
+
+    def refresh_current_page(self) -> None:
+        """F5：按当前页面语义刷新内容。"""
+        page = getattr(self, "current_page", "")
+        if page == 'search':
+            if getattr(self, '_last_search_page', None) is not None:
+                self.do_search(self._search_page)
+            else:
+                self.search_entry.focus_set()
+        elif page == 'newbooks':
+            self.refresh_newbooks(force=True)
+        elif page == 'queue':
+            self._reload_queue_table()
+        elif page == 'history':
+            self.refresh_history()
+        elif page == 'library':
+            self.refresh_library()
+        elif page == 'home':
+            self.refresh_home()
+        elif page == 'accounts':
+            self._refresh_accounts_table()
+        elif page == 'logs':
+            self._render_logs()
 
     def _install_log_handler(self) -> None:
         self.log_handler = QueueLogHandler(self.queue)
@@ -422,6 +570,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             if hasattr(self, 'instance_lock'):
                 self.instance_lock.poll_activation(self.root)
             self.statusbar.update(stats)
+            self._update_taskbar(stats)
+            self._update_tray_tooltip(stats)
             self._refresh_queue_rows_live()
             self.update_queue_summary()
             if self.current_page == 'home':
@@ -451,6 +601,45 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                     apply_task_row(table, iid, task)
         except Exception:
             pass
+
+    def _update_tray_tooltip(self, stats) -> None:
+        """托盘悬停提示：空闲显示程序名，下载中显示任务数，收起时说明仍在后台。"""
+        tray = getattr(self, "tray", None)
+        if tray is None or not getattr(tray, "available", False):
+            return
+        text = "%s v%s" % (APP_NAME, APP_VERSION)
+        downloading = int(stats.get("downloading") or 0)
+        if downloading:
+            text += " · 正在下载 %d 项" % downloading
+        elif not self.root.winfo_viewable():
+            text += " · 已收进托盘"
+        tray.set_tooltip(text)
+
+    # —— 任务栏进度 ——
+
+    _TASKBAR_UNFINISHED = (TaskStatus.PLANNED.value, TaskStatus.WAITING.value, TaskStatus.DOWNLOADING.value,
+                           TaskStatus.PAUSED.value, TaskStatus.WAITING_ACCOUNT.value,
+                           TaskStatus.WAITING_QUOTA.value, TaskStatus.WAITING_NETWORK.value)
+
+    def _update_taskbar(self, stats) -> None:
+        """把未完成任务的总体进度映射到 Windows 任务栏图标；失败静默。"""
+        bar = getattr(self, "taskbar", None)
+        if bar is None:
+            return
+        try:
+            unfinished = [t for t in self.ctx.downloads.queue.all()
+                          if t.status in self._TASKBAR_UNFINISHED and t.total > 0]
+            if not unfinished:
+                if stats.get("downloading"):
+                    bar.set(0, 0, "indeterminate")
+                else:
+                    bar.clear()
+                return
+            completed = sum(min(t.downloaded, t.total) for t in unfinished)
+            total = sum(t.total for t in unfinished)
+            bar.set(completed, total, "normal" if stats.get("downloading") else "paused")
+        except Exception as exc:  # noqa: BLE001 - 任务栏进度不影响主功能
+            log.debug("任务栏进度更新失败：%s", exc)
 
     # —— 下载事件 ——
 
@@ -504,20 +693,32 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
 
     def _configure_table_layouts(self):
         profiles = {
-            "search": (self.search_table, ["checked", "title", "author", "year", "extension", "size", "status"]),
-            "newbooks": (self.newbooks_table, ["title", "author", "year", "language", "extension", "size", "first_seen", "status"]),
-            "queue": (self.queue_table, ["status", "title", "year", "extension", "size", "progress", "speed", "error"]),
-            "history": (self.history_table, ["time", "title", "author", "year", "extension", "size", "account"]),
-            "home_recent": (self.home_recent_table, ["time", "title", "year", "extension", "account"]),
-            "home_new": (self.home_new_table, ["title", "author", "year", "language", "extension"]),
-            'library': (self.library_table, ['checked', 'status', 'title', 'year', 'extension', 'read', 'tags']),
+            "search": (self.search_table, ["checked", "title", "author", "douban_rating", "year", "extension", "size", "status"]),
+            "newbooks": (self.newbooks_table, ["title", "author", "douban_rating", "year", "language", "extension", "size", "first_seen", "status"]),
+            "queue": (self.queue_table, ["status", "title", "douban_rating", "year", "extension", "size", "progress", "speed", "completed_at", "error"]),
+            "history": (self.history_table, ["time", "title", "author", "douban_rating", "year", "extension", "size", "account"]),
+            "home_recent": (self.home_recent_table, ["time", "title", "douban_rating", "year", "extension", "account"]),
+            "home_new": (self.home_new_table, ["title", "author", "douban_rating", "year", "language", "extension"]),
+            'library': (self.library_table, ['checked', 'status', 'title', 'douban_rating', 'year', 'extension', 'read', 'tags']),
         }
         # 队列列较多：格式列不需要搜索页“EPUB +2”的宽度，其它列也略收，最小窗口下给书名留足空间
-        column_widths = {"queue": {"status": 74, "year": 46, "extension": 56, "size": 74, "speed": 70, "error": 116},
+        column_widths = {"queue": {"checked": 44, "status": 54, "year": 40, "extension": 42, "size": 58,
+                                   "progress": 44, "speed": 46, "completed_at": 80, "error": 64,
+                                   "douban_rating": 72},
                          # 收录页多了“首次发现”列：语言、状态列略收，最小窗口下书名仍有空间
-                         "newbooks": {"first_seen": 88, "language": 80, "status": 88, "extension": 56,
-                                      "author": 108, "size": 74},
-                         "history": {"extension": 56, "size": 74}}
+                         "newbooks": {"checked": 44, "first_seen": 76, "language": 70, "status": 76,
+                                      "extension": 50, "author": 96, "size": 66, "year": 44,
+                                      "douban_rating": 66},
+                         "history": {"checked": 46, "time": 116, "author": 100, "year": 44,
+                                     "extension": 50, "size": 64, "account": 84, "douban_rating": 72},
+                         "library": {"checked": 44, "status": 80, "year": 46, "extension": 66,
+                                     "read": 56, "tags": 96, "douban_rating": 72},
+                         "home_recent": {"author": 108},
+                         "home_new": {"author": 108},
+                         # 账户表列多、内容短：默认可见列合计要能装进最小窗口的 786px
+                         "accounts": {"no": 48, "name": 160, "status": 116, "today": 84,
+                                      "remaining": 84, "domain": 132, "last_used": 118,
+                                      "email": 190, "last_error": 240}}
         for key, (table, columns) in profiles.items():
             table.configure_layout(columns, saved=self.ctx.settings.table_layouts.get(key),
                                    column_widths=column_widths.get(key),
@@ -530,21 +731,29 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         except OSError as exc:
             log.warning("保存列布局失败：%s", exc)
 
+    def _system_notify(self, title: str, text: str) -> None:
+        """系统通知：优先走常驻托盘图标的气泡；没有托盘时退回临时通知区气泡。"""
+        tray = getattr(self, "tray", None)
+        if tray is not None and getattr(tray, "available", False):
+            tray.notify(title, text)
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            from ..notifications import notify
+            ancestor = ctypes.windll.user32.GetAncestor
+            ancestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            ancestor.restype = wintypes.HWND
+            hwnd = ancestor(self.root.winfo_id(), 2)
+            remove = notify(hwnd, title, text)
+            if remove:
+                self._after_startup.append(self.root.after(10000, remove))
+        except Exception as exc:  # noqa: BLE001 - 通知只是锦上添花
+            log.debug('系统通知未显示：%s', exc)
+
     def _notify_download_complete(self, task: DownloadTask) -> None:
         if self.ctx.settings.system_notifications:
-            try:
-                import ctypes
-                from ctypes import wintypes
-                from ..notifications import notify
-                ancestor = ctypes.windll.user32.GetAncestor
-                ancestor.argtypes = [wintypes.HWND, wintypes.UINT]
-                ancestor.restype = wintypes.HWND
-                hwnd = ancestor(self.root.winfo_id(), 2)
-                remove = notify(hwnd, 'ZLibrary 下载完成', task.title or task.book_id)
-                if remove:
-                    self._after_startup.append(self.root.after(10000, remove))
-            except Exception as exc:
-                log.debug('系统通知未显示：%s', exc)
+            self._system_notify('ZLibrary 下载完成', task.title or task.book_id)
         if not self.ctx.settings.notify_on_complete:
             return
         try:
@@ -554,6 +763,30 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self.root.after(4000, lambda: self.root.title("%s v%s" % (APP_NAME, APP_VERSION)))
         except Exception:
             pass
+
+    def _notify_newbooks_found(self, page) -> None:
+        """联网刷新确认出现新书：响铃 + 托盘气泡（设置可关）。"""
+        try:
+            count = int(getattr(page, "new_count", 0) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count <= 0:
+            return
+        titles = list(getattr(page, "new_titles", ()) or ())
+        log.info("最近收录发现 %d 本新书：%s", count, "、".join(titles[:5]) or "（无书名）")
+        if not getattr(self.ctx.settings, "notify_on_newbooks", True):
+            return
+        if not play_notice_sound():
+            try:
+                self.root.bell()
+            except tk.TclError:
+                pass
+        title, text = newbook_notice(count, titles)
+        tray = getattr(self, "tray", None)
+        if tray is not None and getattr(tray, "available", False):
+            tray.notify(title, text)
+        else:
+            self.toast("%s：%s" % (title, text), "info")
 
     # —— 下载入队（含重复检测）——
 
@@ -702,20 +935,27 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
     def _on_close(self) -> None:
         if self._closing:
             return
-        if (self.ctx.settings.close_to_background and not getattr(self, '_force_exit', False)
-                and self.ctx.stats()['downloading'] and self.root.winfo_viewable()):
-            self.root.iconify()
+        # 关闭按钮：收进系统托盘继续后台运行；托盘不可用或明确退出时才真正退出
+        if not getattr(self, '_force_exit', False) and self._hide_to_tray('关闭窗口'):
             return
         self._save_window_state()
         self._closing = True
+        try:
+            self.tray.stop()
+        except Exception:  # noqa: BLE001
+            pass
         self.covers.shutdown()
+        self.douban_loader.close()
+        self.taskbar.close()
         for table in (self.search_table, self.newbooks_table, self.queue_table, self.history_table, self.library_table):
             table.tooltip.hide()
         for preview in getattr(self, "_cover_previews", ()):
             preview.hide()
         if getattr(self, "_toast", None) is not None:
             self._toast.hide()   # 取消自动隐藏计时，避免窗口销毁后回调报错
-        for after_id in [self._after_poll, self._after_status, *self._after_startup]:
+        for after_id in [self._after_poll, self._after_status, self._after_tray,
+                         getattr(self, '_after_newbooks_refresh', None),
+                         getattr(self, '_marker_after', None), *self._after_startup]:
             if after_id:
                 try:
                     self.root.after_cancel(after_id)

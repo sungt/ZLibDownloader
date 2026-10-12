@@ -1,11 +1,9 @@
 """第二批回归：安全续传、加密迁移、成品记录修复和批量反馈。"""
 import json
-import logging
 import os
 import tempfile
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest import mock
 
 from tests.zlib.book_fixtures import EPUB_BYTES

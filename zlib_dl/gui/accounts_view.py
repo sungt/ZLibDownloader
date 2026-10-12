@@ -6,10 +6,9 @@ from __future__ import annotations
 import re
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from ..logs import log
-from ..models import AccountStatus
 from .widgets import action_button, DataTable, ask_string, format_quota
 
 
@@ -52,11 +51,20 @@ class AccountsMixin:
         action_button(toolbar, text="刷新全部", command=lambda: self.refresh_accounts(selected_only=False)).pack(side="left", padx=2)
 
         # 第一列为序号（原来的图片列只显示一个“户”字，没有信息量）
+        # 列较多（1286px）而最小窗口只有 786px：邮箱与最近错误默认隐藏（右键“显示列”可开），
+        # 错误信息通过悬停提示与“测试账户”查看，不再占着一屏宽度。
         self.accounts_table = DataTable(parent, columns=[
             ("no", "序号", 52), ("name", "账号", 180), ("status", "状态", 130), ("today", "今日已用", 92),
             ("remaining", "今日剩余", 92), ("domain", "当前域名", 160), ("last_used", "最近使用", 150),
             ("email", "邮箱", 190), ("last_error", "最近错误", 240),
         ], height=18, on_double_click=lambda event: self.test_selected_account(), show_tree=False)
+        self.accounts_table.configure_layout(
+            ["no", "name", "status", "today", "remaining", "domain", "last_used"],
+            saved=self.ctx.settings.table_layouts.get("accounts"),
+            # 默认可见列合计要能装进最小窗口的 786px（原本 852px 会出横向滚动）
+            column_widths={"no": 48, "name": 160, "status": 116, "today": 84, "remaining": 84,
+                           "domain": 132, "last_used": 118, "email": 190, "last_error": 240},
+            on_change=lambda layout: self._save_table_layout("accounts", layout))
         self.accounts_table.tree.column("no", anchor="center")
         for key in ("today", "remaining"):
             self.accounts_table.tree.column(key, anchor="center")
@@ -182,14 +190,18 @@ class AccountsMixin:
         busy = self.show_busy("刷新状态", "正在刷新 %d 个账户的额度…" % len(ids))
 
         def work():
-            results = {}
-            for account_id in ids:
+            # 有界并发：10 个账户逐个请求会很慢，并发后整体时长明显缩短。
+            from concurrent.futures import ThreadPoolExecutor
+
+            def one(account_id):
                 try:
                     limit = self.ctx.accounts.refresh_status(account_id, force=True)
-                    results[account_id] = "剩余 %s" % limit.daily_remaining
+                    return account_id, "剩余 %s" % limit.daily_remaining
                 except BaseException as exc:  # noqa: BLE001
-                    results[account_id] = str(exc)
-            return results
+                    return account_id, str(exc)
+
+            with ThreadPoolExecutor(max_workers=min(4, len(ids)), thread_name_prefix="zlib-refresh") as pool:
+                return dict(pool.map(one, ids))
 
         def done(results):
             self.hide_busy(busy)

@@ -90,7 +90,7 @@ class SettingsMixin:
         setup_theme(self.root, self.ctx.settings)
         self.search_download_mode_var.set(config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
         self.newbooks_download_mode_var.set(config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
-        self.nav_frame.configure(width=self.nav_width())
+        self.nav_panel.apply_width(self.nav_width())
         self.update_theme_toggle()
         log.info("设置已恢复默认")
         self.toast("已恢复默认设置。", 'success')
@@ -117,6 +117,8 @@ class SettingsMixin:
 
         from .settings_tools import finish_sync
         finish_sync(self)
+        if hasattr(self, '_sync_newbooks_auto_refresh_controls'):
+            self._sync_newbooks_auto_refresh_controls()
 
     def clear_search_cache(self) -> None:
         self.ctx.cache.clear()
@@ -127,6 +129,25 @@ class SettingsMixin:
         removed = self.ctx.covers.clear()
         log.info("封面缓存已清空（%d 个文件）", removed)
         self.toast("已清除 %d 个封面缓存文件。" % removed, "success")
+
+    def clear_douban_cache(self) -> None:
+        """清空豆瓣评分缓存；下次列表刷新时重新联网查询。"""
+        removed = self.ctx.db.clear_douban_ratings()
+        loader = getattr(self, 'douban_loader', None)
+        if loader is not None:
+            loader.values.clear()
+            loader.retry_now()
+        log.info("豆瓣评分缓存已清空（%d 条）", removed)
+        self.toast("已清除 %d 条豆瓣评分缓存。" % removed, "success")
+
+    def retry_douban_now(self) -> None:
+        """普通失败会退避两分钟，让用户能立刻重试而不是干等。"""
+        loader = getattr(self, 'douban_loader', None)
+        if loader is None:
+            return
+        loader.retry_now()
+        log.info("已手动重试豆瓣评分查询")
+        self.toast("正在重新查询豆瓣评分…", "info")
 
     # —— 域名检测对话框 ——
 

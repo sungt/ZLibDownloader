@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import os
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from datetime import datetime
+from tkinter import messagebox, ttk
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..models import Book, DownloadTask, TaskStatus, normalize_year
 from ..netutil import human_size
+from ..services.douban import text_for
 from .icons import button_icon
 from .theme import (FONT, PALETTE as P, apply_palette, install_elements, install_toplevel_hook,
                     refresh_widgets, resolve_mode, on_theme_change)
@@ -36,6 +38,7 @@ BUTTON_SPECS = {
     "打开数据目录": ("folder", "secondary"), "打开": ("folder", "secondary"), "浏览…": ("folder", "secondary"),
     "打开文件": ("book", "secondary"), "打开日志文件": ("file", "secondary"),
     "暂停全部": ("pause", "secondary"), "取消任务": ("close", "danger"),
+    "全部：暂停": ("pause", "secondary"), "全部：继续": ("play", "secondary"),
     "删除任务": ("trash", "danger"), "删除账户": ("trash", "danger"),
     "删除历史记录": ("trash", "danger"), "清空历史": ("trash", "danger"),
     "清空已完成": ("trash", "secondary"), "清空日志": ("trash", "secondary"),
@@ -52,6 +55,15 @@ BUTTON_SPECS = {
     "取消选择": ("close", "secondary"),
     "显示列": ("settings", "secondary"),
 }
+
+# 年份筛选：列表统一三选一，兼容“只看无年份”和“排除无年份”两种需求
+YEAR_FILTER_LABELS = ("全部", "只看无年份", "只看有年份")
+_YEAR_FILTER_STATES = {"只看无年份": "none", "只看有年份": "has"}
+
+
+def year_filter_state(label: str) -> str:
+    """把年份筛选文字转成数据层参数：""（全部）/ "none"（无年份）/ "has"（有年份）。"""
+    return _YEAR_FILTER_STATES.get(label, "")
 
 
 def set_button_role(button, role: str) -> None:
@@ -258,6 +270,14 @@ def _configure_styles(root, style, size, compact):
     # 侧栏
     style.configure("Sidebar.TFrame", background=P["sidebar"])
     style.configure("SidebarLine.TFrame", background=P["sidebar_line"])
+    # 侧栏滚动条：深色底上的低调滑块，只在导航项装不下时才出现。
+    # 颜色要比 sidebar_hover 亮一档，否则在深色侧栏上几乎看不见（实测滑块几乎与底色相同）。
+    style.configure("Sidebar.Vertical.TScrollbar", background=P["sidebar_muted"],
+                    troughcolor=P["sidebar"], bordercolor=P["sidebar"], arrowcolor=P["sidebar_text"],
+                    lightcolor=P["sidebar"], darkcolor=P["sidebar"], relief="flat", borderwidth=0,
+                    arrowsize=0, width=10)
+    style.map("Sidebar.Vertical.TScrollbar",
+              background=[("active", P["sidebar_text"]), ("pressed", P["sidebar_brand"])])
     style.configure("Brand.TLabel", background=P["sidebar"], foreground=P["sidebar_brand"],
                     font=("Segoe UI Semibold", size + 6))
     style.configure("Sidebar.TLabel", background=P["sidebar"], foreground=P["sidebar_muted"], font=small)
@@ -475,7 +495,7 @@ class DataTable:
         widths = {"title": 240, "author": 116, "publisher": 150, "language": 100,
                   "extension": 76, "size": 80, "status": 82 if "progress" in keys else 126,
                   "checked": 52, "progress": 60, "speed": 76, "error": 132,
-                  "time": 146, "account": 100, "year": 50}
+                  "time": 146, "account": 100, "year": 50, "douban_rating": 72}
         widths.update(column_widths or {})   # 各列表可单独指定默认列宽
         self._default_widths = {key: widths.get(key, width) for key, _, width in self.columns}
         saved = saved if isinstance(saved, dict) else {}
@@ -503,7 +523,7 @@ class DataTable:
         self._schedule_fit_title()
 
     # 保存布局之后才新增的列（v1.3.1 “年份”、v1.3.6 收录页“首次发现”）：旧布局里没有记录，首次显示一次，之后尊重用户选择
-    ADDED_COLUMNS = ("year", "first_seen")
+    ADDED_COLUMNS = ("year", "first_seen", "completed_at", "douban_rating")
 
     def _add_new_default_columns(self, visible, known, keys):
         if isinstance(known, list):
@@ -820,16 +840,19 @@ class Toast:
 
 
 def card(parent: tk.Misc, title: str) -> Tuple[ttk.Frame, ttk.Label]:
-    """首页统计卡片：返回 (frame, value_label)。左侧一道黛青色条作强调。"""
+    """首页统计卡片：返回 (frame, value_label)。左侧一道黛青色条作强调。
+
+    内边距保持紧凑：1024×640 下两行卡片加其它区块要能留出表格空间。
+    """
     frame = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
     inner = ttk.Frame(frame, style="Card.TFrame")
     inner.pack(fill="both", expand=True)
-    ttk.Frame(inner, style="CardAccent.TFrame", width=3).pack(side="left", fill="y", padx=(0, 14))
-    body = ttk.Frame(inner, style="Card.TFrame", padding=(0, 11, 14, 11))
+    ttk.Frame(inner, style="CardAccent.TFrame", width=3).pack(side="left", fill="y", padx=(0, 12))
+    body = ttk.Frame(inner, style="Card.TFrame", padding=(0, 7, 12, 7))
     body.pack(side="left", fill="both", expand=True)
     ttk.Label(body, text=title, style="CardTitle.TLabel").pack(anchor="w")
     value = ttk.Label(body, text="-", style="CardValue.TLabel")
-    value.pack(anchor="w", pady=(2, 0))
+    value.pack(anchor="w", pady=(1, 0))
     return frame, value
 
 
@@ -899,6 +922,141 @@ def show_busy(parent: tk.Misc, title: str, message: str) -> tk.Toplevel:
     return dialog
 
 
+# —— 输入框右键菜单：剪切 / 复制 / 粘贴 / 全选 ——
+# Tk 的 <<Paste>> 依赖真实键盘焦点，鼠标右键弹出菜单时焦点还在别处；
+# 这里直接读写控件与剪贴板，所有输入框（含对话框里以后创建的）都能粘贴。
+
+INPUT_WIDGET_CLASSES = ("TEntry", "Entry", "TSpinbox", "Spinbox", "TCombobox", "Text")
+
+
+def _input_state(widget) -> str:
+    try:
+        return str(widget.cget("state") or "normal")
+    except tk.TclError:
+        return "disabled"
+
+
+def _input_selection(widget) -> str:
+    try:
+        if widget.winfo_class() == "Text":
+            return widget.get("sel.first", "sel.last")
+        return widget.selection_get()
+    except tk.TclError:
+        return ""
+
+
+def _input_delete_selection(widget) -> None:
+    try:
+        widget.delete("sel.first", "sel.last")
+    except tk.TclError:
+        pass
+
+
+def input_paste(widget) -> bool:
+    """把剪贴板内容插入输入框（有选区时替换）。返回是否插入。"""
+    if _input_state(widget) in ("disabled", "readonly"):
+        return False
+    try:
+        text = widget.clipboard_get()
+    except tk.TclError:
+        return False
+    if not text:
+        return False
+    _input_delete_selection(widget)
+    if widget.winfo_class() == "Text":
+        widget.insert("insert", text)
+        widget.see("insert")
+    else:
+        widget.insert("insert", text)
+        try:
+            widget.icursor("end")
+        except tk.TclError:
+            pass
+    return True
+
+
+def input_copy(widget) -> None:
+    text = _input_selection(widget)
+    if not text:
+        return
+    widget.clipboard_clear()
+    widget.clipboard_append(text)
+
+
+def input_cut(widget) -> None:
+    if _input_state(widget) in ("disabled", "readonly"):
+        return
+    input_copy(widget)
+    _input_delete_selection(widget)
+
+
+def input_select_all(widget) -> None:
+    if widget.winfo_class() == "Text":
+        widget.tag_add("sel", "1.0", "end-1c")
+        widget.mark_set("insert", "end-1c")
+    else:
+        widget.selection_range(0, "end")
+        widget.icursor("end")
+
+
+def build_input_menu(widget) -> tk.Menu:
+    """输入框右键菜单；调用方负责弹出。测试可直接调用它再 invoke。"""
+    state = _input_state(widget)
+    disabled = state == "disabled"
+    readonly = state == "readonly"
+    has_selection = False if disabled else bool(_input_selection(widget))
+    try:
+        has_clipboard = bool(widget.clipboard_get())
+    except tk.TclError:
+        has_clipboard = False
+    menu = tk.Menu(widget, tearoff=False)
+    menu.add_command(label="剪切", command=lambda: input_cut(widget),
+                     state="normal" if has_selection and not readonly else "disabled")
+    menu.add_command(label="复制", command=lambda: input_copy(widget),
+                     state="normal" if has_selection else "disabled")
+    menu.add_command(label="粘贴", command=lambda: input_paste(widget),
+                     state="normal" if has_clipboard and not readonly and not disabled else "disabled")
+    menu.add_separator()
+    menu.add_command(label="全选", command=lambda: input_select_all(widget),
+                     state="disabled" if disabled else "normal")
+    return menu
+
+
+def install_input_context_menu(root) -> None:
+    """给全程序（含以后弹出的对话框）的输入框加鼠标右键菜单。"""
+    def show(event):
+        if event.widget.winfo_class() not in INPUT_WIDGET_CLASSES:
+            return None
+        menu = build_input_menu(event.widget)
+        event.widget._input_context_menu = menu   # 弹出期间必须持有引用
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    root.bind_all("<Button-3>", show, add="+")
+
+
+def format_completed_at(task: DownloadTask) -> str:
+    """队列“完成时间”：本年显示 MM-DD HH:MM，跟年显示 YYYY-MM-DD；未完成的任务为空。
+
+    旧任务记录没有 completed_at 时退回到最后更新时间，至少能看出大致的完成时间。
+    """
+    stamp = task.completed_at
+    if not stamp and task.status in (TaskStatus.COMPLETED.value, TaskStatus.RECORD_PENDING.value):
+        stamp = task.updated_at
+    if not stamp:
+        return ""
+    try:
+        moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return stamp
+    if moment.year == datetime.now().year:
+        return moment.strftime("%m-%d %H:%M")
+    return moment.strftime("%Y-%m-%d")
+
+
 def format_task_row(task: DownloadTask) -> Tuple:
     size = task.filesize or task.total
     size_text = human_size(size) or (task.extension or "").upper()
@@ -909,6 +1067,7 @@ def format_task_row(task: DownloadTask) -> Tuple:
         task.status and TaskStatus(task.status).label or task.status,
         task.title or task.book_id,
         task.author,
+        text_for(task.title or "", task.author or ""),
         normalize_year(getattr(task, "year", "")),
         (task.extension or "").upper(),
         size_text,
@@ -916,6 +1075,7 @@ def format_task_row(task: DownloadTask) -> Tuple:
         progress_text,
         speed_text,
         downloaded,
+        format_completed_at(task),
         task.error,
     )
 
@@ -1105,6 +1265,7 @@ def book_row(book: Book, db=None, queue=None) -> Tuple:
     return (
         book_status_title(book, status),
         book.author,
+        text_for(book.title, book.author) or getattr(book, "douban_rating", ""),
         book.publisher,
         normalize_year(book.year),
         language_label(book),
@@ -1119,6 +1280,7 @@ def book_row(book: Book, db=None, queue=None) -> Tuple:
 BOOK_COLUMNS = [
     ("title", "书名", 240),
     ("author", "作者", 130),
+    ("douban_rating", "豆瓣评分", 72),
     ("publisher", "出版社", 130),
     ("year", "年份", 56),
     ("language", "语言", 100),

@@ -12,7 +12,17 @@ from .widgets import action_button
 
 _LEVEL_FILTERS = ["全部", "DEBUG", "INFO", "WARNING", "ERROR"]
 _LEVEL_ORDER = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+_CATEGORY_FILTERS = ["全部", "刷新记录"]
+# “刷新记录”只看与最近收录刷新相关的日志（开始/触发、成功/失败、离线读缓存和首次发现诊断）。
+_CATEGORY_MARKERS = ("最近收录", "新书：", "收录刷新", "收录缓存", "首次发现时间")
 _MAX_LINES = 6000
+
+
+def matches_category(text: str, category: str) -> bool:
+    if category != "刷新记录":
+        return True
+    folded = text.casefold()
+    return any(marker.casefold() in folded for marker in _CATEGORY_MARKERS)
 
 
 class LogsMixin:
@@ -33,9 +43,15 @@ class LogsMixin:
         action_button(toolbar, text="打开日志文件", command=lambda: self.open_path(self.ctx.paths.log_path)).pack(side="left", padx=2)
         filters = ttk.Frame(parent)
         filters.pack(fill='x', pady=(4, 8))
+        ttk.Label(filters, text='类型：').pack(side='left')
+        self.log_category_var = tk.StringVar(master=self.root, value='全部')
+        self.log_category_combo = ttk.Combobox(filters, textvariable=self.log_category_var, width=8, state='readonly',
+                                               values=_CATEGORY_FILTERS)
+        self.log_category_combo.pack(side='left', padx=(0, 10))
+        self.log_category_combo.bind('<<ComboboxSelected>>', lambda event: self._render_logs())
         ttk.Label(filters, text='搜索日志：').pack(side='left')
         self.log_query = tk.StringVar(master=self.root)
-        entry = ttk.Entry(filters, textvariable=self.log_query, width=24)
+        entry = ttk.Entry(filters, textvariable=self.log_query, width=18)
         entry.pack(side='left')
         entry.bind('<Return>', lambda e: self._render_logs())
         ttk.Label(filters, text='任务 ID：').pack(side='left', padx=(12, 0))
@@ -79,6 +95,8 @@ class LogsMixin:
         self._append_visible_log(level, text)
 
     def _append_visible_log(self, level, text) -> None:
+        if not matches_category(text, self.log_category_var.get()):
+            return
         if self.log_query.get().casefold() not in text.casefold() or self.log_task.get().strip() not in text:
             return
         wanted = self.log_level_var.get()

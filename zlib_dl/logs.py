@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """日志：logger 名 "zlib"。
 
-- 文件日志：logs/zlibrary.log，1 MiB × 3 轮转；
+- 文件日志：logs/zlibrary.log，5 MiB × 5 轮转（见 setup_file_logging）；
 - 控制台：纯文本；
 - GUI：QueueLogHandler 投递 ("log", 文本) 事件（线程安全，主线程消费）。
 内核（除 gui/ 外）只写日志、不 print。

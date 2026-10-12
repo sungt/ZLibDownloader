@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import tempfile
-import time
 import unittest
 
 from tests.zlib.fake_http import FakeResponse, FakeSession
@@ -143,6 +142,22 @@ class CrudTest(AccountTestCase):
         second = self.manager.add_account(name="B")
         self.assertEqual(first.record.id, "account_001")
         self.assertEqual(second.record.id, "account_002")
+
+    def test_mark_used_writes_are_throttled(self):
+        account = self.manager.add_account(name="A", email="a@b.c", password="pw")
+        writes = []
+        original_save = self.manager.save
+        self.manager.save = lambda: (writes.append(1), original_save())[1]
+        self.manager._last_save = 0.0  # 模拟距上次保存已超过节流窗口
+        try:
+            for _ in range(5):
+                self.manager.mark_used(account)
+            self.assertEqual(len(writes), 1, "节流窗口内的多次 mark_used 只落盘一次")
+            self.manager.save()  # 其它路径的保存不受节流影响
+            self.assertEqual(len(writes), 2)
+            self.assertFalse(self.manager._dirty)
+        finally:
+            self.manager.save = original_save
 
 
 class IsolationTest(AccountTestCase):

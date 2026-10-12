@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Dict, List, Optional
+from typing import List
 
 from .. import config
 from ..logs import log
 from ..models import Book, SearchPage, normalize_year
-from .widgets import action_button, BOOK_COLUMNS, DataTable, book_iid, book_row
+from .widgets import action_button, BOOK_COLUMNS, DataTable, book_iid, book_row, year_filter_state
 
 _LANGUAGE_LABEL_TO_CODE = {label: code for code, label in config.LANGUAGE_LABELS.items()}
 _SORT_COLUMNS = {"title": "书名", "author": "作者", "publisher": "出版社", "year": "年份",
@@ -252,6 +252,9 @@ class SearchMixin:
             self.search_status_var.set(self.search_status_var.get() + '（本页大小筛选：%d / %d）' % (len(filtered), len(page.books)))
         if len(books) != len(filtered):
             self.search_status_var.set(self.search_status_var.get() + '（%d 个文件合并为 %d 本）' % (len(filtered), len(books)))
+        if year_filter_state(self.search_year_filter.get()):
+            self.search_status_var.set(self.search_status_var.get() + '（%s：本页 %d / %d）'
+                                       % (self.search_year_filter.get(), len(filtered), len(page.books)))
         if not books:
             self.search_status_var.set('暂无符合条件的结果；可清除高级条件、调整语言或更换关键词')
             log.info("搜索「%s」第 %d 页没有结果", page.query, page.page)
@@ -266,7 +269,7 @@ class SearchMixin:
         row = list(book_row(book))
         group = self._search_groups.get(iid)
         if group and len(group) > 1:
-            row[5] = "%s +%d" % (row[5], len(group) - 1)
+            row[6] = "%s +%d" % (row[6], len(group) - 1)
         return row
 
     def _toggle_search_grouping(self) -> None:
@@ -275,6 +278,15 @@ class SearchMixin:
         except OSError as exc:
             log.warning("保存“合并同书版本”失败：%s", exc)
         if self._last_search_page is not None:
+            self._show_search_results(self._last_search_page)
+
+    def _toggle_search_year_filter(self):
+        """年份筛选改变后重筛当前页；“只看无年份”会忽略已填年份范围并重新请求。"""
+        state = year_filter_state(self.search_year_filter.get())
+        has_range = bool(self._search_advanced['year_from'].get().strip() or self._search_advanced['year_to'].get().strip())
+        if state == 'none' and has_range and self._last_search_page is not None:
+            self.do_search(1)
+        elif self._last_search_page is not None:
             self._show_search_results(self._last_search_page)
 
     def choose_search_version(self, iid: str, book) -> None:

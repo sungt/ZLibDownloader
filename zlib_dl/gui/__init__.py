@@ -36,7 +36,6 @@ def apply_window_icon(window) -> None:
     png = icon_file("zlib_icon.png")
     if png:
         try:
-            import tkinter as tk
             from PIL import Image, ImageTk
             images = []
             with Image.open(png) as source:

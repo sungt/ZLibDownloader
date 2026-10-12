@@ -17,9 +17,10 @@ from .accounts import AccountManager
 from .cache import CoverCache, SearchCache
 from .db import DatabaseManager
 from .domains import DomainManager
-from .logs import log, setup_file_logging, setup_console_logging
-from .models import AccountStatus, DomainCheck, Settings, TaskStatus
+from .logs import log, setup_file_logging
+from .models import DomainCheck, Settings, TaskStatus
 from .services.download import DownloadManager
+from .services.douban import DoubanService
 from .services.newbooks import NewBookService
 from .services.search import SearchService
 from .storage import AppPaths, ConfigManager
@@ -37,11 +38,14 @@ class AppContext:
         self.config_manager._settings = self.settings
         self.network = NetworkState()
         self.db = DatabaseManager(self.paths.db_path)
+        self._reset_douban_softblock_cache()
         self.cache = SearchCache(self.paths.search_cache_path,
                                  ttl_seconds=self.settings.search_cache_ttl)
         self.covers = CoverCache(self.paths.covers_dir, user_agent=config.DEFAULT_USER_AGENT)
         self.covers.proxy = self.settings.proxy
         self.covers.configure_limits(self.settings.cover_cache_mb, self.settings.cover_cache_days)
+        self.douban = DoubanService(timeout_provider=lambda: self.settings.network_timeout,
+                                    proxy_provider=lambda: self.settings.proxy)
         self.domain_manager = DomainManager(proxy=self.settings.proxy)
         self.accounts = AccountManager(paths=self.paths, settings=self.settings,
                                        domain_manager=self.domain_manager)
@@ -67,6 +71,18 @@ class AppContext:
 
     def get_settings(self) -> Settings:
         return self.settings
+
+    def _reset_douban_softblock_cache(self) -> None:
+        """旧版把豆瓣“搜索太频繁”误判为没找到；升级后只清一次这些假阴性缓存。"""
+        try:
+            if self.db.get_meta("douban_softblock_reset") == "1":
+                return
+            removed = self.db.clear_douban_missing()
+            self.db.set_meta("douban_softblock_reset", "1")
+            if removed:
+                log.info("已清理 %d 条被豆瓣限流误判的评分缓存，稍后会重新查询", removed)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
+            log.warning("清理豆瓣评分缓存失败：%s", exc)
 
     def update_settings(self, **changes) -> Settings:
         if self._closed:
@@ -171,6 +187,8 @@ class AppContext:
             "quota_refreshed": max((a.record.quota_refreshed_at for a in self.accounts.enabled_accounts()), default="") or "尚未刷新",
             "planned": counts[TaskStatus.PLANNED.value],
             "conditions": sum(counts[s.value] for s in (TaskStatus.WAITING_ACCOUNT, TaskStatus.WAITING_QUOTA, TaskStatus.WAITING_NETWORK)),
+            "speed": sum(max(0.0, float(t.speed or 0.0)) for t in tasks
+                         if t.status == TaskStatus.DOWNLOADING.value),
         }
 
     def backfill_years(self) -> int:
@@ -204,6 +222,26 @@ class AppContext:
 
     def invalidate_today_count(self) -> None:
         self._today_cache = None
+        self.invalidate_library_stats()
+
+    def library_stats(self) -> Dict[str, Any]:
+        """首页统计卡片的数据（语言分布 + 当日新增）。
+
+        这是每秒轮询会读的数据：用数据库版本号做缓存，只有真的写入过才重查。
+        history_stats 是全表 COUNT，5 万行时约 10ms——放在主线程每秒跑一次会拖界面。
+        缓存后：无写入时零查询，有写入时只在下次读取时重算一次。
+        """
+        revision = self.db.revision()
+        cached = getattr(self, "_library_stats_cache", None)
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+        value = dict(self.db.history_stats())
+        value.update(self.db.newbook_refresh_summary())
+        self._library_stats_cache = (revision, value)
+        return value
+
+    def invalidate_library_stats(self) -> None:
+        self._library_stats_cache = None
 
     # —— 生命周期 ——
 
@@ -219,7 +257,6 @@ class AppContext:
         import time
         import uuid
         from .data_tools import create_backup, inspect_backup
-        from .storage import atomic_write_json
         if self.stats()['downloading']:
             raise ValueError('仍有活动下载，请先暂停并等待任务停下')
         backup_dir = os.path.join(self.paths.root, 'backups')
@@ -307,6 +344,10 @@ class AppContext:
             pass
         try:
             self.search.close()
+        except Exception:
+            pass
+        try:
+            self.douban.close()
         except Exception:
             pass
         try:

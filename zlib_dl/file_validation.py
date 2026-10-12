@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import struct
 import time
 import zlib
 import zipfile
+from typing import Optional
 from xml.etree import ElementTree as ET
 from urllib.parse import unquote, urlsplit
 
 from .errors import DownloadCancelledError, DownloadContentError
+from .logs import log
 
 
 def reject_webpage(path: str, filename: str) -> None:
@@ -39,11 +42,94 @@ def validate_download(path: str, filename: str, *, cancel_event=None, checkpoint
             if not re.search(br"%PDF-\d\.\d", head[:1024]):
                 raise DownloadContentError("内容与 PDF 格式不符，未找到 PDF 文件头")
         elif extension == "epub":
-            _validate_epub(path, cancel_event=cancel_event, checkpoint=checkpoint)
+            try:
+                _validate_epub(path, cancel_event=cancel_event, checkpoint=checkpoint)
+            except zipfile.BadZipFile:
+                repaired = repair_zip(path)
+                if repaired is None:
+                    raise
+                log.info("已重建损坏的 EPUB 压缩目录（按本地文件头）：%s", os.path.basename(path))
+                os.replace(repaired, path)
+                _validate_epub(path, cancel_event=cancel_event, checkpoint=checkpoint)
     except DownloadContentError:
         raise
     except (OSError, ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile, ET.ParseError, zlib.error) as exc:
         raise DownloadContentError("书籍内容校验失败：%s" % exc) from exc
+
+
+def _dos_datetime(time_bits: int, date_bits: int):
+    return ((date_bits >> 9) + 1980, (date_bits >> 5) & 0x0F, date_bits & 0x1F,
+            time_bits >> 11, (time_bits >> 5) & 0x3F, (time_bits & 0x1F) * 2)
+
+
+def _local_entries(path: str):
+    """按本地文件头（而非中央目录）顺序列出条目；结构异常时抛 ValueError。
+
+    只用于 rebuild，不解析数据。返回 (name, flags, method, time, date, csize, data_offset)。
+    """
+    size = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        offset = 0
+        while offset + 30 <= size:
+            handle.seek(offset)
+            signature = handle.read(4)
+            if signature != b"PK\x03\x04":
+                if signature[:2] == b"PK":
+                    return   # 到达中央目录/结束记录，扫描完成
+                raise ValueError("未找到下一个本地文件头（偏移 %d）" % offset)
+            version, flags, method, time_bits, date_bits, crc, csize, usize, fnlen, extralen = \
+                struct.unpack("<HHHHHIIIHH", handle.read(26))
+            if flags & 0x08:
+                raise ValueError("条目使用数据描述符，无法安全重建")
+            if method not in (0, 8):
+                raise ValueError("不支持的压缩方式 %d" % method)
+            name_bytes = handle.read(fnlen)
+            handle.seek(extralen, os.SEEK_CUR)
+            data_offset = offset + 30 + fnlen + extralen
+            end = data_offset + csize
+            if end > size:
+                raise ValueError("文件被截断（条目 %s）" % name_bytes[:60])
+            handle.seek(end)
+            following = handle.read(4)
+            if following[:2] != b"PK":
+                raise ValueError("条目长度与实际数据不符（条目 %s）" % name_bytes[:60])
+            yield name_bytes.decode("utf-8" if flags & 0x800 else "cp437", errors="replace"), \
+                flags, method, time_bits, date_bits, crc, csize, usize, data_offset
+            offset = end
+
+
+def repair_zip(path: str) -> Optional[str]:
+    """中央目录损坏但本地文件头完好时，重建标准 ZIP（用于个别网站文件的“少 2 字节目录项”）。
+
+    成功返回修复后的临时文件路径（已通过 EPUB 校验），失败返回 None；不会删除原文件。
+    """
+    target = path + ".repaired"
+    try:
+        with open(path, "rb") as source, zipfile.ZipFile(target, "w", allowZip64=True) as archive:
+            for name, flags, method, time_bits, date_bits, crc, csize, usize, data_offset in _local_entries(path):
+                source.seek(data_offset)
+                raw = source.read(csize)
+                data = zlib.decompress(raw, -15) if method == 8 else raw
+                # 修复前先验证原文件数据：防止把真正损坏的内容重新打包成“校验通过”
+                if usize and len(data) != usize:
+                    raise ValueError("条目解压后大小不符（%s）" % name[:60])
+                if (zlib.crc32(data) & 0xFFFFFFFF) != crc:
+                    raise ValueError("条目 CRC 校验失败（%s）" % name[:60])
+                info = zipfile.ZipInfo(name, _dos_datetime(time_bits, date_bits))
+                info.compress_type = method
+                info.external_attr = 0
+                with archive.open(info, "w") as entry:
+                    entry.write(data)
+        _validate_epub(target)
+        return target
+    except (OSError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
+        log.debug("重建 EPUB 压缩目录失败：%s", exc)
+        try:
+            if os.path.isfile(target):
+                os.remove(target)
+        except OSError:
+            pass
+        return None
 
 
 def _read_metadata(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:

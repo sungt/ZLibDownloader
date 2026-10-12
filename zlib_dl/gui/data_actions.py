@@ -1,10 +1,8 @@
 """由用户主动操作的书目导入、数据导出、备份恢复和诊断预览。"""
 import json
-import os
 import tkinter as tk
 import zipfile
 from tkinter import ttk, filedialog, messagebox
-from .. import config
 from ..data_tools import parse_book_links, export_rows, public_book, create_backup, inspect_backup, diagnostic_summary
 from .widgets import action_button, DataTable
 from .table_tools import CheckSelection

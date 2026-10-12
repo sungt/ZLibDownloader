@@ -15,7 +15,7 @@ from ..cache import SearchCache, search_cache_key
 from ..client import ZLibraryClient
 from ..language import classify_language, matches_filter
 from ..logs import log
-from ..models import AccountStatus, Book, SearchPage, Settings
+from ..models import Book, SearchPage, Settings
 
 
 class SearchService:

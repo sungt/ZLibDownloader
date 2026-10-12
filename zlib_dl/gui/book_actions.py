@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tkinter as tk
-import os
 from tkinter import ttk
 from urllib.parse import urlencode
 
@@ -14,13 +13,25 @@ from .widgets import book_download_status, book_status_title, book_status_tags, 
 
 
 class CoverPreview:
+    # 悬浮多久后显示大图；测试可临时改小以避免依赖真实计时。
+    HOVER_DELAY_MS = 300
+
     def __init__(self, app, table, books):
         self.app, self.tree, self.books = app, table.tree, books
         self.window = self.photo = self.after_id = None
         self.iid = ""
+        self._tree_size = (0, 0)
         self.tree.bind("<Motion>", self.motion, add="+")
-        for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<MouseWheel>", "<Unmap>", "<Configure>"):
+        for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<MouseWheel>", "<Unmap>"):
             self.tree.bind(event, self.hide, add="+")
+        # 只在表格尺寸真正变化时隐藏：布局期间重复到达的同尺寸 <Configure> 不应误关预览。
+        self.tree.bind("<Configure>", self._on_configure, add="+")
+
+    def _on_configure(self, event):
+        size = (int(event.width), int(event.height))
+        if size != self._tree_size:
+            self._tree_size = size
+            self.hide()
 
     def hide(self, event=None):
         if self.after_id:
@@ -41,7 +52,7 @@ class CoverPreview:
             return
         self.hide()
         self.iid = iid
-        self.after_id = self.tree.after(300, lambda: self.show(iid, event.x_root, event.y_root))
+        self.after_id = self.tree.after(self.HOVER_DELAY_MS, lambda: self.show(iid, event.x_root, event.y_root))
 
     def show(self, iid, x, y):
         self.after_id = None
@@ -101,7 +112,9 @@ class BookActionsMixin:
             (self.newbooks_table, lambda: self._newbooks_books, "newbooks"),
             (self.home_new_table, lambda: self._home_new_books, "newbooks"),
             (self.home_recent_table,
-             lambda: {"hr-%d" % e.id: self._book_from_record(e) for e in self.ctx.db.history(limit=1000)}, "history"),
+             # 用渲染时缓存的记录，避免悬浮/右键时在界面线程查 1000 条历史。
+             lambda: {iid: self._book_from_record(e)
+                      for iid, e in getattr(self, "_home_recent_entries", {}).items()}, "history"),
             (self.history_table,
              lambda: {iid: self._book_from_record(e) for iid, e in self._history_entries.items()}, "history"),
             (self.queue_table,
@@ -146,7 +159,6 @@ class BookActionsMixin:
         return ''
 
     def reveal_downloaded_book(self, book, *, table=None, iid=''):
-        from tkinter import messagebox
         path = self._book_saved_path(table, iid, book)
         if not path:
             self.toast('这本书没有可用的本地下载记录。', 'warning')
@@ -247,6 +259,19 @@ class BookActionsMixin:
         self.root.clipboard_append("\n".join(book.title for book in books))
 
     def _refresh_book_download_markers(self):
+        """合并短时间内的多次刷新请求：批量入队/完成时不再为每个任务各起一次全表查询。"""
+        if getattr(self, "_closing", False):
+            return
+        self._schedule_douban_ratings()
+        if getattr(self, "_marker_after", None) is not None:
+            return
+        try:
+            self._marker_after = self.root.after(120, self._run_marker_refresh)
+        except tk.TclError:
+            self._marker_after = None
+
+    def _run_marker_refresh(self):
+        self._marker_after = None
         self._marker_request_id = getattr(self, "_marker_request_id", 0) + 1
         request_id = self._marker_request_id
         rows = []
@@ -279,7 +304,7 @@ class BookActionsMixin:
         self.run_async(work, on_done=done, name="刷新文件状态", silent_error=True)
 
     def _relink_downloaded_book(self, book):
-        from tkinter import filedialog, messagebox
+        from tkinter import filedialog
         import os
         from ..file_validation import validate_download
 

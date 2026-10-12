@@ -203,6 +203,18 @@ class Round4GuiTest(unittest.TestCase):
         self._pump(0.05)
         self.assertFalse(self.app.statusbar.badge.winfo_ismapped())
 
+    def test_status_line_shows_download_speed_and_opens_queue(self):
+        self.root.deiconify()
+        stats = dict(self.ctx.stats(), speed=250.76 * 1024, network_ok=True, network_text="最近请求成功",
+                     domain="https://zlib.bz/")
+        self.app.statusbar.update(stats)
+        self.assertEqual(self.app.statusbar.short["speed"].get(), "速度 250.76 KB/s")
+        self.assertEqual(self.app.status_vars["speed"].get(), "下载速度：250.76 KB/s")
+        self.app.statusbar.speed_label.event_generate("<Button-1>")
+        self.assertEqual(self.app.current_page, "queue")
+        self.app.statusbar.update(dict(stats, speed=0.0))
+        self.assertEqual(self.app.statusbar.short["speed"].get(), "速度 0 B/s")
+
     def test_selection_hint_uses_toast_not_dialog(self):
         with mock.patch("tkinter.messagebox.showinfo") as dialog:
             self.app.show_page("queue")

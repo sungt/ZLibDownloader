@@ -1,11 +1,9 @@
 """可折叠搜索条件、跨页书单、命名搜索和导入导出入口。"""
-import json
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 from .. import config
-from ..models import Book
-from ..netutil import human_size
-from .widgets import action_button, DataTable, book_iid, book_row, BOOK_COLUMNS
+from ..models import normalize_year
+from .widgets import action_button, DataTable, book_iid, book_row, BOOK_COLUMNS, YEAR_FILTER_LABELS, year_filter_state
 
 
 class SearchToolsMixin:
@@ -26,8 +24,14 @@ class SearchToolsMixin:
             entry.grid(row=row, column=col * 2 + 1, sticky='ew', padx=3, pady=3)
             entry.bind('<Return>', lambda e: self.do_search(1))
             self.search_advanced_frame.columnconfigure(col * 2 + 1, weight=1)
-        ttk.Label(self.search_advanced_frame, text='书名 / 作者 / ISBN 合并为服务器关键词；大小仅筛选本页。年份和格式发送到服务器。',
-                  style="Muted.TLabel").grid(row=2, column=0, columnspan=8, sticky='w', pady=(5, 0))
+        self.search_year_filter = tk.StringVar(master=self.root, value='全部')
+        ttk.Label(self.search_advanced_frame, text='年份筛选：').grid(row=2, column=0, sticky='w', padx=3, pady=(5, 0))
+        year_combo = ttk.Combobox(self.search_advanced_frame, textvariable=self.search_year_filter,
+                                  values=list(YEAR_FILTER_LABELS), width=10, state='readonly')
+        year_combo.grid(row=2, column=1, sticky='ew', padx=3, pady=(5, 0))
+        year_combo.bind('<<ComboboxSelected>>', lambda e: self._toggle_search_year_filter())
+        ttk.Label(self.search_advanced_frame, text='书名 / 作者 / ISBN 合并为服务器关键词；大小仅筛选本页；只看无年份时不发送年份范围。',
+                  style="Muted.TLabel").grid(row=2, column=2, columnspan=6, sticky='w', pady=(5, 0))
 
     def toggle_advanced_search(self):
         frame = self.search_advanced_frame
@@ -38,8 +42,12 @@ class SearchToolsMixin:
 
     def search_conditions(self):
         values = {k: v.get().strip() for k, v in self._search_advanced.items()}
+        no_year = year_filter_state(self.search_year_filter.get()) == 'none'
         options = {}
         for key in ('year_from', 'year_to'):
+            if no_year:
+                options[key] = 0   # 只看无年份：年份范围对服务端不再有意义
+                continue
             options[key] = int(values[key]) if values[key] else 0
             if options[key] and not 1 <= options[key] <= 9999:
                 raise ValueError('出版年份必须在 1 到 9999 之间')
@@ -56,7 +64,13 @@ class SearchToolsMixin:
 
     def filter_page_size(self, books, bounds):
         low, high = bounds
-        return [b for b in books if (not low or b.filesize >= low) and (not high or (b.filesize > 0 and b.filesize <= high))]
+        result = [b for b in books if (not low or b.filesize >= low) and (not high or (b.filesize > 0 and b.filesize <= high))]
+        state = year_filter_state(self.search_year_filter.get())
+        if state == 'none':
+            result = [b for b in result if not normalize_year(b.year)]
+        elif state == 'has':
+            result = [b for b in result if normalize_year(b.year)]
+        return result
 
     def jump_search_page(self):
         try:
@@ -119,6 +133,7 @@ class SearchToolsMixin:
             iid = book_iid('basket', book)
             mapping[iid] = book
             table.add(book_row(book), iid=iid)
+        self.douban_loader.register(table, lambda: mapping)
         def selected():
             return [mapping[iid] for iid in table.selected()]
         def remove():

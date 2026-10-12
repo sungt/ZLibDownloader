@@ -1,7 +1,6 @@
 """第三批：并发额度、队列状态、迁移恢复、分页及真实 Tk 交互。只使用临时数据。"""
 import csv
 import json
-import logging
 import os
 import queue
 import sqlite3
@@ -21,7 +20,6 @@ from tests.zlib.test_queue import ManagerTestCase, BOOK, wait_for
 from tests.zlib import test_gui_smoke as gui_fixture
 from tests.zlib import test_buttons as button_fixture
 from tests.zlib.fake_http import FakeSession, json_response
-from zlib_dl import config
 from zlib_dl.cache import CoverCache, SearchCache
 from zlib_dl.client import ZLibraryClient
 from zlib_dl.context import AppContext
@@ -30,9 +28,8 @@ from zlib_dl.db import DatabaseManager, SCHEMA_VERSION
 from zlib_dl.errors import DownloadCancelledError
 from zlib_dl.instance import InstanceLock
 from zlib_dl.logs import log, QueueLogHandler
-from zlib_dl.models import AccountStatus, Book, BookFormat, DownloadTask, SearchPage, Settings, TaskStatus
+from zlib_dl.models import Book, BookFormat, DownloadTask, SearchPage, Settings, TaskStatus
 from zlib_dl.network import NetworkState
-from zlib_dl.services.download import DownloadQueue
 from zlib_dl.services.newbooks import NewBookService
 from zlib_dl.services.search import SearchService
 from zlib_dl.storage import AppPaths

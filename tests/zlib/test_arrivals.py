@@ -132,13 +132,17 @@ class ArrivalServiceTest(unittest.TestCase):
         with clock(1000.0):
             first = self.service.fetch_today(force=True, year_from=2025, year_to=2026)
         self.assertEqual(ids(first.books), [100, 99, 98, 96])
+        self.assertEqual(first.new_count, 0, "第一次刷新不能把既有书目当作新书提示")
         self.respond([101, 100, 99, 98, 97, 96])
         with clock(2000.0):
             second = self.service.fetch_today(force=True, year_from=2025, year_to=2026)
         self.assertEqual(ids(second.books)[:2], [101, 97])
+        self.assertEqual(second.new_count, 2, "只有能确认此前尚未出现的书才算新书")
+        self.assertEqual(second.new_titles, ["书101", "书97"])
         cached = self.service.fetch_today(year_from=2025, year_to=2026)
         self.assertTrue(cached.from_cache)
         self.assertEqual(ids(cached.books), ids(second.books))
+        self.assertEqual(cached.new_count, 0, "缓存结果不重复提示新书")
         self.assertEqual(self.service.arrival("97"), (2000.0, 1000.0))
 
     def test_existing_cache_is_replayed_on_first_use(self):
@@ -176,7 +180,8 @@ class ArrivalGuiTest(unittest.TestCase):
             self.app._render_newbooks(SearchPage(books=books, page=1, total_pages=1, total_items=3))
         tree = self.app.newbooks_table.tree
         rows = tree.get_children()
-        self.assertRegex(tree.set(rows[0], "first_seen"), r"^\d\d-\d\d \d\d:\d\d$")
+        self.assertRegex(tree.set(rows[0], "first_seen"),
+                         r"^(今天|昨天) \d\d:\d\d$|^\d\d-\d\d \d\d:\d\d$|^\d{4}-\d\d-\d\d$")
         self.assertEqual(tree.set(rows[2], "first_seen"), "较早")
 
     def test_saved_old_layout_gets_first_seen_once(self):
@@ -189,6 +194,29 @@ class ArrivalGuiTest(unittest.TestCase):
         table.configure_layout(["title", "author", "year", "language", "extension", "size", "first_seen", "status"], saved=old)
         visible = list(table.tree.cget("displaycolumns"))
         self.assertEqual(visible[visible.index("size") + 1], "first_seen")
+
+
+class FirstSeenTextTest(unittest.TestCase):
+    def test_relative_and_absolute_formats(self):
+        import datetime as real_datetime
+        from zlib_dl.gui import newbooks_view
+
+        now = real_datetime.datetime(2026, 10, 9, 12, 0)
+        fake_date = mock.Mock()
+        fake_date.today.return_value = now.date()
+        fake_datetime = mock.Mock()
+        fake_datetime.fromtimestamp.side_effect = real_datetime.datetime.fromtimestamp
+        with mock.patch.object(newbooks_view, "date", fake_date), \
+             mock.patch.object(newbooks_view, "datetime", fake_datetime):
+            stamp = lambda dt: (dt.timestamp(), dt.timestamp())
+            self.assertEqual(newbooks_view._first_seen_text(stamp(now)), "今天 12:00")
+            self.assertEqual(newbooks_view._first_seen_text(stamp(now - real_datetime.timedelta(days=1))), "昨天 12:00")
+            self.assertEqual(newbooks_view._first_seen_text(stamp(now - real_datetime.timedelta(days=3))),
+                             (now - real_datetime.timedelta(days=3)).strftime("%m-%d %H:%M"))
+            self.assertEqual(newbooks_view._first_seen_text(stamp(real_datetime.datetime(2025, 12, 31, 9, 30))),
+                             "2025-12-31")
+        self.assertEqual(newbooks_view._first_seen_text((12345.0, 0.0)), "较早")
+        self.assertEqual(newbooks_view._first_seen_text(None), "")
 
 
 if __name__ == "__main__":

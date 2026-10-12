@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import io
 import re
 import threading
 import unittest

@@ -2,6 +2,16 @@
 rem Python 3.14.5 x64; isolated ZLibrary build directories
 setlocal
 cd /d "%~dp0"
+rem A running ZLibraryDownloader.exe locks _internal files and breaks PyInstaller COLLECT.
+%SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq ZLibraryDownloader.exe" 2>nul | %SystemRoot%\System32\find.exe /I "ZLibraryDownloader.exe" >nul
+if not errorlevel 1 (
+    echo.
+    echo [ERROR] ZLibraryDownloader.exe is still running. Close it, then build again.
+    echo Reason: rebuilding zlib-dist\ZLibraryDownloader needs to delete _internal files
+    echo that the running app keeps locked, which causes WinError 5 access-denied.
+    pause
+    exit /b 1
+)
 echo [1/3] Installing locked dependencies...
 python -m pip install -r requirements-zlib-build.txt || goto :error
 echo [2/3] Running ZLibrary regression tests...

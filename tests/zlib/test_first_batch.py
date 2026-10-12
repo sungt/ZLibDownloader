@@ -1,6 +1,7 @@
 """第一批审查项回归：异常文件、乱序响应、并发去重和实际可见列。"""
 import io
 import os
+import struct
 from pathlib import Path
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from tests.zlib import test_queue as queue_fixture
 from zlib_dl import config
 from zlib_dl.client import ZLibraryClient
 from zlib_dl.errors import DownloadContentError
-from zlib_dl.models import Book, DownloadTask, SearchPage, TaskStatus
+from zlib_dl.models import Book, SearchPage, TaskStatus
 from zlib_dl.services.search import SearchService
 from zlib_dl.gui.widgets import DataTable, book_download_status, BOOK_COLUMNS
 
@@ -48,7 +49,7 @@ class ContentAndIsolationTest(unittest.TestCase):
         self.assertFalse(list((Path(self.tmp) / ".zlib-parts").glob("*.part")))
 
     def test_epub_requires_real_container_and_package(self):
-        cases = [b"not a zip", EPUB_BYTES[:-30]]
+        cases = [b"not a zip", EPUB_BYTES[:150]]
         for files in ({"mimetype": "text/plain"},
                       {"mimetype": "application/epub+zip", "META-INF/container.xml": "<container/>"},
                       {"mimetype": "application/epub+zip", "META-INF/container.xml": '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="missing.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'}):
@@ -87,6 +88,48 @@ class ContentAndIsolationTest(unittest.TestCase):
         damaged[data_offset + 10] ^= 1
         with self.assertRaises(DownloadContentError):
             self.download(bytes(damaged))
+        self.assertFalse((Path(self.tmp) / "book.epub").exists())
+
+    @staticmethod
+    def _short_central_directory(data):
+        """模拟网站偶发的坏 EPUB：每个中央目录项少 2 字节（本地文件头完好）。"""
+        eocd = data.rfind(b"PK\x05\x06")
+        cd_size, cd_off = struct.unpack_from("<II", data, eocd + 12)
+        out = bytearray(data[:cd_off])
+        pos, count = cd_off, 0
+        while pos < cd_off + cd_size:
+            assert data[pos:pos + 4] == b"PK\x01\x02"
+            fnlen, extralen, commlen = struct.unpack_from("<HHH", data, pos + 28)
+            length = 46 + fnlen + extralen + commlen
+            entry = bytearray(data[pos:pos + length])
+            del entry[38:40]
+            out += entry
+            pos += length
+            count += 1
+        tail = bytearray(data[pos:])
+        struct.pack_into("<I", tail, 12, cd_size - 2 * count)
+        out += tail
+        return bytes(out)
+
+    def test_epub_with_short_central_directory_is_rebuilt_from_local_headers(self):
+        broken = self._short_central_directory(EPUB_BYTES)
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile.ZipFile(io.BytesIO(broken))
+        saved = Path(self.download(broken).path)
+        with zipfile.ZipFile(saved) as archive:
+            self.assertEqual(archive.read("mimetype"), b"application/epub+zip")
+            self.assertIn("测试书", archive.read("EPUB/content.opf").decode("utf-8"))
+            self.assertIn("受控下载测试", archive.read("EPUB/chapter.xhtml").decode("utf-8"))
+        self.assertFalse(list(Path(self.tmp).glob("*.repaired")))
+
+    def test_repair_does_not_mask_real_corruption(self):
+        broken = bytearray(self._short_central_directory(EPUB_BYTES))
+        with zipfile.ZipFile(io.BytesIO(EPUB_BYTES)) as archive:
+            entry = archive.getinfo("EPUB/chapter.xhtml")
+            data_offset = entry.header_offset + 30 + len(entry.filename.encode("utf-8")) + len(entry.extra)
+        broken[data_offset + 10] ^= 1   # 同时破坏正文数据：重建必须因 CRC 失败而放弃
+        with self.assertRaises(DownloadContentError):
+            self.download(bytes(broken))
         self.assertFalse((Path(self.tmp) / "book.epub").exists())
 
     def test_416_does_not_complete_an_html_partial(self):
@@ -342,6 +385,20 @@ class FirstBatchGuiTest(unittest.TestCase):
         self.assertNotIn("book_id", table.tree.cget("displaycolumns"))
         self.assertIn("status", table.tree.cget("displaycolumns"))
         restored.frame.destroy()
+
+
+class ContentErrorProgressTest(queue_fixture.ManagerTestCase):
+    """内容校验失败时 .part 被删除：进度不能停在 100%，否则看起来像“已完成却没保存”。"""
+
+    def test_content_error_resets_progress(self):
+        book = Book(id="1", hash="a", title="给我40岁的女儿", author="甲", extension="epub", filesize=1000)
+        task, _ = self.manager.add_book(book, check_duplicate=False)
+        self.manager.queue.update(task.id, status=TaskStatus.DOWNLOADING.value, downloaded=1000, total=1000)
+        self.manager._handle_task_error(self.manager.queue.get(task.id), self.account_a,
+                                        DownloadContentError("书籍内容校验失败：Bad magic number for central directory"))
+        updated = self.manager.queue.get(task.id)
+        self.assertEqual(updated.status, TaskStatus.FAILED.value)
+        self.assertEqual(updated.downloaded, 0)
 
 
 if __name__ == "__main__":

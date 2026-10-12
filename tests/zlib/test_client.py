@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import re
 import unittest
-
-from requests.structures import CaseInsensitiveDict
+from unittest import mock
 
 from tests.zlib.fake_http import FakeResponse, FakeSession, html_response, json_response
 from zlib_dl import errors
-from zlib_dl.challenge import solve_challenge
 from zlib_dl.client import ZLibraryClient
 from zlib_dl.errors import (
     AuthError,
@@ -20,7 +18,6 @@ from zlib_dl.errors import (
     ParseError,
     SessionExpiredError,
 )
-from zlib_dl.models import Book
 
 DOMAIN = "https://zlib.bz"
 
@@ -213,6 +210,34 @@ class ResponseSemanticsTest(unittest.TestCase):
             self.client.search("dune")
         self.assertTrue(ctx.exception.retryable)
         self.assertEqual(errors.classify(ctx.exception), "network")
+
+    def test_retryable_503_is_retried_then_succeeds(self):
+        self.session.add("POST", "/eapi/book/search", [
+            FakeResponse(503, b"busy"),
+            json_response({"success": 1, "books": [], "pagination": {"current": 1, "total_pages": 0}}),
+        ])
+        with mock.patch("zlib_dl.client._api_retry_sleep") as sleep:
+            page = self.client.search("dune")
+        self.assertEqual(len(self.session.calls), 2, "第一次 503 后应自动重试")
+        sleep.assert_called_once()
+        self.assertEqual(page.page, 1)
+
+    def test_non_retryable_500_is_not_retried(self):
+        self.session.add("POST", "/eapi/book/search", FakeResponse(500, b"oops"))
+        with mock.patch("zlib_dl.client._api_retry_sleep") as sleep:
+            with self.assertRaises(HTTPStatusError):
+                self.client.search("dune")
+        self.assertEqual(len(self.session.calls), 1)
+        sleep.assert_not_called()
+
+    def test_login_failure_is_not_retried(self):
+        client, session = make_client()
+        session.add("POST", "/eapi/user/login", FakeResponse(503, b"busy"))
+        with mock.patch("zlib_dl.client._api_retry_sleep") as sleep:
+            with self.assertRaises(HTTPStatusError):
+                client.login("a@b.c", "secret")
+        self.assertEqual(len(session.calls), 1, "登录不应自动重试")
+        sleep.assert_not_called()
 
 
 class BookAndFormatTest(unittest.TestCase):

@@ -17,23 +17,19 @@ import requests
 from tests.zlib.book_fixtures import EPUB_BYTES
 from tests.zlib.fake_http import FakeResponse, FakeSession, html_response, json_response
 from tests.zlib.test_accounts import StubDomains
-from tests.zlib.test_queue import BOOK, CDN, LOGIN_OK, DownloadBackend, ManagerTestCase, wait_for
+from tests.zlib.test_queue import BOOK, CDN, DownloadBackend, ManagerTestCase
 from zlib_dl import errors
-from zlib_dl.accounts import AccountManager
 from zlib_dl.challenge import is_challenge_page
 from zlib_dl.client import ZLibraryClient
-from zlib_dl.db import DatabaseManager
 from zlib_dl.errors import (
     BotProtectionError,
     ChallengeError,
-    DownloadIncompleteError,
     NetworkError,
     ParseError,
     RedirectLoopError,
     SessionExpiredError,
 )
 from zlib_dl.models import AccountStatus, Book, Settings, TaskStatus
-from zlib_dl.netutil import sanitize_filename
 from zlib_dl.services.download import DownloadManager
 
 DOMAIN = "https://zlib.bz"

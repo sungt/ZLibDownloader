@@ -134,20 +134,39 @@ class CoverCache:
         self.max_bytes = 100 * 1024 * 1024
         self.max_age = 30 * 86400
         self.proxy = ''
+        self._last_trim = 0.0
+
+    # 未完成下载的 .part 最长保留时间；封面下载失败后不应永久占位。
+    PART_TTL = 3600.0
+    # 两次全目录清理之间的最小间隔：避免每下载一张封面就扫描整个缓存目录。
+    TRIM_INTERVAL = 120.0
 
     def configure_limits(self, megabytes, days):
         self.max_bytes = max(20, int(megabytes)) * 1024 * 1024
         self.max_age = max(1, int(days)) * 86400
         self.trim()
 
+    def _trim_if_due(self):
+        """按间隔限制全目录清理频率；容量/过期仍会由定期 trim 处理。"""
+        now = time.time()
+        if now - self._last_trim < self.TRIM_INTERVAL:
+            return
+        self._last_trim = now
+        self.trim()
+
     def trim(self):
         files, now = [], time.time()
+        self._last_trim = now
         for name in os.listdir(self.directory):
             path = os.path.join(self.directory, name)
-            if not os.path.isfile(path) or name.endswith('.part'):
+            if not os.path.isfile(path):
                 continue
             try:
                 stat = os.stat(path)
+                if name.endswith('.part'):
+                    if now - stat.st_mtime > self.PART_TTL:
+                        os.remove(path)
+                    continue
                 if now - stat.st_mtime > self.max_age:
                     os.remove(path)
                 else:
@@ -203,7 +222,7 @@ class CoverCache:
             return None
         if self._download(url, path):
             self._memory[url] = path
-            self.trim()
+            self._trim_if_due()
             return path
         with self._guard:
             self._failed[url] = time.time()
@@ -213,21 +232,22 @@ class CoverCache:
     def _download(self, url: str, path: str) -> bool:
         session = self._session or requests
         headers = {"User-Agent": self.user_agent} if self.user_agent else None
+        tmp = path + ".part"
+        response = None
         try:
-            kwargs = dict(headers=headers, timeout=(5, 20), stream=True)
-            if self.proxy:
-                kwargs['proxies'] = {'http': self.proxy, 'https': self.proxy}
-            response = session.get(url, **kwargs)
-        except requests.RequestException as exc:
-            log.debug("封面下载失败（%s）：%s", url, exc)
-            return False
-        try:
+            try:
+                kwargs = dict(headers=headers, timeout=(5, 20), stream=True)
+                if self.proxy:
+                    kwargs['proxies'] = {'http': self.proxy, 'https': self.proxy}
+                response = session.get(url, **kwargs)
+            except requests.RequestException as exc:
+                log.debug("封面下载失败（%s）：%s", url, exc)
+                return False
             if response.status_code != 200:
                 return False
             content_type = (response.headers.get("Content-Type") or "").lower()
             if content_type and not content_type.startswith("image/"):
                 return False
-            tmp = path + ".part"
             total = 0
             with open(tmp, "wb") as handle:
                 for chunk in response.iter_content(16 * 1024):
@@ -235,12 +255,9 @@ class CoverCache:
                         continue
                     total += len(chunk)
                     if total > 8 * 1024 * 1024:  # 封面不可能这么大
-                        handle.close()
-                        os.remove(tmp)
                         return False
                     handle.write(chunk)
             if total < 64:
-                os.remove(tmp)
                 return False
             os.replace(tmp, path)
             return True
@@ -248,7 +265,14 @@ class CoverCache:
             log.debug("封面保存失败（%s）：%s", url, exc)
             return False
         finally:
-            response.close()
+            if response is not None:
+                response.close()
+            # 成功时 os.replace 已移走临时文件；失败路径一律清理，不留 .part 垃圾。
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     def clear(self) -> int:
         removed = 0

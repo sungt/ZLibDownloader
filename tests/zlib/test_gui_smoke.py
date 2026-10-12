@@ -9,7 +9,6 @@ import time
 import unittest
 from unittest import mock
 
-from tests.zlib.test_services import FakeAccount
 from zlib_dl.context import AppContext
 from zlib_dl.gui.accounts_view import parse_cookie_input
 from zlib_dl.models import Settings, SearchPage
@@ -36,6 +35,10 @@ class GuiSmokeTest(unittest.TestCase):
         self.ctx = AppContext(paths=self.paths, settings=settings, enable_logging=False)
         # 新书现已支持匿名浏览；GUI 测试在创建窗口前阻断真实请求。
         self.enterContext(mock.patch.object(self.ctx.newbooks, "fetch_today", return_value=SearchPage()))
+        # 托盘用假后端：测试不在真实托盘留下图标或气泡
+        from zlib_dl.gui import app as gui_app
+        from tests.zlib.fake_tray import FakeTray
+        self.enterContext(mock.patch.object(gui_app, "TrayIcon", FakeTray))
         self.root = tk.Tk()
         self.root.withdraw()
         from zlib_dl.gui.app import ZLibraryApp
@@ -44,6 +47,7 @@ class GuiSmokeTest(unittest.TestCase):
 
     def tearDown(self):
         try:
+            self.app._force_exit = True   # 关闭按钮默认收进托盘，测试结束必须真正退出
             self.app._on_close()
         except Exception:
             pass
@@ -72,6 +76,29 @@ class GuiSmokeTest(unittest.TestCase):
             if len(table.tree.get_children()) == count:
                 return
         self.assertEqual(len(table.tree.get_children()), count)
+
+    def _wait_until(self, predicate, timeout: float = 5.0) -> bool:
+        """轮询等待条件成立（异步刷新后不要用固定 sleep，机器忙时会偶发失败）。"""
+        end = time.time() + timeout
+        while time.time() < end:
+            self.root.update()
+            time.sleep(0.02)
+            try:
+                if predicate():
+                    return True
+            except Exception:  # noqa: BLE001 - 控件尚未就绪时继续等待
+                continue
+        return False
+
+    def _wait_history(self, count: int = None, timeout: float = 5.0) -> None:
+        """等待下载历史异步加载完成（refresh_history 把查库放到后台线程）。"""
+        table = self.app.history_table
+        if count is None:
+            # 先等出现任意行或确认请求已结束
+            self._wait_until(lambda: table.tree.get_children() or not self.app._history_request)
+            return
+        if not self._wait_until(lambda: len(table.tree.get_children()) == count, timeout):
+            self.assertEqual(len(table.tree.get_children()), count)
 
     def test_all_pages_can_show(self):
         for page in ("home", "search", "newbooks", "queue", "history", "accounts", "settings", "logs"):

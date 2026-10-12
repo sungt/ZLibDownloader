@@ -21,7 +21,6 @@ class DownloadControlsMixin:
             task = self.queue.get(task_id)
             if task and task.status in (TaskStatus.PLANNED.value, TaskStatus.PAUSED.value, *CONDITION_STATUSES):
                 self._tried_accounts.pop(task_id, None)
-                self._switches.pop(task_id, None)
                 if task_id in self._pause_events:
                     self._pause_events[task_id].clear()
                 self.queue.update(task_id, status=TaskStatus.WAITING.value, pause_reason="", error="", retry_at=0.0)
@@ -95,8 +94,12 @@ class DownloadControlsMixin:
         speed = sum(max(0.0, t.speed) for t in active)
         blocked = any(t.status not in (TaskStatus.WAITING.value, TaskStatus.DOWNLOADING.value) for t in unfinished)
         eta_reason = '已完成' if not unfinished else ('等待开始 / 恢复' if blocked else '未知')
-        return {"total": len(tasks), "active": len(active), "completed": sum(t.status in
-            (TaskStatus.COMPLETED.value, TaskStatus.RECORD_PENDING.value) for t in tasks),
+        # “已完成”只算真正完成的；“记录待修复”的文件已落盘但历史还没写入，单独列出，
+        # 否则用户看到“已完成 1”却在历史里找不到记录。
+        completed = sum(t.status == TaskStatus.COMPLETED.value for t in tasks)
+        record_pending = sum(t.status == TaskStatus.RECORD_PENDING.value for t in tasks)
+        return {"total": len(tasks), "active": len(active), "completed": completed,
+            "record_pending": record_pending,
             "remaining": remaining, "unknown": unknown, "speed": speed,
             "eta": remaining / speed if speed > 0 and not unknown and unfinished and not blocked else None,
             "eta_reason": eta_reason}

@@ -87,6 +87,7 @@ class YearGuiTest(unittest.TestCase):
     setUp = gui_fixture.GuiSmokeTest.setUp
     tearDown = gui_fixture.GuiSmokeTest.tearDown
     _pump = gui_fixture.GuiSmokeTest._pump
+    _wait_until = gui_fixture.GuiSmokeTest._wait_until
 
     def visible(self, table):
         columns = table.tree.cget("displaycolumns")
@@ -110,7 +111,8 @@ class YearGuiTest(unittest.TestCase):
         self.assertEqual(self.app.queue_table.tree.set("task-" + task.id, "year"), "2016")
         self.ctx.db.record_download(book_id="9", book_hash="z", extension="epub", title="书", author="甲", year="2016")
         self.app.refresh_history()
-        self._pump(0.2)
+        self.assertTrue(self._wait_until(lambda: self.app.history_table.tree.get_children()),
+                        "历史列表应异步加载出结果")
         row = next(iter(self.app.history_table.tree.get_children()))
         self.assertEqual(self.app.history_table.tree.set(row, "year"), "2016")
         self.app.refresh_library()
@@ -168,6 +170,51 @@ class YearGuiTest(unittest.TestCase):
         if self.ctx.cache is not None:
             self.assertEqual(db.find_download("2", "b", "pdf")["year"], "2019")
 
+
+@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 tkinter 与图形显示环境")
+class TableFitsMinimumWindowTest(unittest.TestCase):
+    """最小窗口下每个列表的默认可见列都要装得下：需要横向滚动就意味着右侧列看不到。"""
+
+    setUp = gui_fixture.GuiSmokeTest.setUp
+    tearDown = gui_fixture.GuiSmokeTest.tearDown
+    _pump = gui_fixture.GuiSmokeTest._pump
+
+    def visible_width(self, table):
+        tree = table.tree
+        columns = tree.cget("displaycolumns")
+        if columns in (("#all",), "#all") or not columns:
+            columns = tree["columns"]
+        used = sum(tree.column(key, "width") for key in columns)
+        if "tree" in [str(part) for part in tree.cget("show")]:
+            used += tree.column("#0", "width")
+        return used
+
+    def test_default_columns_fit_without_horizontal_scroll(self):
+        self.root.geometry("1024x640")
+        self.root.deiconify()
+        for page, name in (("search", "search_table"), ("newbooks", "newbooks_table"), ("queue", "queue_table"),
+                           ("history", "history_table"), ("library", "library_table"), ("accounts", "accounts_table")):
+            with self.subTest(table=name):
+                self.app.show_page(page)
+                self._pump(0.4)
+                table = getattr(self.app, name)
+                tree = table.tree
+                available = tree.winfo_width()
+                self.assertGreater(available, 100, "表格应已完成布局")
+                self.assertLessEqual(self.visible_width(table), available + 2,
+                                     "%s 默认列宽合计超出可视宽度，会出现横向滚动" % name)
+
+    def test_accounts_hides_email_and_error_by_default_but_keeps_them_available(self):
+        """邮箱与最近错误默认隐藏（右键“显示列”可打开），不再占着一屏宽度。"""
+        self.app.show_page("accounts")
+        self._pump(0.3)
+        table = self.app.accounts_table
+        visible = list(table.tree.cget("displaycolumns"))
+        self.assertNotIn("email", visible)
+        self.assertNotIn("last_error", visible)
+        self.assertIn("last_used", visible, "常用列要保留")
+        table._toggle_column("email")
+        self.assertIn("email", list(table.tree.cget("displaycolumns")), "仍可手动打开")
 
 if __name__ == "__main__":
     unittest.main()

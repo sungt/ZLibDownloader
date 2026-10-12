@@ -12,6 +12,7 @@ from zlib_dl.models import Book, SearchPage, TaskStatus
 @unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk")
 class ButtonAuditTest(unittest.TestCase):
     _pump = gui_fixture.GuiSmokeTest._pump
+    _wait_until = gui_fixture.GuiSmokeTest._wait_until
 
     def setUp(self):
         # 模拟宿主已存在另一个 Tk 根窗口，控件仍必须读写本应用的变量。
@@ -296,6 +297,8 @@ class ButtonAuditTest(unittest.TestCase):
         self.ctx.db.record_download(book_id=book.id, book_hash=book.hash, extension="epub",
                                     title=book.title, author=book.author, file_path=target)
         self.app.refresh_history()
+        self.assertTrue(self._wait_until(lambda: self.app.history_table.tree.get_children()),
+                        "历史列表应异步加载出结果")
         self.app.history_table.tree.selection_set(self.app.history_table.tree.get_children()[0])
         self.click("history", "打开文件")
         self.shell.assert_called_with(target)
@@ -424,6 +427,8 @@ class ButtonAuditTest(unittest.TestCase):
         self.assertEqual(len(dialogs), 1)
         dialog = dialogs[0]
         buttons = {b.cget("text"): b for b in self.buttons(dialog)}
+        buttons["复制书名"].invoke()
+        self.clipboard.assert_called_with("详情书")
         buttons["打开网页"].invoke()
         self.browser.assert_called_once()
         buttons["下载此版本"].invoke()
@@ -535,6 +540,7 @@ class ButtonAuditTest(unittest.TestCase):
             return "late result"
         self.app.run_async(work, on_done=callback, name="延迟回调测试")
         self.assertTrue(started.wait(1))
+        self.app._force_exit = True   # 默认为收进托盘，这里测明确退出
         self.app._on_close()
         finish.set()
         self.assertTrue(finished.wait(1))

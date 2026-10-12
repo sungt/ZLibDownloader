@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import tempfile
@@ -13,11 +12,11 @@ import unittest
 
 from tests.zlib.book_fixtures import EPUB_BYTES
 from tests.zlib.fake_http import FakeResponse, FakeSession, json_response
-from tests.zlib.test_accounts import Backend, StubDomains
+from tests.zlib.test_accounts import StubDomains
 from zlib_dl.accounts import AccountManager
 from zlib_dl.client import ZLibraryClient
 from zlib_dl.db import DatabaseManager
-from zlib_dl.errors import DownloadCancelledError, EAPIError, NetworkError
+from zlib_dl.errors import EAPIError, NetworkError
 from zlib_dl.models import AccountStatus, Book, DownloadTask, Settings, TaskStatus
 from zlib_dl.services.download import DownloadManager, DownloadQueue
 from zlib_dl.storage import AppPaths
@@ -98,7 +97,7 @@ class QueueStateTest(unittest.TestCase):
     def test_add_update_remove_and_events(self):
         events = []
         queue = DownloadQueue(event_sink=lambda kind, payload: events.append(kind))
-        task = queue.add(DownloadTask(id="t1", title="书"))
+        queue.add(DownloadTask(id="t1", title="书"))
         self.assertEqual(queue.get("t1").title, "书")
         queue.update("t1", status=TaskStatus.DOWNLOADING.value)
         self.assertEqual([e for e in events], ["task_added", "task_updated"])
@@ -230,6 +229,8 @@ class DownloadFlowTest(ManagerTestCase):
         self.manager.start()
         finished = self._wait_status(task.id, TaskStatus.COMPLETED.value)
         self.assertTrue(os.path.exists(finished.file_path))
+        self.assertRegex(finished.completed_at, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$",
+                         "完成时应记录下载完成时间")
         with open(finished.file_path, "rb") as handle:
             self.assertEqual(handle.read(), EPUB_BYTES)
         # 记账：本地库 + 历史 + 账户额度
@@ -325,7 +326,7 @@ class DownloadFlowTest(ManagerTestCase):
         task, _ = self.manager.add_book(BOOK)
         self.manager.start()
         # 两个账户都被标记额度用完 → 任务暂停等待（不丢任务）
-        finished = self._wait_status(task.id, TaskStatus.WAITING_QUOTA.value, timeout=15)
+        self._wait_status(task.id, TaskStatus.WAITING_QUOTA.value, timeout=15)
         self.assertEqual(self.accounts.get(self.account_a.record.id).status, AccountStatus.QUOTA_EXHAUSTED)
         self.assertEqual(self.accounts.get(self.account_b.record.id).status, AccountStatus.QUOTA_EXHAUSTED)
         # 额度恢复后点击“继续全部”，任务重试并完成

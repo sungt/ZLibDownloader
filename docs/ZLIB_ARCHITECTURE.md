@@ -220,3 +220,56 @@ logs/zlibrary.log
 - 下载后动作在下载 worker 之外的独立线程执行，结果通过 `event_sink("async", {"handler": "_post_action_done"})` 回到界面。
 - 进度写库使用 `db.save_progress()`：不持有队列锁、只更新下载中任务，不会覆盖较新的状态。
 - 测试包 `tests/zlib/__init__.py` 在非 Windows 系统替换会话加密与 os.startfile，仅作用于测试进程。
+
+## 15. v1.8.0 新增：最近收录刷新记录（2026-10-10）
+
+- `newbook_refreshes`：每次联网刷新的时间、来源（manual/auto/filter/page）、年份/语言筛选、页码与分页总数、本次本数、新出现本数；
+  内容相同的刷新用 `books_ref` 指向最近一次保存明细的记录，自动刷新不会重复存书目。
+- `newbook_refresh_books`：每次刷新取到的书目快照（含“新出现”标记），保留 180 天；
+  `newbook_refreshed`：去重后的累计书目与被刷到次数，长期保留，回答“截止当下共刷到多少本”。
+- 刷新摘要保留 400 天；离线和当天缓存读取不重复记录；失败只写警告，不影响取书。
+- `zlib_dl/gui/refresh_log.py`：统计、逐次记录与本次书目的查看窗口，支持导出 JSON 和清空；
+  工具栏“刷新记录”按钮与收录页“更多操作”菜单都可打开。v1.9.4 起本次书目支持复制书名：
+  右键书目行复制被点中的书，底部“复制书名”按钮复制当前选中书目；图书详情窗口的按钮行也新增“复制书名”。
+
+## 16. v1.9.3 新增：系统托盘与发现新书提示（2026-10-11）
+
+- `zlib_dl/gui/tray.py`：纯 ctypes `Shell_NotifyIcon` 托盘图标，不新增依赖。后台线程自建隐藏窗口与消息循环，
+  Explorer 重启（`TaskbarCreated`）后自动重挂图标；事件（show / menu / balloon_click）与命令（notify / tooltip / quit）
+  经线程安全队列与 Tk 主线程交换，非 Windows 或接口失败时静默降级为空操作。
+- `ZLibraryApp`：最小化（`<Unmap>` 且 state=iconic）与关闭窗口（未明确退出）都 `withdraw()` 收进托盘，
+  先保存窗口尺寸/位置/最大化状态；托盘单击、双击或点气泡恢复窗口，右键菜单由 Tk 主线程在鼠标处弹出
+  （显示主窗口 / 刷新最近收录 / 退出程序）。设置中的 `close_to_background` 已移除，关闭窗口总是收进托盘。
+- 托盘气泡复用同一个图标（`NIM_MODIFY` + `NIF_INFO`）：下载完成通知（`system_notifications`）改走常驻图标；
+  设置新增 `notify_on_newbooks`（默认开）：最近收录联网刷新（手动/自动）确认出现新书时响铃并弹出气泡。
+- 新书判定沿用“首次发现”跟踪：只有 `arrivals[id][1] > 0`（能确认此前尚未出现）的书才计数，
+  第一次刷新不会把整页既有书目当成新书；`SearchPage.new_count / new_titles` 为单次结果字段，不写入缓存。
+- 测试：`tests/zlib/fake_tray.py` 提供假托盘；`test_tray.py` 覆盖命令/事件流转与文案，`test_tray_ui.py` 覆盖
+  最小化/关闭收进托盘、菜单、提示开关；另有真实 Windows 通知区域冒烟用例，没有 Explorer 时自动跳过。
+
+## 17. v1.9.5 新增：书单豆瓣评分（2026-10-11）
+
+- `zlib_dl/services/douban.py`：只读 `search.douban.com/book/subject_search`，解析页内 `window.__DATA__` JSON；
+  `query_text()` 优先 ISBN、否则“书名 + 首位作者”，`pick_match()` 以规范化书名为主、作者与年份为辅打分，
+  达不到标题阈值就返回 missing（宁可不显示也不张冠李戴）；`DoubanBlocked` 区分“被要求验证/退避”与普通错误。
+  v1.9.6 起识别限流页（HTTP 200 + `error_info: 搜索太频繁了`）为 `DoubanBlocked`，不再误记为 missing；
+  书名比较同时尝试全名与“主标题”（副标题方向无关），作者去掉`[美]`等国别标记。
+- `douban_ratings` 表（新表，不改 schema 版本）缓存评分：键为“规范化书名 + 首位作者”，豆瓣评分看作作品级，
+  搜索、队列、历史等不同来源共享同一缓存；有评分 30 天、unrated/missing 7 天内不重复请求。
+  升级到 v1.9.6 时用 meta 键 `douban_softblock_reset` 只清一次 `status='missing'` 的假阴性缓存并重查。
+- `zlib_dl/gui/douban_ratings.py`：单飞串行查询，间隔 `QUERY_INTERVAL`（4 秒），被拒后按 10/20/40/60 分钟指数退避；
+  `_rows()` 收集 `_book_tables` 与 `register()` 登记的临时弹窗（刷新记录/跨页清单/今日完成），
+  结果回填所有列表的 `douban_rating` 列；`services/douban.py` 的内存 `_TEXT_CACHE` 让队列进度更新等整行重写不会抹掉评分。
+- 各列表新增 `douban_rating` 列并加入 `DataTable.ADDED_COLUMNS`（旧布局首次显示一次）；
+  设置新增 `douban_ratings`（默认开，见“设置 → 数据”），可关闭联网获取或清除评分缓存。
+
+## 18. v1.9.7 新增：损坏 EPUB 的压缩目录重建（2026-10-12）
+
+- 个别网站 EPUB 的中央目录不标准（每个目录项少 2 字节），下载与 MD5 都对但 `zipfile` 报
+  “Bad magic number for central directory”；本地文件头与数据帧完好。
+- `zlib_dl/file_validation.py` 新增 `repair_zip()`：在 `validate_download()` 捕获 `zipfile.BadZipFile` 后，
+  按 `PK\x03\x04` 本地头顺序重建标准 ZIP；重建前逐条比对本地头的 CRC 与解压后大小，
+  并使用 `allowZip64` 重新写入，最后再走一次完整 EPUB 校验；修不好就保持原错误，不把坏内容伪装成好书。
+  仅在 MD5/大小校验已通过的 `.part` 上执行，避免把截断下载修成“短版 EPUB”。
+- `services/download.py`：内容错误（`DownloadContentError`）会删除 `.part`，失败时与加载旧失败任务时把
+  `downloaded` 归零，队列不再出现“失败却 100%”的误导显示。

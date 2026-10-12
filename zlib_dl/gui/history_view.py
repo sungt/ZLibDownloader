@@ -11,7 +11,9 @@ from typing import Dict, List
 from ..logs import log
 from ..models import Book, HistoryEntry
 from ..netutil import human_size
-from .widgets import action_button, DataTable
+from ..services.douban import text_for
+from .widgets import action_button, DataTable, YEAR_FILTER_LABELS, year_filter_state
+from .table_tools import deletion_rows
 
 
 class HistoryMixin:
@@ -46,6 +48,12 @@ class HistoryMixin:
         ttk.Entry(extra_filters, textvariable=self.history_to_var, width=11).pack(side="left")
         action_button(filters, text="查询", command=self.refresh_history).pack(side="left", padx=4)
         action_button(filters, text="重置", command=self._reset_history_filters).pack(side="left")
+        ttk.Label(filters, text="年份：").pack(side="left", padx=(8, 0))
+        self.history_year_filter = tk.StringVar(master=self.root, value="全部")
+        history_year = ttk.Combobox(filters, textvariable=self.history_year_filter, values=list(YEAR_FILTER_LABELS),
+                                    width=10, state="readonly")
+        history_year.pack(side="left", padx=3)
+        history_year.bind("<<ComboboxSelected>>", lambda e: self.refresh_history())
 
         actions = ttk.Frame(parent)
         actions.pack(fill="x", pady=(0, 4))
@@ -59,11 +67,13 @@ class HistoryMixin:
         action_button(actions, text='导出历史', icon='save', command=self.export_history).pack(side='left', padx=2)
 
         self.history_table = DataTable(parent, columns=[('checked', '选择', 44),
-            ("time", "下载时间", 140), ("title", "书名", 240), ("author", "作者", 130), ("year", "年份", 56),
+            ("time", "下载时间", 140), ("title", "书名", 240), ("author", "作者", 130),
+            ("douban_rating", "豆瓣评分", 72), ("year", "年份", 56),
             ("extension", "格式", 60), ("size", "大小", 80), ("account", "账号", 110),
             ("path", "文件路径", 360),
         ], height=18, on_double_click=self._history_double_click)
         self.history_table.frame.pack(fill="both", expand=True)
+        self.history_table.tree.bind("<Delete>", self._history_delete_shortcut)
         self.history_table.set_empty_state("没有符合条件的下载记录。\n每次下载完成都会记在这里。")
         self.history_status_var = tk.StringVar(master=self.root, value="")
         ttk.Label(parent, textvariable=self.history_status_var, style="Muted.TLabel").pack(
@@ -94,6 +104,7 @@ class HistoryMixin:
                     self.history_from_var, self.history_to_var):
             var.set("")
         self.history_format_var.set("全部")
+        self.history_year_filter.set("全部")
         self.refresh_history()
 
     def refresh_history(self, page=None) -> None:
@@ -105,19 +116,40 @@ class HistoryMixin:
             extension=("" if fmt == "全部" else fmt),
             date_from=self.history_from_var.get().strip(),
             date_to=self.history_to_var.get().strip(),
+            year_state=year_filter_state(self.history_year_filter.get()),
         )
         if filters != self._history_filters:
             page = 1
         self._history_filters = filters
+        # 日期校验在界面线程先做（只是格式检查），真正的查询放到后台：
+        # 历史可能上万条，主线程查库会让切页卡顿。
         try:
-            count = self.ctx.db.history_count(**filters)
+            self.ctx.db.validate_history_dates(filters.get("date_from", ""), filters.get("date_to", ""))
         except ValueError as exc:
             messagebox.showinfo('历史日期', str(exc), parent=self.root)
             return
-        pages = max(1, (count + 99) // 100)
-        self._history_page = max(1, min(pages, int(page if page is not None else self._history_page)))
-        entries = self.ctx.db.history(**filters, limit=100, offset=(self._history_page - 1) * 100)
+        self._history_request = getattr(self, "_history_request", 0) + 1
+        request_id = self._history_request
+        requested_page = int(page if page is not None else self._history_page)
         selected, scroll = self.history_table.selected(), self.history_table.tree.yview()
+
+        def work():
+            count = self.ctx.db.history_count(**filters)
+            pages = max(1, (count + 99) // 100)
+            current = max(1, min(pages, requested_page))
+            entries = self.ctx.db.history(**filters, limit=100, offset=(current - 1) * 100)
+            return count, pages, current, entries
+
+        def done(result):
+            if request_id != getattr(self, "_history_request", 0):
+                return   # 用户已经改了筛选或翻到别页：丢弃过期结果
+            count, pages, current, entries = result
+            self._history_page = current
+            self._fill_history_table(entries, count, pages, selected, scroll)
+
+        self.run_async(work, on_done=done, name='读取下载历史', silent_error=True)
+
+    def _fill_history_table(self, entries, count, pages, selected, scroll) -> None:
         self.history_table.clear()
         self._history_entries.clear()
         for index, entry in enumerate(entries):
@@ -125,7 +157,7 @@ class HistoryMixin:
             self._history_entries[iid] = entry
             tags = ("odd",) if index % 2 else ()
             self.history_table.add((
-                entry.downloaded_at, entry.title, entry.author, entry.year,
+                entry.downloaded_at, entry.title, entry.author, text_for(entry.title, entry.author), entry.year,
                 (entry.extension or "").upper(), human_size(entry.filesize),
                 entry.account_name or entry.account_id, entry.file_path,
             ), iid=iid, tags=tags, text="书")
@@ -214,6 +246,19 @@ class HistoryMixin:
             self.ctx.db.delete_history(entry.id)
         log.info("已删除 %d 条下载历史", len(entries))
         self.refresh_history()
+
+    def _history_delete_shortcut(self, event=None):
+        """历史列表按 Del：删除勾选行；未勾选时删除点击（焦点）行。不弹确认。"""
+        entries = [self._history_entries[iid] for iid in deletion_rows(self.history_table)
+                   if iid in self._history_entries]
+        if not entries:
+            return "break"
+        for entry in entries:
+            self.ctx.db.delete_history(entry.id)
+        log.info("已删除 %d 条下载历史", len(entries))
+        self.refresh_history()
+        self._refresh_home_recent()
+        return "break"
 
     def _history_clear(self) -> None:
         if not messagebox.askyesno("清空历史", "确定清空全部下载历史吗？\n（本地已下载书库不受影响，仍用于重复检测）",

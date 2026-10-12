@@ -5,5 +5,4 @@ certifi==2026.6.17
 urllib3==2.7.0
 idna==3.18
 charset-normalizer==3.4.7
-defusedxml==0.7.1
 typing_extensions==4.15.0

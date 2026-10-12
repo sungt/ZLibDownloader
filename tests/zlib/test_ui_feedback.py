@@ -22,6 +22,7 @@ class FeedbackGuiTest(unittest.TestCase):
     tearDown = gui_fixture.GuiSmokeTest.tearDown
     _pump = gui_fixture.GuiSmokeTest._pump
     _wait_rows = gui_fixture.GuiSmokeTest._wait_rows
+    _wait_until = gui_fixture.GuiSmokeTest._wait_until
 
     def show(self, page):
         self.app.show_page(page)
@@ -211,6 +212,8 @@ class FeedbackGuiTest(unittest.TestCase):
         self.app.refresh_history()
         self.app.refresh_library()
         self.app._refresh_home_recent()
+        self.assertTrue(self._wait_until(lambda: self.app.history_table.tree.get_children()),
+                        "历史列表应异步加载出结果")
         self._pump(.3)
         self.app._home_new_books = {'hn-1-a1': book}
         self.app.home_new_table.clear()

@@ -25,6 +25,7 @@ from .. import config
 from .. import errors as error_kinds
 from ..errors import (
     DownloadCancelledError,
+    DownloadContentError,
     HTTPStatusError,
     ZlibError,
 )
@@ -176,6 +177,12 @@ class DownloadQueue:
                 task.error = task.error or "程序退出时中断，可继续"
             elif status == TaskStatus.COMPLETED.value and not task.file_path:
                 task.status = TaskStatus.WAITING.value
+                task.completed_at = ""   # 重新排队的旧任务不应带着上次完成时间
+            elif status == TaskStatus.FAILED.value and (task.error.startswith("书籍内容校验失败")
+                                                        or "下载内容是网页" in task.error):
+                # 内容校验失败会删除 .part；旧版本把进度留在 100%，这里归零避免误解
+                task.downloaded = 0
+                task.speed = 0.0
             with self._cond:
                 duplicate = self.find_active_book(Book(id=task.book_id, hash=task.book_hash, extension=task.extension))
                 if duplicate is not None and task.status in (TaskStatus.WAITING.value, TaskStatus.PAUSED.value):
@@ -275,8 +282,6 @@ class DownloadManager(DownloadControlsMixin):
         self._cancel_events: Dict[str, threading.Event] = {}
         self._pause_events: Dict[str, threading.Event] = {}
         self._tried_accounts: Dict[str, List[str]] = {}
-        self._switches: Dict[str, int] = {}
-        self._worker_lock = threading.RLock()
         self._target_workers = 1
         self._next_serial = 0
         self._active_worker_serials = set()
@@ -347,6 +352,7 @@ class DownloadManager(DownloadControlsMixin):
             title=book.title,
             author=book.author,
             language=book.language,
+            language_classified=book.language_classified,
             extension=book.extension,
             filesize=book.filesize,
             md5=book.md5,
@@ -409,7 +415,6 @@ class DownloadManager(DownloadControlsMixin):
         # 看到旧排除列表后再次把任务暂停。
         for task in self.queue.all():
             self._tried_accounts.pop(task.id, None)
-            self._switches.pop(task.id, None)
         for event in self._pause_events.values():
             event.clear()
         self.queue.resume_all(automatic=automatic)
@@ -445,14 +450,12 @@ class DownloadManager(DownloadControlsMixin):
         self._cancel_events.pop(task_id, None)
         self._pause_events.pop(task_id, None)
         self._tried_accounts.pop(task_id, None)
-        self._switches.pop(task_id, None)
 
     def retry_failed(self, task_ids=None) -> int:
         count = 0
         for task in self.queue.all():
             if task.status == TaskStatus.FAILED.value and (task_ids is None or task.id in task_ids):
                 self._tried_accounts.pop(task.id, None)
-                self._switches.pop(task.id, None)
                 self._cancel_events.pop(task.id, None)
                 self._pause_events.pop(task.id, None)
                 self.queue.update(task.id, status=TaskStatus.WAITING.value, error="", retries=0,
@@ -482,6 +485,7 @@ class DownloadManager(DownloadControlsMixin):
         self.db.record_download(
             book_id=task.book_id, book_hash=task.book_hash, extension=task.extension,
             title=task.title, author=task.author, language=task.language,
+            language_classified=getattr(task, "language_classified", ""),
             filesize=task.downloaded or task.filesize, file_path=task.file_path,
             account_id=task.account_id, account_name=task.account_name, task_id=task.id, cover=task.cover,
             year=getattr(task, "year", ""))
@@ -497,7 +501,8 @@ class DownloadManager(DownloadControlsMixin):
                     if not os.path.isfile(task.file_path) or os.path.getsize(task.file_path) != task.downloaded:
                         raise ValueError("已保存的文件缺失或大小改变，请先重新定位文件")
                     self._record_file(task)
-                    self.queue.update(task.id, status=TaskStatus.COMPLETED.value, error="")
+                    self.queue.update(task.id, status=TaskStatus.COMPLETED.value, error="",
+                                      completed_at=task.completed_at or _now())
                     from ..record_recovery import remove
                     remove(task)
                     repaired += 1
@@ -759,12 +764,15 @@ class DownloadManager(DownloadControlsMixin):
                 log.warning("写入下载历史失败，文件已保存：%s", exc)
             # 与入队检测共用队列锁，避免完成状态和记录之间的重复入队窗口。
             task.status, task.error = status, error
+            if status == TaskStatus.COMPLETED.value:
+                task.completed_at = task.completed_at or _now()
             if status == TaskStatus.RECORD_PENDING.value:
                 self._save_record_recovery(task)
             try:
                 self.queue.update(task.id, status=task.status, speed=0.0,
                                   downloaded=result.size, total=result.size or task.total,
-                                  file_path=file_path, extension=task.extension, error=task.error)
+                                  file_path=file_path, extension=task.extension, error=task.error,
+                                  completed_at=task.completed_at)
             except Exception as exc:
                 task.status = TaskStatus.RECORD_PENDING.value
                 task.error = "文件已保存，任务记录待修复：%s" % exc
@@ -900,5 +908,6 @@ class DownloadManager(DownloadControlsMixin):
             self.queue.update(task.id, status=TaskStatus.FAILED.value, error=message, speed=0.0)
             return
 
-        # parse / other：不重试
-        self.queue.update(task.id, status=TaskStatus.FAILED.value, error=message, speed=0.0)
+        # parse / other：不重试；内容错误会删除 .part，进度不能停在 100% 让人误以为已完成
+        self.queue.update(task.id, status=TaskStatus.FAILED.value, error=message, speed=0.0,
+                          downloaded=0 if isinstance(exc, DownloadContentError) else task.downloaded)

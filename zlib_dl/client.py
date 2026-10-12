@@ -22,7 +22,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
@@ -62,7 +62,6 @@ from .models import (
     SearchPage,
 )
 from .netutil import (
-    content_disposition_filename,
     filename_from_url,
     has_enough_space,
     retry_delay,
@@ -163,6 +162,11 @@ def _wrap_request_exception(exc: requests.RequestException) -> NetworkError:
     if isinstance(exc, requests.exceptions.ConnectionError):
         return NetworkError("连接失败：%s" % exc, retryable=True)
     return NetworkError("网络请求失败：%s" % exc, retryable=True)
+
+
+def _api_retry_sleep(attempt: int) -> None:
+    """API 瞬时错误的重试等待：0.5s、1s…封顶 2s。测试可以替换以省时。"""
+    time.sleep(min(0.5 * (2 ** (max(1, attempt) - 1)), 2.0))
 
 
 class ZLibraryClient:
@@ -341,6 +345,20 @@ class ZLibraryClient:
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
+        # 只对瞬时故障重试；登录不重试，避免重复提交凭据。
+        retries = 0 if path == config.EAPI_LOGIN_PATH else max(0, int(config.API_RETRIES))
+        for attempt in range(retries + 1):
+            try:
+                return self._eapi_request_once(method, url, headers=headers, params=params, data=data)
+            except (NetworkError, HTTPStatusError) as exc:
+                if not getattr(exc, "retryable", False) or attempt >= retries:
+                    raise
+                log.debug("接口 %s 瞬时失败，将重试（%d/%d）：%s",
+                          path, attempt + 1, retries, exc)
+                _api_retry_sleep(attempt + 1)
+        raise AssertionError("unreachable")
+
+    def _eapi_request_once(self, method: str, url: str, *, headers, params, data) -> Dict[str, Any]:
         response = self._request(method, url, headers=headers, data=data, params=params, credentials=True)
         body = response.content or b""
         content_type = response.headers.get("Content-Type", "")

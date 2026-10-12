@@ -3,6 +3,19 @@ import tkinter as tk
 from tkinter import ttk
 
 
+def deletion_rows(table):
+    """Del 的目标行：优先已勾选/选中的行；没有勾选时退回当前点击（焦点）行。
+
+    默认复选框模式下，点击一行只移动焦点、不改变勾选集合；只按 Del 也应能
+    删除刚点击的那一行，不必先勾选。
+    """
+    rows = [iid for iid in table.tree.selection() if table.exists(iid)]
+    if rows:
+        return rows
+    focus = table.tree.focus()
+    return [focus] if focus and table.exists(focus) else []
+
+
 class CheckSelection:
     def __init__(self, table, *, mode=None, changed=None):
         self.table, self.tree = table, table.tree

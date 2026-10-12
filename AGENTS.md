@@ -1,13 +1,14 @@
 # 给 AI 编程助手的项目须知
 
-本仓库有两个独立工具，改代码前先确认改的是哪一个：
+本仓库目前只包含一个工具：
 
 | 工具 | 代码 | 打包脚本 | 说明文档 |
 |---|---|---|---|
 | ZLibraryDownloader（Z-Library 图书管理与下载） | `zlib_dl/`、`tests/zlib/`、`ZLibraryDownloader*` | `build_zlib_exe.bat` | 本文件、`README_ZLIB.txt`、`docs/` |
-| WeReadDownloader（微信读书 EPUB 下载） | `weread_dl/`、`tests/`（除 zlib）、`WeReadDownloader*` | `build_exe.bat` | `ARCHITECTURE.md`、`README_GUI.txt` |
 
-用户只要求改 ZLibrary 时，不要动 `weread_dl/`、`WeReadDownloader*`、`build_exe.bat` 和两边共用的 `app_icon.*`（ZLibrary 用自己的 `zlib_icon.*`）。
+> 历史上这里曾与微信读书下载器（`weread_dl/`、`build_exe.bat`）放在同一目录，该工具已从本仓库移除。
+> 若在别处看到相关文件或脚本，它们不属于本仓库，不要在本仓库内新建或修改。
+> 两边曾经共用的 `app_icon.*` 已删除，ZLibrary 只用 `zlib_icon.*`。
 
 ---
 
@@ -52,10 +53,13 @@ python -m unittest discover -s tests/zlib -t .
 
 1. 看 `zlib-build\test-log.txt`（脚本失败时也会列出失败的用例和 `zlib-dist` 里的旧版本号）。
 2. 测试过了但打包失败：看 PyInstaller 报错，常见是 spec 里引用的文件不存在或依赖未安装。
+   COLLECT 阶段报 `WinError 5 拒绝访问`（常见于 `_internal` 里的 `.pyd`）：旧版 `ZLibraryDownloader.exe` 还在运行、文件被占用，退出程序再打包；`build_zlib_exe.bat` 已内置前置检查。
 3. 打包成功后，关于页面和 `zlib-dist\ZLibraryDownloader\_internal\version.json` 应显示新版本号。
 
 ### 5. 其它约定
 
 - 网站接口拿不到的信息不要伪装成网站数据（例如“首次发现”是本机记录，不叫“加入时间”）。
-- 用户数据在 `%APPDATA%\ZLibraryDownloader`；数据库只新增表或可空列时不改 `SCHEMA_VERSION`，保证旧版程序仍能打开。
+- 用户数据在 `%APPDATA%\ZLibraryDownloader`；数据库只新增表、可空列或索引时不改 `SCHEMA_VERSION`，保证旧版程序仍能打开。
 - 界面改动在浅色、深色两种主题以及 150% 缩放下都要截图核对。
+- 最小窗口 1024×640 是硬约束：侧栏（`gui/nav_panel.py`）会自动滚动，各列表默认可见列必须装得下（`tests/zlib/test_year.py::TableFitsMinimumWindowTest` 把关）。
+- 高频读（首页统计、历史分页）不要放在主线程同步查 SQLite：用 `ctx.library_stats()` 的版本号缓存，或 `run_async`。

@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
-import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from ..logs import log
-from ..models import TaskStatus
+from ..models import TaskStatus, normalize_year
 from ..netutil import human_size
-from .widgets import action_button, apply_task_row, DataTable, progress_column_width
+from .widgets import action_button, apply_task_row, DataTable, progress_column_width, YEAR_FILTER_LABELS, year_filter_state
+from .table_tools import deletion_rows
 
 
 class QueueMixin:
@@ -23,24 +23,42 @@ class QueueMixin:
         self.batch_result_button.pack(side="left", padx=2)
         action_button(header, text="显示列", command=lambda: self.queue_table.show_columns_menu()).pack(side="right")
         action_button(header, text="打开下载目录", command=lambda: self.open_directory(self.ctx.settings.download_dir)).pack(side="right", padx=4)
+        action_button(header, text="到底部", icon="down", command=self.queue_scroll_bottom).pack(side="right", padx=4)
+        action_button(header, text="到顶部", icon="up", command=self.queue_scroll_top).pack(side="right", padx=4)
         toolbar = ttk.Frame(parent)
         toolbar.pack(fill="x", pady=(0, 6))
-        action_button(toolbar, text="暂停全部", command=self.pause_all_downloads).pack(side="left", padx=2)
-        action_button(toolbar, text="继续全部", command=self.resume_all_downloads).pack(side="left", padx=2)
-        self.queue_pause_selected = action_button(toolbar, text='暂停选中', icon='pause', command=self.pause_selected_tasks)
-        self.queue_pause_selected.pack(side='left', padx=2)
-        self.queue_start_selected = action_button(toolbar, text='开始 / 继续选中', icon='play', role='accent', command=self.resume_selected_tasks)
-        self.queue_start_selected.pack(side='left', padx=2)
+        # 全局与“选中”两类操作用文字前缀区分：以前“继续全部”与“开始 / 继续选中”
+        # 并排在一起很难分辨作用范围。
+        action_button(toolbar, text="全部：暂停", icon='pause', command=self.pause_all_downloads).pack(side="left", padx=2)
+        action_button(toolbar, text="全部：继续", icon='play', command=self.resume_all_downloads).pack(side="left", padx=2)
+        ttk.Frame(toolbar, style="SidebarLine.TFrame", width=1).pack(side='left', fill='y', padx=8, pady=2)
+        # 暂停/继续选中合成一个随选择状态变义的按钮，减少一个常驻按钮
+        self.queue_toggle_selected = action_button(toolbar, text='暂停选中', icon='pause',
+                                                   command=self.toggle_selected_tasks)
+        self.queue_toggle_selected.pack(side='left', padx=2)
         self.queue_cancel_selected = action_button(toolbar, text="取消任务", command=self.cancel_selected_tasks)
         self.queue_cancel_selected.pack(side='left', padx=2)
         action_button(toolbar, text='更多操作', icon='settings', command=self.queue_more_menu).pack(side='left', padx=2)
         filters = ttk.Frame(parent)
         filters.pack(fill='x', pady=(4, 6))
         ttk.Label(filters, text='状态筛选：').pack(side='left')
-        self.queue_status_filter = tk.StringVar(master=self.root, value='全部')
-        combo = ttk.Combobox(filters, textvariable=self.queue_status_filter, values=['全部', *[s.label for s in TaskStatus]], width=10, state='readonly')
+        status_values = ['全部', *[s.label for s in TaskStatus]]
+        saved_status = getattr(self.ctx.settings, 'queue_status_filter', '全部')
+        if saved_status not in status_values:
+            saved_status = '全部'
+        self.queue_status_filter = tk.StringVar(master=self.root, value=saved_status)
+        combo = ttk.Combobox(filters, textvariable=self.queue_status_filter, values=status_values, width=10, state='readonly')
         combo.pack(side='left')
-        combo.bind('<<ComboboxSelected>>', lambda e: self._reload_queue_table())
+        combo.bind('<<ComboboxSelected>>', lambda e: self._queue_filter_changed())
+        ttk.Label(filters, text='年份：').pack(side='left', padx=(10, 0))
+        saved_year = getattr(self.ctx.settings, 'queue_year_filter', '全部')
+        if saved_year not in YEAR_FILTER_LABELS:
+            saved_year = '全部'
+        self.queue_year_filter = tk.StringVar(master=self.root, value=saved_year)
+        queue_year = ttk.Combobox(filters, textvariable=self.queue_year_filter, values=list(YEAR_FILTER_LABELS),
+                                  width=10, state='readonly')
+        queue_year.pack(side='left', padx=3)
+        queue_year.bind('<<ComboboxSelected>>', lambda e: self._queue_filter_changed())
         for text, callback in [('全选显示', lambda: self.queue_checks.select_all()), ('取消选择', lambda: self.queue_checks.clear()),
             ('置顶', lambda: self.reorder_selected_tasks('top')), ('上移', lambda: self.reorder_selected_tasks('up')),
             ('下移', lambda: self.reorder_selected_tasks('down'))]:
@@ -49,13 +67,16 @@ class QueueMixin:
         ttk.Label(parent, textvariable=self.queue_summary, wraplength=900).pack(fill='x', pady=(0, 6))
 
         self.queue_table = DataTable(parent, columns=[('checked', '选择', 44),
-            ("status", "状态", 80), ("title", "书名", 240), ("author", "作者", 130), ("year", "年份", 56),
+            ("status", "状态", 80), ("title", "书名", 240), ("author", "作者", 130),
+            ("douban_rating", "豆瓣评分", 72), ("year", "年份", 56),
             ("extension", "格式", 60), ("size", "大小", 80), ("account", "当前账号", 110),
             ("progress", "进度", 70), ("speed", "速度", 90), ("downloaded", "已下载", 80),
+            ("completed_at", "完成时间", 96),
             ("error", "错误信息", 260),
         ], height=20, on_double_click=self._queue_double_click, show_tree=True,
             tree_width=progress_column_width(self.root))
         self.queue_table.frame.pack(fill="both", expand=True)
+        self.queue_table.tree.bind("<Delete>", self._queue_delete_selected)
         self.queue_table.set_empty_state("这里还没有任务。\n在搜索或最近收录页勾选书目，点击“立即下载”。",
                                          action_text="去搜索", command=lambda: self.show_page("search"), icon="search")
         from .theme import on_theme_change
@@ -70,6 +91,63 @@ class QueueMixin:
 
     def _on_show_queue(self) -> None:
         self._reload_queue_table()
+        # 新增任务总在队尾：每次进入本页直接看最新下载位置
+        self.queue_table.tree.yview_moveto(1.0)
+
+    def _queue_filter_changed(self):
+        """状态/年份筛选变更：保存到设置，重进页面或重启后仍然生效。"""
+        status, year = self.queue_status_filter.get(), self.queue_year_filter.get()
+        if (status != getattr(self.ctx.settings, 'queue_status_filter', '全部')
+                or year != getattr(self.ctx.settings, 'queue_year_filter', '全部')):
+            self.ctx.settings.queue_status_filter = status
+            self.ctx.settings.queue_year_filter = year
+            try:
+                self.ctx.config_manager.save(self.ctx.settings)
+            except OSError as exc:
+                log.warning('保存队列筛选失败：%s', exc)
+        self._reload_queue_table()
+
+    def queue_scroll_top(self):
+        self.queue_table.tree.yview_moveto(0.0)
+        return "break"
+
+    def queue_scroll_bottom(self):
+        self.queue_table.tree.yview_moveto(1.0)
+        return "break"
+
+    def focus_first_downloading_task(self):
+        """聚焦并滚动到列表中第一个“正在下载”的任务；只改焦点与高亮，不动勾选集合。"""
+        table = getattr(self, "queue_table", None)
+        if table is None:
+            return False
+        for iid in table.tree.get_children():
+            task_id = iid[len("task-"):] if iid.startswith("task-") else ""
+            task = self.ctx.downloads.queue.get(task_id) if task_id else None
+            if task is not None and task.status == TaskStatus.DOWNLOADING.value:
+                table.tree.see(iid)
+                table.tree.focus(iid)
+                table._mark_current()
+                return True
+        return False
+
+    def _queue_delete_selected(self, event=None):
+        """队列按 Del：移出勾选任务；未勾选时移出点击（焦点）任务。不弹确认，不动已下载文件。"""
+        ids = [iid[len("task-"):] for iid in deletion_rows(self.queue_table) if iid.startswith("task-")]
+        if not ids:
+            return "break"
+        failures = []
+        for task_id in ids:
+            try:
+                self.ctx.downloads.remove(task_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("移出队列失败：%s", exc)
+                failures.append(task_id)
+        self._reload_queue_table()
+        self._refresh_book_download_markers()
+        if failures:
+            messagebox.showerror("从队列移出", "%d 个任务未能移出，请检查数据目录权限或磁盘空间后重试。" % len(failures),
+                                 parent=self.root)
+        return "break"
 
     def _reload_queue_table(self) -> None:
         table = getattr(self, "queue_table", None)
@@ -108,20 +186,45 @@ class QueueMixin:
 
     # —— 控制 ——
 
+    # 状态分组：决定“暂停选中”还是“继续选中”可用
+    PAUSABLE_STATUSES = ('waiting', 'downloading', 'waiting_account', 'waiting_quota', 'waiting_network')
+    RESUMABLE_STATUSES = ('planned', 'paused', 'waiting_account', 'waiting_quota', 'waiting_network')
+
     def _show_task_mode_hint(self, event=None):
         from ..config import DOWNLOAD_MODES
         selected = self._selected_task_ids()
         tasks = [self.ctx.downloads.queue.get(i) for i in selected]
-        if hasattr(self, 'queue_pause_selected'):
-            self.queue_pause_selected.configure(state='normal' if any(t and t.status in ('waiting', 'downloading', 'waiting_account', 'waiting_quota', 'waiting_network') for t in tasks) else 'disabled')
-            self.queue_start_selected.configure(state='normal' if any(t and t.status in ('planned', 'paused', 'waiting_account', 'waiting_quota', 'waiting_network') for t in tasks) else 'disabled')
-            self.queue_cancel_selected.configure(text='取消任务 %d' % len(selected), state='normal' if any(t and t.status in ('planned', 'paused', 'waiting', 'downloading', 'waiting_account', 'waiting_quota', 'waiting_network') for t in tasks) else 'disabled')
+        pausable = [t for t in tasks if t and t.status in self.PAUSABLE_STATUSES]
+        resumable = [t for t in tasks if t and t.status in self.RESUMABLE_STATUSES]
+        if hasattr(self, 'queue_toggle_selected'):
+            # 一个按钮随选择变义：能暂停就显示“暂停”，否则显示“开始 / 继续”
+            if pausable:
+                self.queue_toggle_selected.configure(text='暂停选中 %d' % len(pausable), state='normal')
+                self.queue_toggle_selected._icon_name = 'pause'
+                self.queue_toggle_selected._action = 'pause'
+            else:
+                self.queue_toggle_selected.configure(
+                    text=('开始 / 继续选中 %d' % len(resumable)) if resumable else '开始 / 继续选中',
+                    state='normal' if resumable else 'disabled')
+                self.queue_toggle_selected._icon_name = 'play'
+                self.queue_toggle_selected._action = 'resume'
+            from .widgets import set_button_role
+            set_button_role(self.queue_toggle_selected, self.queue_toggle_selected._semantic_role)
+            self.queue_cancel_selected.configure(text='取消任务 %d' % len(selected),
+                state='normal' if (pausable or resumable) else 'disabled')
         if len(selected) == 1:
             task = self.ctx.downloads.queue.get(selected[0])
             if task:
                 self.queue_hint.set("原选：%s · 当前：%s · 模式：%s%s" %
                     ((task.requested_extension or task.extension).upper(), task.extension.upper(),
                      DOWNLOAD_MODES.get(task.download_mode, "优先 EPUB"), " · " + task.error if task.error else ""))
+
+    def toggle_selected_tasks(self):
+        """暂停选中 / 开始继续选中：按当前选择里可暂停的任务数决定动作。"""
+        if getattr(self.queue_toggle_selected, '_action', 'pause') == 'pause':
+            self.pause_selected_tasks()
+        else:
+            self.resume_selected_tasks()
 
     def repair_download_records(self):
         selected = self._selected_task_ids()
@@ -218,7 +321,14 @@ class QueueMixin:
 
     def queue_accepts_task(self, task):
         label = self.queue_status_filter.get()
-        return label == '全部' or task.status == next((s.value for s in TaskStatus if s.label == label), '')
+        if not (label == '全部' or task.status == next((s.value for s in TaskStatus if s.label == label), '')):
+            return False
+        state = year_filter_state(self.queue_year_filter.get())
+        if state == 'none':
+            return not normalize_year(getattr(task, 'year', ''))
+        if state == 'has':
+            return bool(normalize_year(getattr(task, 'year', '')))
+        return True
 
     def pause_selected_tasks(self):
         for task_id in self._selected_task_ids():
@@ -237,9 +347,13 @@ class QueueMixin:
     def update_queue_summary(self):
         summary = self.ctx.downloads.progress_summary()
         eta = summary['eta_reason'] if summary['eta'] is None else '%d 分 %d 秒（按当前速度）' % divmod(int(summary['eta']), 60)
-        self.queue_summary.set('活动 %d · 已完成 %d / %d · 总速度 %s/s · 已知剩余 %s · 未知大小 %d 本 · 预计剩余 %s' % (
+        text = '活动 %d · 已完成 %d / %d · 总速度 %s/s · 已知剩余 %s · 未知大小 %d 本 · 预计剩余 %s' % (
             summary['active'], summary['completed'], summary['total'], human_size(summary['speed']),
-            human_size(summary['remaining']), summary['unknown'], eta))
+            human_size(summary['remaining']), summary['unknown'], eta)
+        if summary.get('record_pending'):
+            # 文件已保存但历史写入失败：不算“已完成”，提示用户可修复
+            text += ' · 记录待修复 %d' % summary['record_pending']
+        self.queue_summary.set(text)
 
     def jump_queue_tasks(self, task_ids=None):
         """插队优先下载：右键所指 / 勾选的等待中任务排到最前；不打断正在下载的任务。"""

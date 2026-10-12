@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """书目交互回归：真实 Tk 事件，HTTP/系统动作替换，数据限于临时目录。"""
 import os
+import time
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 from tests.zlib import test_gui_smoke as gui
@@ -19,6 +19,21 @@ class BookFeaturesTest(unittest.TestCase):
     prepare_mocks = button_fixture.ButtonAuditTest.prepare_mocks
     buttons = button_fixture.ButtonAuditTest.buttons
     click = button_fixture.ButtonAuditTest.click
+
+    def _wait_until(self, predicate, timeout=2.0, message="", attempt=None):
+        """轮询等待条件成立：避免固定 sleep 在整套测试运行时因负载而偶发超时。
+
+        attempt 每轮执行一次，用于反复触发希望观测的事件（如合成的悬浮）。
+        """
+        end = time.time() + timeout
+        while time.time() < end:
+            if attempt is not None:
+                attempt()
+            self.root.update()
+            time.sleep(0.02)
+            if predicate():
+                return True
+        self.fail(message or "等待条件超时")
 
     def test_newbooks_language_selection_requests_page_one_and_paging_keeps_language(self):
         from tkinter import ttk
@@ -123,6 +138,8 @@ class BookFeaturesTest(unittest.TestCase):
         self.app._show_newbooks(SearchPage(books=[book]))
         self.app._newbooks_loaded = True
         self.app.refresh_history()
+        self.assertTrue(self._wait_until(lambda: self.app.history_table.tree.get_children()),
+                        "历史列表应异步加载出结果")
         self.app._refresh_home_recent()
         task = self.ctx.downloads.prepare_task(book)
         self.ctx.downloads.queue.add(task)
@@ -191,12 +208,16 @@ class BookFeaturesTest(unittest.TestCase):
         rowheight = int(self.app.style.lookup("Treeview", "rowheight"))
         self.assertLess(self.app._cover_refs["s-1-a"].height(), rowheight)
         self.show()
-        self._pump(.2)  # 等待窗口 Configure 与布局完成，再模拟悬浮。
         tree = self.app.search_table.tree
         preview = self.app._cover_previews[0]
+        preview.HOVER_DELAY_MS = 30  # 实例级缩短延迟，仍走完整的 motion → after → show 路径
+        # 等窗口完成布局且目标行可见；物理鼠标的真实移动会取消悬浮定时器，所以每轮重发合成 Motion 直到预览出现。
+        self._wait_until(lambda: tree.winfo_ismapped() and bool(tree.bbox("s-1-a", "#0")),
+                         message="搜索表未完成布局")
         x, y, width, height = tree.bbox("s-1-a", "#0")
-        tree.event_generate("<Motion>", x=x + width // 2, y=y + height // 2)
-        self._pump(0.4)
+        hover = lambda: tree.event_generate("<Motion>", x=x + width // 2, y=y + height // 2)
+        self._wait_until(lambda: preview.window is not None, timeout=3.0,
+                         message="悬浮预览未出现", attempt=hover)
         self.assertIsNotNone(preview.window)
         self.assertGreater(preview.photo.height(), self.app._cover_refs["s-1-a"].height())
         tree.event_generate("<Leave>")
@@ -219,7 +240,7 @@ class BookFeaturesTest(unittest.TestCase):
         self.assertNotIn("disabled", self.app.newbooks_next.state())
         with mock.patch.object(self.app, "refresh_newbooks") as refresh:
             self.app.newbooks_next.invoke()
-        refresh.assert_called_once_with(force=False, page=3)
+        refresh.assert_called_once_with(force=False, page=3, source='page')
         with mock.patch.object(self.app, "run_async") as async_call:
             self.app.refresh_newbooks(force=True)
             first = async_call.call_args.kwargs

@@ -11,12 +11,11 @@
 
 from __future__ import annotations
 
-import os
+import concurrent.futures
 import threading
 import time
 from datetime import date
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse
 
 from . import config
 from . import errors as error_kinds
@@ -25,7 +24,6 @@ from .domains import DomainManager, normalize_domain, parse_allowed_domain
 from .errors import (
     AuthError,
     NotLoggedInError,
-    SessionExpiredError,
     ZlibError,
 )
 from .synchronization import account_operation
@@ -154,6 +152,8 @@ class AccountManager:
         self._write_lock = threading.RLock()
         self._reservations = {}
         self._reset_markers = set()
+        self._last_save = 0.0
+        self._dirty = False
         self.load()
 
     # —— 持久化 ——
@@ -187,6 +187,17 @@ class AccountManager:
             document = {"version": 1, "accounts": [a.record.to_dict() for a in self._accounts.values()]}
         with self._write_lock:
             save_accounts_document(document, self.paths)
+        self._last_save = time.monotonic()
+        self._dirty = False
+
+    # 高频的“最近使用时间”不逐次落盘：批量任务开始时避免几十次原子写。
+    SAVE_THROTTLE = 3.0
+
+    def save_throttled(self) -> None:
+        if time.monotonic() - self._last_save < self.SAVE_THROTTLE:
+            self._dirty = True
+            return
+        self.save()
 
     def _save_session(self, account: Account) -> None:
         snapshot = account.session_snapshot()
@@ -499,20 +510,34 @@ class AccountManager:
                  limit.daily_amount, limit.daily_allowed, limit.daily_remaining)
         return limit
 
-    def refresh_all(self, *, force: bool = True, only_enabled: bool = True) -> Dict[str, str]:
-        results: Dict[str, str] = {}
-        for account in self.accounts():
-            if only_enabled and not account.record.enabled:
-                continue
+    def refresh_all(self, *, force: bool = True, only_enabled: bool = True,
+                    max_workers: int = 4) -> Dict[str, str]:
+        """并发刷新多个账户；单个账户失败不影响其它账户。返回 {账户 id: 状态/错误文本}。"""
+        targets = [account for account in self.accounts()
+                   if not (only_enabled and not account.record.enabled)]
+        if not targets:
+            return {}
+
+        def one(account: Account) -> Tuple[str, str]:
             if not account.has_session:
                 account.set_status(AccountStatus.NOT_LOGGED_IN)
-                results[account.record.id] = AccountStatus.NOT_LOGGED_IN.label
-                continue
+                return account.record.id, AccountStatus.NOT_LOGGED_IN.label
             try:
                 self.refresh_status(account.record.id, force=force)
-                results[account.record.id] = account.status.label
+                return account.record.id, account.status.label
             except BaseException as exc:  # noqa: BLE001 - 单个账户失败不影响其它账户
-                results[account.record.id] = error_kinds.friendly_message(exc)
+                return account.record.id, error_kinds.friendly_message(exc)
+
+        workers = max(1, min(int(max_workers), len(targets)))
+        if workers == 1:
+            pairs = [one(account) for account in targets]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="zlib-refresh") as pool:
+                pairs = list(pool.map(one, targets))
+        results: Dict[str, str] = {}
+        for account_id, label in pairs:
+            results[account_id] = label
         self.save()
         return results
 
@@ -596,7 +621,7 @@ class AccountManager:
 
     def mark_used(self, account: Account) -> None:
         account.record.last_used_at = _now()
-        self.save()
+        self.save_throttled()
 
     def mark_download_success(self, account: Account, *, extension: str = "") -> None:
         account.record.last_success_at = _now()
@@ -625,5 +650,10 @@ class AccountManager:
         return len(enabled), len(usable), remaining
 
     def close(self) -> None:
+        if self._dirty:
+            try:
+                self.save()
+            except Exception:  # noqa: BLE001 - 退出时落盘失败不阻塞关闭
+                pass
         for account in self.accounts():
             account.close_client()

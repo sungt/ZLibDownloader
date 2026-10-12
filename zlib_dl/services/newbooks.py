@@ -39,7 +39,8 @@ class NewBookService:
 
     def fetch_today(self, *, force: bool = False, language_filter: str = "",
                     account=None, page: int = 1, year_from: Optional[int] = None,
-                    year_to: Optional[int] = None, languages=None, offline: bool = False) -> SearchPage:
+                    year_to: Optional[int] = None, languages=None, offline: bool = False,
+                    source: str = "manual") -> SearchPage:
         settings = self._settings_provider()
         today = date.today()
         start = today.year - 1 if year_from is None else int(year_from)
@@ -79,9 +80,16 @@ class NewBookService:
                                year_from=start, year_to=end, languages=languages, order="date")
         self._search.classify_books(result.books)
         self._search._apply_filter(result, wanted)
-        self._observe(result.books, languages=languages, wanted=wanted, year_from=start, year_to=end,
-                      when=time.time(), top=page == 1)
+        when = time.time()
+        new_ids = self._observe(result.books, languages=languages, wanted=wanted, year_from=start, year_to=end,
+                                when=when, top=page == 1)
+        # 只把“能确认此前尚未出现”的书算作新书：第一次刷新时全部书目都还没有记录，不应该响成一片
+        fresh = [book for book in result.books if (new_ids.get(book.id) or (0.0, 0.0))[1] > 0]
+        result.new_count = len(fresh)
+        result.new_titles = [book.title for book in fresh if book.title]
         self._order_by_arrival(result)
+        self._record_refresh(result, new_ids=new_ids, when=when, source=source, year_from=start, year_to=end,
+                             languages=languages, wanted=wanted)
         label = " + ".join(config.LANGUAGE_LABELS[c] for c in codes) if 'codes' in locals() else (
             "简繁中文" if wanted == config.LANGUAGE_ALL else config.LANGUAGE_LABELS[wanted])
         result.query = "%d–%d 年%s新书（按新增时间）" % (start, end, label)
@@ -109,15 +117,35 @@ class NewBookService:
         result.books = order_by_arrival(result.books, found)
 
     def _observe(self, books: List[Book], *, languages, wanted: str, year_from: int, year_to: int, when: float,
-                 top: bool) -> None:
+                 top: bool) -> Dict[str, Tuple[float, float]]:
+        if self.db is None:
+            return {}
+        try:
+            self._seed_from_cache()
+            return record_observation(self.db, books, languages=languages, wanted=wanted,
+                                      year_from=year_from, year_to=year_to, when=when, top=top)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("记录收录首次发现时间失败：%s", exc)
+            return {}
+
+    def _record_refresh(self, result: SearchPage, *, new_ids, when: float, source: str,
+                        year_from: int, year_to: int, languages, wanted: str) -> None:
+        """把这次刷新写入本机记录：时间、来源、书目和当日/累计统计（失败不影响取书）。"""
         if self.db is None:
             return
         try:
-            self._seed_from_cache()
-            record_observation(self.db, books, languages=languages, wanted=wanted,
-                               year_from=year_from, year_to=year_to, when=when, top=top)
+            summary = self.db.record_newbook_refresh(
+                refreshed_at=when, source=source, books=result.books, new_ids=new_ids,
+                year_from=year_from, year_to=year_to, languages=languages or (), wanted=wanted,
+                page=result.page, total_pages=result.total_pages, total_items=result.total_items)
         except Exception as exc:  # noqa: BLE001
-            log.warning("记录收录首次发现时间失败：%s", exc)
+            log.warning("写入收录刷新记录失败：%s", exc)
+            return
+        moment = datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M:%S")
+        log.info("最近收录刷新（%s）%s：成功，第 %d 页取到 %d 本（新出现 %d 本）；今日第 %d 次、共 %d 本；累计 %d 次、共 %d 本",
+                 config.REFRESH_SOURCE_LABELS.get(source, source or "手动"), moment, result.page,
+                 len(result.books), summary["new_count"], summary["today_count"], summary["today_books"],
+                 summary["total_refreshes"], summary["total_books"])
 
     def _seed_from_cache(self) -> None:
         """首次使用时，用缓存里保存过的历次收录列表回放，立刻得到已有书目的首次发现时间。"""
@@ -169,10 +197,11 @@ def _absent_from(book: Book, observation: dict) -> bool:
 
 
 def record_observation(db, books: Iterable[Book], *, languages, wanted: str, year_from: int, year_to: int,
-                       when: float, top: bool = True) -> None:
+                       when: float, top: bool = True) -> Dict[str, Tuple[float, float]]:
+    """写入一次列表观察；返回其中新出现书目的 (首次发现时间, 确认此前尚未出现的时间)。"""
     books = [b for b in books if _book_number(b)]
     if not books:
-        return
+        return {}
     known = db.newbook_arrivals([b.id for b in books])
     fresh = [b for b in books if b.id not in known]
     numbers = [_book_number(b) for b in books]
@@ -185,6 +214,7 @@ def record_observation(db, books: Iterable[Book], *, languages, wanted: str, yea
     db.record_newbook_observation(seen_at=when, languages=[str(x).lower() for x in languages or []], wanted=wanted,
                                   year_from=year_from, year_to=year_to, low=min(numbers), high=max(numbers),
                                   top=top, arrivals=arrivals)
+    return arrivals
 
 
 def order_by_arrival(books: List[Book], arrivals: Dict[str, Tuple[float, float]]) -> List[Book]:

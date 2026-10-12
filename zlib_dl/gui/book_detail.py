@@ -28,7 +28,7 @@ def show_detail(host, book):
     dialog.title('图书详情 - ' + (book.title or book.id))
     dialog.transient(host.root)
     dialog.geometry('900x650')
-    dialog.minsize(680, 480)
+    dialog.minsize(760, 480)
     # 布局：按钮行先固定在底部，简介区占剩余空间——高 DPI 或小窗口下按钮不再被挤出窗口
     controls = ttk.Frame(dialog, padding=(16, 8, 16, 16))
     controls.pack(side='bottom', fill='x')
@@ -171,10 +171,17 @@ def show_detail(host, book):
             dialog.destroy()
             if not planned:
                 host.show_page('queue')
+
+    def copy_title():
+        host._copy_book_titles([current()])
+        if hasattr(host, 'toast'):
+            host.toast('已复制书名', 'success')
+
     for text, callback, role, icon in [('下载此版本', lambda: enqueue(False), 'primary', 'download'),
         ('加入待开始队列', lambda: enqueue(True), 'accent', 'queue'),
         ('打开网页', lambda: host.open_book_page(current()), 'secondary', 'external'),
-        ('关注作者', lambda: host.save_search_preset(author=current().author), 'secondary', 'user')]:
+        ('关注作者', lambda: host.save_search_preset(author=current().author), 'secondary', 'user'),
+        ('复制书名', copy_title, 'secondary', 'copy')]:
         action_button(controls, text=text, command=callback, role=role, icon=icon).pack(side='left', padx=3)
     action_button(controls, text='关闭', command=dialog.destroy).pack(side='right')
     def work():

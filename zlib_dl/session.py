@@ -99,7 +99,7 @@ class SessionStore:
                 self.errors[account_id] = str(exc)
                 log.warning("账户 %s 无法读取加密会话：%s", account_id, exc)
                 return None
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            except (ValueError, KeyError, TypeError, AttributeError):
                 self.errors[account_id] = "会话文件损坏，请重新登录"
                 log.warning("账户 %s 的会话文件损坏，请重新登录", account_id)
                 corrupt = path + ".corrupt-%d" % int(time.time())

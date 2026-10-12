@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from . import config
 
@@ -88,6 +88,7 @@ class Book:
     edition: str = ""
     pages: str = ""
     rating: str = ""
+    douban_rating: str = ""   # 豆瓣评分（联网查询后缓存在本地，本字段用于当前会话显示）
     quality: str = ""
     formats: List[BookFormat] = field(default_factory=list)
 
@@ -178,6 +179,9 @@ class SearchPage:
     total_items: int = 0
     query: str = ""
     from_cache: bool = False
+    # 仅本次联网刷新填写，用于“发现新书”提示；不写入缓存
+    new_count: int = 0
+    new_titles: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -386,6 +390,7 @@ class DownloadTask:
     title: str = ""
     author: str = ""
     language: str = ""
+    language_classified: str = ""   # 本地语言/简繁归类（zh-Hans / zh-Hant / en / …）
     extension: str = ""
     filesize: int = 0
     md5: str = ""                    # 网站记录的原版本 MD5；仅当实际下载的就是该版本时用于校验
@@ -405,6 +410,7 @@ class DownloadTask:
     download_url: str = ""
     created_at: str = ""
     updated_at: str = ""
+    completed_at: str = ""   # 下载完成（文件落盘）的时间；旧任务记录可能为空
 
     @property
     def progress(self) -> float:
@@ -463,6 +469,8 @@ class Settings:
     download_dir: str = ""
     download_mode: str = "prefer"
     newbooks_filter: Dict[str, Any] = field(default_factory=dict)
+    newbooks_auto_refresh: int = 0   # 最近收录自动刷新间隔（分钟），0 = 关闭
+    newbooks_sort: str = "默认"      # 最近收录本页排序，选项见 gui/newbooks_tools.py
     format_preference: List[str] = field(default_factory=lambda: list(config.DEFAULT_FORMAT_PREFERENCE))
     language_filter: str = config.LANGUAGE_ALL
     max_concurrent: int = 1
@@ -473,6 +481,7 @@ class Settings:
     auto_detect_domain: bool = True
     refresh_quota_on_start: bool = True
     notify_on_complete: bool = True
+    notify_on_newbooks: bool = True
     cache_enabled: bool = True
     search_cache_ttl: int = config.SEARCH_CACHE_TTL
     resume_enabled: bool = True
@@ -483,21 +492,28 @@ class Settings:
     compact_nav: bool = False
     selection_click_mode: str = "checkbox"
     double_line_rows: bool = False
+    # Del 删除真实文件前是否确认；默认为 True，避免“点一行 + Del”误删已下载的电子书。
+    # 关闭后与旧版一致（不弹确认），只删记录的操作始终不弹确认。
+    confirm_delete_files: bool = True
     theme: str = "light"            # light / dark / system（跟随 Windows 应用模式）
     window_geometry: str = ""       # 上次关闭时的窗口尺寸与位置，WxH+X+Y
     window_zoomed: bool = False     # 上次关闭时是否最大化
+    today_done_geometry: str = ""   # “本程序今日完成”弹窗尺寸与位置，WxH+X+Y
+    refresh_log_geometry: str = ""  # “刷新记录”弹窗尺寸与位置，WxH+X+Y
     filename_template: str = ""     # 文件命名模板，空 = 网站原文件名；见 naming.py
     search_group_versions: bool = False  # 搜索结果合并同书不同文件
     after_download_action: str = "none"  # none / calibre / command；见 post_actions.py
     calibre_library: str = ""            # 空 = Calibre 当前默认书库
     after_download_command: str = ""
-    close_to_background: bool = False
     system_notifications: bool = False
     show_batch_plan: bool = True
     recent_searches: List[str] = field(default_factory=list)
     saved_searches: List[Dict[str, Any]] = field(default_factory=list)
     cover_cache_mb: int = 100
     cover_cache_days: int = 30
+    douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
+    queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
+    queue_year_filter: str = "全部"     # 下载队列年份筛选
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -527,6 +543,11 @@ class Settings:
             data["download_mode"] = "prefer"
         if not isinstance(data.get("newbooks_filter"), dict):
             data["newbooks_filter"] = {}
+        data["newbooks_sort"] = str(data.get("newbooks_sort") or "默认")
+        try:
+            data["newbooks_auto_refresh"] = max(0, min(1440, int(data.get("newbooks_auto_refresh", 0))))
+        except (TypeError, ValueError):
+            data["newbooks_auto_refresh"] = 0
         if not isinstance(data.get("table_layouts"), dict):
             data["table_layouts"] = {}
         data.setdefault("download_dir", defaults.download_dir)
@@ -542,6 +563,10 @@ class Settings:
         import re as _re
         if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("window_geometry") or "")):
             data["window_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("today_done_geometry") or "")):
+            data["today_done_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("refresh_log_geometry") or "")):
+            data["refresh_log_geometry"] = ""
         data["window_zoomed"] = bool(data.get("window_zoomed", False))
         data["search_group_versions"] = bool(data.get("search_group_versions", False))
         if data.get("after_download_action") not in ("none", "calibre", "command"):
@@ -553,8 +578,11 @@ class Settings:
             data["filename_template"] = ""
         if data.get("selection_click_mode") not in ("checkbox", "row"):
             data["selection_click_mode"] = "checkbox"
+        data["confirm_delete_files"] = bool(data.get("confirm_delete_files", True))
         for key in ("recent_searches", "saved_searches"):
             if not isinstance(data.get(key), list):
                 data[key] = []
             data[key] = data[key][:50]
+        data["queue_status_filter"] = str(data.get("queue_status_filter") or "全部")
+        data["queue_year_filter"] = str(data.get("queue_year_filter") or "全部")
         return cls(**data)

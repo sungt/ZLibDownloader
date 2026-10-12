@@ -1,11 +1,13 @@
 """本地书库独立于下载事件历史；文件状态、收藏、标签和阅读进度。"""
 import os
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
+from tkinter import ttk, messagebox
+from ..logs import log
 from ..models import Book
 from ..netutil import human_size
-from .widgets import DataTable, action_button
-from .table_tools import CheckSelection
+from ..services.douban import text_for
+from .widgets import DataTable, action_button, YEAR_FILTER_LABELS, year_filter_state
+from .table_tools import CheckSelection, deletion_rows
 
 
 class LibraryMixin:
@@ -23,6 +25,7 @@ class LibraryMixin:
         self.library_format = tk.StringVar(master=self.root, value='全部格式')
         self.library_read = tk.StringVar(master=self.root, value='全部阅读状态')
         self.library_favorite = tk.BooleanVar(master=self.root, value=False)
+        self.library_year_filter = tk.StringVar(master=self.root, value='全部')
         filters = ttk.Frame(parent)
         filters.pack(fill='x', pady=(0, 8))
         entry = ttk.Entry(filters, textvariable=self.library_query, width=20)
@@ -34,6 +37,11 @@ class LibraryMixin:
             combo.pack(side='left', padx=4)
             combo.bind('<<ComboboxSelected>>', lambda e: self.refresh_library(1))
         ttk.Checkbutton(filters, text='仅收藏', variable=self.library_favorite, command=lambda: self.refresh_library(1)).pack(side='left', padx=4)
+        ttk.Label(filters, text='年份：').pack(side='left', padx=(8, 0))
+        library_year = ttk.Combobox(filters, textvariable=self.library_year_filter, values=list(YEAR_FILTER_LABELS),
+                                    width=10, state='readonly')
+        library_year.pack(side='left', padx=3)
+        library_year.bind('<<ComboboxSelected>>', lambda e: self.refresh_library(1))
         action_button(filters, text='查询 / 扫描', icon='refresh', command=lambda: self.refresh_library(1)).pack(side='left', padx=4)
         actions = ttk.Frame(parent)
         actions.pack(fill='x', pady=(0, 8))
@@ -45,9 +53,10 @@ class LibraryMixin:
             button.pack(side='left', padx=3)
             self.library_action_buttons[label] = button
         self.library_table = DataTable(parent, [('checked', '选择', 44), ('status', '本地状态', 100), ('title', '书名', 280),
-            ('author', '作者', 120), ('year', '年份', 56), ('extension', '格式', 60), ('size', '大小', 80), ('read', '阅读', 64), ('tags', '标签', 120),
+            ('author', '作者', 120), ('douban_rating', '豆瓣评分', 72), ('year', '年份', 56), ('extension', '格式', 60), ('size', '大小', 80), ('read', '阅读', 64), ('tags', '标签', 120),
             ('path', '文件路径', 340)], height=18, on_double_click=self.library_double_click)
         self.library_table.frame.pack(fill='both', expand=True)
+        self.library_table.tree.bind('<Delete>', self._library_delete_selected)
         self.library_table.set_empty_state('书库里没有符合条件的书。\n下载完成的书会自动收入书库。',
                                            action_text='去搜索', command=lambda: self.show_page('search'), icon='search')
         self.library_table.configure_layout(['checked', 'status', 'title', 'year', 'extension', 'read', 'tags'])
@@ -72,7 +81,8 @@ class LibraryMixin:
     def refresh_library(self, page=None):
         fmt, state = self.library_format.get(), self.library_read.get()
         filters = dict(query=self.library_query.get().strip(), extension='' if fmt == '全部格式' else fmt,
-            read_state='' if state == '全部阅读状态' else state, favorite=self.library_favorite.get())
+            read_state='' if state == '全部阅读状态' else state, favorite=self.library_favorite.get(),
+            year_state=year_filter_state(self.library_year_filter.get()))
         page = max(1, page or self._library_page)
         self._library_request += 1
         request = self._library_request
@@ -97,7 +107,7 @@ class LibraryMixin:
                 iid = 'lib-' + str(record['id'])
                 self._library_records[iid] = record
                 self.library_table.add(('本地可用' if record['exists'] else '文件缺失',
-                    ('★ ' if record['favorite'] else '') + record['title'], record['author'], record.get('year') or '',
+                    ('★ ' if record['favorite'] else '') + record['title'], record['author'], text_for(record['title'], record['author']), record.get('year') or '',
                     record['extension'].upper(),
                     human_size(record['filesize']), record['read_state'], record['tags'], record['file_path']), iid=iid,
                     tags=('downloaded',) if record['exists'] else ('download_missing',))
@@ -190,3 +200,45 @@ class LibraryMixin:
                 self.ctx.db.delete_download(record['book_id'], record['book_hash'], record['extension'])
         self.refresh_library()
         self._refresh_book_download_markers()
+
+    def _library_delete_selected(self, event=None):
+        """书库按 Del：删除勾选行；未勾选时删除点击（焦点）行。
+
+        只删记录（文件已缺失）不弹确认；要真的把存在的文件移进回收站时，
+        默认弹一次确认——“点一行 + Del”很容易误触，电子书重新下载需要消耗额度。
+        可在“设置 → 界面”关掉确认，恢复旧版的一次性删除。
+        """
+        records = [self._library_records[iid] for iid in deletion_rows(self.library_table)
+                   if iid in self._library_records]
+        if not records:
+            return 'break'
+        files = [r['file_path'] for r in records if r.get('file_path') and os.path.isfile(r['file_path'])]
+        if files and getattr(self.ctx.settings, 'confirm_delete_files', True):
+            if not messagebox.askyesno(
+                    '删除书库文件',
+                    '把勾选的 %d 个文件移入回收站，并删除对应书库记录？\n\n'
+                    '文件可从回收站恢复，但重新下载需要重新消耗账户额度。\n'
+                    '（可在“设置 → 界面”关闭此确认）' % len(files), parent=self.root):
+                return 'break'
+        if files:
+            from ..data_tools import recycle_files
+            try:
+                recycle_files(files)
+            except Exception as exc:  # noqa: BLE001
+                log.warning('移入回收站失败：%s', exc)
+                messagebox.showerror('删除文件', '文件未能移入回收站：%s' % exc, parent=self.root)
+                return 'break'
+        failures = []
+        for record in records:
+            try:
+                self.ctx.db.delete_download(record['book_id'], record['book_hash'], record['extension'])
+            except Exception as exc:  # noqa: BLE001
+                log.warning('删除书库记录失败：%s', exc)
+                failures.append(record)
+        self.refresh_library()
+        self._refresh_book_download_markers()
+        self._refresh_home_recent()
+        if failures:
+            messagebox.showerror('删除书库记录', '%d 条记录未能删除，请检查数据目录权限后重试。' % len(failures),
+                                 parent=self.root)
+        return 'break'

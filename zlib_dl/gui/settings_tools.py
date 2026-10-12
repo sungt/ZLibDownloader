@@ -1,7 +1,7 @@
 """分组设置、显式校验、未保存状态与后台应用。"""
 import os
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 from urllib.parse import urlparse
 from .. import config
 from ..domains import parse_allowed_domain
@@ -26,7 +26,7 @@ def choice_value(field, label):
 
 
 EXTRA_FIELDS = ('filename_template', 'after_download_action', 'calibre_library', 'after_download_command', 'font_size', 'density', 'compact_nav', 'selection_click_mode', 'double_line_rows',
-    'close_to_background', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days')
+    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'confirm_delete_files')
 
 
 def snapshot(host):
@@ -135,9 +135,9 @@ def build_settings(host, parent):
     update_preview()
 
     # 下载完成后的动作
-    action = field(frame, 10, '下载完成后', 'after_download_action',
-                   choice_label('after_download_action', settings.after_download_action),
-                   choices=list(CHOICE_LABELS['after_download_action'].values()))
+    field(frame, 10, '下载完成后', 'after_download_action',
+          choice_label('after_download_action', settings.after_download_action),
+          choices=list(CHOICE_LABELS['after_download_action'].values()))
     ttk.Label(frame, text='Calibre 书库').grid(row=11, column=0, sticky='w', pady=6)
     library_row = ttk.Frame(frame)
     library_row.grid(row=11, column=1, sticky='ew', pady=6)
@@ -168,8 +168,8 @@ def build_settings(host, parent):
         ('启动时刷新账户额度', 'refresh_quota', settings.refresh_quota_on_start),
         ('下载完成时响铃与标题提示', 'notify', settings.notify_on_complete),
         ('下载完成时 Windows 通知（由系统通知设置决定显示）', 'system_notifications', settings.system_notifications),
-        ('启动时继续因退出而中断的任务（手动暂停仍保持暂停）', 'auto_resume', settings.auto_resume),
-        ('关闭窗口后保持后台下载（再次启动可唤回；侧栏可明确退出）', 'close_to_background', settings.close_to_background)]):
+        ('最近收录发现新书时响铃并在托盘处提示（窗口在后台也提示）', 'notify_on_newbooks', settings.notify_on_newbooks),
+        ('启动时继续因退出而中断的任务（手动暂停仍保持暂停）', 'auto_resume', settings.auto_resume)]):
         switch(frame, i, label, attr, value)
     frame=frames['界面']
     field(frame, 0, '配色主题（立即应用）', 'theme', THEME_LABELS[settings.theme], choices=list(THEME_LABELS.values()))
@@ -184,21 +184,25 @@ def build_settings(host, parent):
               style='Muted.TLabel', wraplength=650).grid(row=5, column=0, columnspan=2, sticky='w', pady=6)
     switch(frame, 6, '收窄左侧导航', 'compact_nav', settings.compact_nav)
     switch(frame, 7, '双行高度（留出长书名与版本信息空间）', 'double_line_rows', settings.double_line_rows)
-    ttk.Label(frame, text='键盘：Ctrl+F 搜索 · 空格勾选 · Shift 范围 · Ctrl+A 全选本页 · Esc 取消选择 · Shift+F10 菜单 · Ctrl+Enter 下载', wraplength=650).grid(row=8, column=0, columnspan=2, sticky='w', pady=8)
+    switch(frame, 8, '按 Del 删除书库文件前先确认（关闭后与旧版一致，直接移入回收站）',
+           'confirm_delete_files', settings.confirm_delete_files)
+    ttk.Label(frame, text='键盘：Ctrl+F 搜索 · 空格勾选 · Shift 范围 · Ctrl+A 全选本页 · Esc 取消选择 · Shift+F10 菜单 · Ctrl+Enter 下载', wraplength=650).grid(row=9, column=0, columnspan=2, sticky='w', pady=8)
     frame=frames['数据']
     switch(frame, 0, '启用搜索缓存', 'cache', settings.cache_enabled)
     field(frame, 1, '搜索缓存秒数（0–86400）', 'cache_ttl', settings.search_cache_ttl)
     field(frame, 2, '封面缓存容量 MiB（20–500）', 'cover_cache_mb', settings.cover_cache_mb)
     field(frame, 3, '封面缓存保留天数（1–365）', 'cover_cache_days', settings.cover_cache_days)
+    switch(frame, 4, '在书单中显示豆瓣评分（联网获取，结果缓存在本地）', 'douban_ratings', settings.douban_ratings)
     for row, actions in enumerate([
         [('备份数据', host.backup_data), ('恢复备份', host.restore_data), ('打开数据目录', lambda: host.open_directory(host.ctx.paths.root))],
-        [('清除搜索缓存', host.clear_search_cache), ('清除封面缓存', host.clear_cover_cache), ('脱敏诊断包', host.preview_diagnostics)]],4):
+        [('清除搜索缓存', host.clear_search_cache), ('清除封面缓存', host.clear_cover_cache), ('清除豆瓣评分缓存', host.clear_douban_cache),
+         ('立即重试评分查询', host.retry_douban_now), ('脱敏诊断包', host.preview_diagnostics)]], 5):
         controls=ttk.Frame(frame)
         controls.grid(row=row, column=0, columnspan=2, sticky='w', pady=10)
         for label, callback in actions:
             action_button(controls, text=label, command=callback).pack(side='left', padx=3)
     ttk.Label(frame, text='备份包含设置、书库、历史、队列和布局；排除登录会话和代理认证，不包含电子书。\n数据目录：' + host.ctx.paths.root,
-        wraplength=680).grid(row=6, column=0, columnspan=2, sticky='w', pady=8)
+        wraplength=680).grid(row=7, column=0, columnspan=2, sticky='w', pady=8)
     for var in host._settings_variables.values():
         var.trace_add('write', lambda *args: mark_dirty(host))
     finish_sync(host)
@@ -225,7 +229,6 @@ def finish_sync(host):
 def save_settings(host, *, on_saved=None):
     if getattr(host, '_settings_saving', False):
         return False
-    from ..models import Settings
     try:
         values = snapshot(host)
         numbers = {'max_concurrent': (1,3), 'timeout': (5,300), 'retries': (0,10), 'cache_ttl': (0,86400),
@@ -276,11 +279,13 @@ def save_settings(host, *, on_saved=None):
         host.settings_save_button.configure(state='normal')
         host._sync_settings_controls()
         setup_theme(host.root, settings)
-        host.nav_frame.configure(width=host.nav_width())
+        host.nav_panel.apply_width(host.nav_width())
         host.update_theme_toggle()
         host.search_download_mode_var.set(config.DOWNLOAD_MODES[settings.download_mode])
         host.newbooks_download_mode_var.set(config.DOWNLOAD_MODES[settings.download_mode])
         host.ctx.covers.configure_limits(settings.cover_cache_mb, settings.cover_cache_days)
+        if hasattr(host, '_schedule_douban_ratings'):
+            host._schedule_douban_ratings()
         host.settings_save_hint.set('已保存并应用 %d 项设置；书库可修复移动后的文件路径' % len(changes))
         if on_saved:
             on_saved()

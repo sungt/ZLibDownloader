@@ -4,15 +4,15 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
+import time
 import unittest
 
 from tests.zlib.fake_http import FakeResponse, FakeSession, json_response
 from zlib_dl import config
 from zlib_dl.cache import CoverCache, SearchCache, search_cache_key
 from zlib_dl.client import ZLibraryClient
-from zlib_dl.errors import NotLoggedInError, ParseError, HTTPStatusError
+from zlib_dl.errors import HTTPStatusError
 from zlib_dl.language import classify_language, detect_chinese_variant, matches_filter
 from zlib_dl.models import Book, Settings
 from zlib_dl.services.newbooks import NewBookService, seconds_until_midnight
@@ -143,6 +143,52 @@ class CoverCacheTest(unittest.TestCase):
         self.session.add("GET", "https://covers.example/c.jpg",
                          FakeResponse(200, b"x", {"Content-Type": "image/jpeg"}))
         self.assertIsNone(cache.get("https://covers.example/c.jpg"))
+
+    def test_failed_stream_cleans_part_file(self):
+        def broken_chunks():
+            yield b"x" * 100
+            raise OSError("连接中断")
+
+        self.session.add("GET", "https://covers.example/broken.jpg",
+                         FakeResponse(200, b"", {"Content-Type": "image/jpeg"}, chunks=broken_chunks))
+        cache = CoverCache(self._tmp.name, session=self.session)
+        self.assertIsNone(cache.get("https://covers.example/broken.jpg"))
+        self.assertEqual([name for name in os.listdir(self._tmp.name) if name.endswith(".part")], [],
+                         "下载失败不应留下 .part 垃圾")
+
+    def test_trim_is_throttled_but_eventually_runs(self):
+        cache = CoverCache(self._tmp.name, session=self.session)
+        calls = []
+        original_trim = cache.trim
+
+        def counting_trim():
+            calls.append(1)
+            return original_trim()
+
+        cache.trim = counting_trim
+        for name in ("a", "b", "c"):
+            self.session.add("GET", "https://covers.example/%s.jpg" % name,
+                             FakeResponse(200, self._png(), {"Content-Type": "image/jpeg"}))
+        cache.get("https://covers.example/a.jpg")
+        self.assertEqual(len(calls), 1)
+        cache.get("https://covers.example/b.jpg")
+        self.assertEqual(len(calls), 1, "间隔内不应重复扫描整个缓存目录")
+        cache._last_trim -= CoverCache.TRIM_INTERVAL + 1
+        cache.get("https://covers.example/c.jpg")
+        self.assertEqual(len(calls), 2, "超过间隔后应再次清理")
+
+    def test_trim_removes_stale_part_files(self):
+        cache = CoverCache(self._tmp.name)
+        stale = os.path.join(self._tmp.name, "stale.part")
+        fresh = os.path.join(self._tmp.name, "fresh.part")
+        for path in (stale, fresh):
+            with open(path, "wb") as handle:
+                handle.write(b"x")
+        old = time.time() - CoverCache.PART_TTL - 10
+        os.utime(stale, (old, old))
+        cache.trim()
+        self.assertFalse(os.path.exists(stale), "超期的 .part 应被清理")
+        self.assertTrue(os.path.exists(fresh), "未超期的 .part 保留给正在进行的下载")
 
 
 class SearchServiceTest(unittest.TestCase):

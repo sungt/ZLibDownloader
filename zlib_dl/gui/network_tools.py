@@ -1,7 +1,5 @@
 """读请求连接诊断；不登录、不消耗下载额度。"""
-from tkinter import messagebox
 from urllib.parse import urlparse
-from .. import config
 from ..domains import parse_allowed_domain
 from ..errors import ZlibError
 from ..secrets import redact
