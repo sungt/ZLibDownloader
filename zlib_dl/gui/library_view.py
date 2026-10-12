@@ -8,6 +8,7 @@ from ..netutil import human_size
 from ..services.douban import text_for
 from .widgets import DataTable, action_button, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import CheckSelection, deletion_rows
+from ..services.rename import apply_rename, describe, plan_rename
 
 
 class LibraryMixin:
@@ -26,6 +27,12 @@ class LibraryMixin:
         self.library_read = tk.StringVar(master=self.root, value='全部阅读状态')
         self.library_favorite = tk.BooleanVar(master=self.root, value=False)
         self.library_year_filter = tk.StringVar(master=self.root, value='全部')
+        # 高级筛选（v1.10）：ISBN、出版年区间、文件大小区间；默认空 = 不过滤
+        self.library_isbn = tk.StringVar(master=self.root)
+        self.library_year_from = tk.StringVar(master=self.root)
+        self.library_year_to = tk.StringVar(master=self.root)
+        self.library_size_from = tk.StringVar(master=self.root)
+        self.library_size_to = tk.StringVar(master=self.root)
         filters = ttk.Frame(parent)
         filters.pack(fill='x', pady=(0, 8))
         entry = ttk.Entry(filters, textvariable=self.library_query, width=20)
@@ -43,12 +50,14 @@ class LibraryMixin:
         library_year.pack(side='left', padx=3)
         library_year.bind('<<ComboboxSelected>>', lambda e: self.refresh_library(1))
         action_button(filters, text='查询 / 扫描', icon='refresh', command=lambda: self.refresh_library(1)).pack(side='left', padx=4)
+        action_button(filters, text='高级筛选', icon='search', command=self.library_advanced_filters).pack(side='left', padx=4)
         actions = ttk.Frame(parent)
         actions.pack(fill='x', pady=(0, 8))
         self.library_action_buttons = {}
-        for label, callback, icon in [('打开文件', self.library_open, 'book'), ('修复路径', self.library_relink, 'folder'),
+        for label, callback, icon in [('预览', self.library_preview, 'book'), ('打开文件', self.library_open, 'book'),
+            ('修复路径', self.library_relink, 'folder'),
             ('收藏 / 取消', self.library_toggle_favorite, 'check'), ('标签与阅读', self.library_edit, 'edit'),
-            ('更多操作', self.library_more_menu, 'settings')]:
+            ('按模板重排', self.library_rename_by_template, 'edit'), ('更多操作', self.library_more_menu, 'settings')]:
             button = action_button(actions, text=label, icon=icon, command=callback)
             button.pack(side='left', padx=3)
             self.library_action_buttons[label] = button
@@ -82,7 +91,10 @@ class LibraryMixin:
         fmt, state = self.library_format.get(), self.library_read.get()
         filters = dict(query=self.library_query.get().strip(), extension='' if fmt == '全部格式' else fmt,
             read_state='' if state == '全部阅读状态' else state, favorite=self.library_favorite.get(),
-            year_state=year_filter_state(self.library_year_filter.get()))
+            year_state=year_filter_state(self.library_year_filter.get()),
+            isbn=self.library_isbn.get().strip(),
+            year_from=self.library_year_from.get().strip(), year_to=self.library_year_to.get().strip(),
+            min_size=self._parse_size(self.library_size_from.get()), max_size=self._parse_size(self.library_size_to.get()))
         page = max(1, page or self._library_page)
         self._library_request += 1
         request = self._library_request
@@ -130,12 +142,26 @@ class LibraryMixin:
             button.configure(state='normal' if enabled else 'disabled')
 
     def library_double_click(self, event):
+        """双击：EPUB 走内置预览，其它格式仍交给系统默认程序。"""
         tree = self.library_table.tree
         if tree.identify_column(event.x) != '#1':
             record = self._library_records.get(tree.identify_row(event.y))
             if record:
-                self.open_path(record['file_path'])
+                path = record['file_path'] or ''
+                if os.path.splitext(path)[1].lower() == '.epub' and os.path.isfile(path):
+                    self.preview_epub(path, record.get('title') or '')
+                else:
+                    self.open_path(path)
         return 'break'
+
+    def library_preview(self):
+        """内置预览选中的 EPUB（只读解析，不改文件、不联网）。"""
+        records = self.selected_library()
+        if not records:
+            self.toast('请先选择一本书', 'warning')
+            return
+        record = records[0]
+        self.preview_epub(record['file_path'], record.get('title') or '')
 
     def library_open(self):
         records = self.selected_library()
@@ -149,6 +175,67 @@ class LibraryMixin:
             return
         self._relink_downloaded_book(self.library_book(records[0]))
         self.refresh_library()
+
+    @staticmethod
+    def _parse_size(text):
+        """把“2”“2M”“500K”“1.5G”转成字节；无法识别返回 0（=不过滤）。"""
+        text = str(text or "").strip().lower().replace("字节", "").replace("b", "")
+        if not text:
+            return 0
+        import re as _re
+        match = _re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmg]?)", text)
+        if not match:
+            return 0
+        scale = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[match.group(2)]
+        return int(float(match.group(1)) * scale)
+
+    def library_advanced_filters(self):
+        """ISBN / 出版年区间 / 文件大小区间的高级筛选。"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title('高级筛选')
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill='both', expand=True)
+
+        def add_row(row, label, first, second=None, hint=''):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky='w', pady=5)
+            entry = ttk.Entry(body, textvariable=first, width=18)
+            entry.grid(row=row, column=1, sticky='w', pady=5)
+            if second is not None:
+                ttk.Label(body, text='～').grid(row=row, column=2, padx=4)
+                ttk.Entry(body, textvariable=second, width=18).grid(row=row, column=3, sticky='w', pady=5)
+            if hint:
+                ttk.Label(body, text=hint, style='Muted.TLabel').grid(row=row, column=4, sticky='w', padx=(10, 0))
+            return entry
+
+        isbn_entry = add_row(0, 'ISBN', self.library_isbn, hint='可带或不带连字符')
+        add_row(1, '出版年', self.library_year_from, self.library_year_to, hint='如 2000～2010')
+        add_row(2, '文件大小', self.library_size_from, self.library_size_to, hint='如 1M～20M，留空不限')
+
+        def apply_filters(event=None):
+            for text, var in ((self.library_year_from.get(), self.library_year_from),
+                              (self.library_year_to.get(), self.library_year_to)):
+                if text.strip() and not text.strip().isdigit():
+                    messagebox.showinfo('高级筛选', '出版年要填整数，例如 2005。', parent=dialog)
+                    return
+            dialog.destroy()
+            self.refresh_library(1)
+
+        def reset():
+            for var in (self.library_isbn, self.library_year_from, self.library_year_to,
+                        self.library_size_from, self.library_size_to):
+                var.set('')
+            dialog.destroy()
+            self.refresh_library(1)
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=3, column=0, columnspan=5, sticky='e', pady=(14, 0))
+        action_button(buttons, text='重置', command=reset).pack(side='left', padx=4)
+        action_button(buttons, text='应用筛选', icon='check', command=apply_filters).pack(side='left', padx=4)
+        dialog.bind('<Return>', apply_filters)
+        dialog.bind('<Escape>', lambda event: dialog.destroy())
+        isbn_entry.focus_set()
 
     def library_toggle_favorite(self):
         for record in self.selected_library():
@@ -181,6 +268,10 @@ class LibraryMixin:
         menu.add_command(label='删除书库记录（保留文件）', command=lambda: self.library_delete(False), state='normal' if records else 'disabled')
         menu.add_command(label='移入回收站（保留缺失记录）', command=lambda: self.library_delete(True), state='normal' if records else 'disabled')
         menu.add_command(label='导出选中书单', command=lambda: self.export_book_list([self.library_book(r) for r in records]), state='normal' if records else 'disabled')
+        menu.add_command(label='内置预览（EPUB）', command=self.library_preview,
+                         state='normal' if len(records) == 1 else 'disabled')
+        menu.add_separator()
+        menu.add_command(label='按当前命名模板重排文件…', command=self.library_rename_by_template)
         x, y = self.root.winfo_pointerxy()
         menu.post(x, y)
         self.library_more = menu
@@ -242,3 +333,127 @@ class LibraryMixin:
             messagebox.showerror('删除书库记录', '%d 条记录未能删除，请检查数据目录权限后重试。' % len(failures),
                                  parent=self.root)
         return 'break'
+
+    # —— 按命名模板重排已下载文件（§4.4） ——
+
+    def library_rename_by_template(self):
+        """按当前命名模板重排书库文件：先预览计划，确认后才移动。
+
+        处理的是整个书库（不只是当前页/当前勾选）：改模板后旧文件不统一，
+        要一次全排；页面上无法一次装下 5 万条，所以用后台线程取记录、弹窗预览。
+        """
+        template = (getattr(self.ctx.settings, 'filename_template', '') or '').strip()
+        if not template:
+            messagebox.showinfo('按模板重排', '还没有设置命名模板。\n请先到“设置 → 下载与格式”填写模板并保存。',
+                                parent=self.root)
+            return
+        base_dir = self.ctx.settings.download_dir or ''
+        if not base_dir:
+            messagebox.showinfo('按模板重排', '还没有设置保存目录。', parent=self.root)
+            return
+
+        def work():
+            records, _ = self.ctx.db.library(limit=1000000, offset=0)
+            return plan_rename(records, base_dir=base_dir, template=template)
+
+        def done(plan):
+            self._show_rename_plan(plan)
+
+        self.run_async(work, on_done=done, name='计算重排计划')
+
+    def _show_rename_plan(self, plan):
+        from ..naming import preview as template_preview
+        dialog = tk.Toplevel(self.root)
+        dialog.title('按模板重排文件')
+        dialog.transient(self.root)
+        dialog.minsize(760, 420)
+        if not self._restore_dialog_geometry(dialog, getattr(self.ctx.settings, 'rename_plan_geometry', '')):
+            dialog.geometry('980x600')
+        ttk.Label(dialog, text='模板：%s' % plan.template, style='Heading.TLabel',
+                  padding=(14, 12, 14, 2)).pack(anchor='w')
+        ttk.Label(dialog, text='示例：%s' % template_preview(plan.template),
+                  style='Muted.TLabel', padding=(14, 0, 14, 6)).pack(anchor='w')
+        summary = '将移动 %d 个文件；已符合模板 %d 个；跳过 %d 个' % (
+            len(plan.moves), len(plan.unchanged), len(plan.skipped))
+        ttk.Label(dialog, text=summary, padding=(14, 0, 14, 6)).pack(anchor='w')
+        table = DataTable(dialog, columns=[('state', '状态', 90), ('title', '书名', 200),
+                                           ('before', '现在的位置', 300), ('after', '重排后', 300)], height=14)
+        table.frame.pack(fill='both', expand=True, padx=14)
+        table.configure_layout(['state', 'title', 'before', 'after'],
+                               saved=self.ctx.settings.table_layouts.get('rename_plan'),
+                               on_change=lambda layout: self._save_table_layout('rename_plan', layout))
+        for index, item in enumerate(plan.items):
+            if item.skipped:
+                state = '跳过'
+            elif item.changed:
+                state = '移动' + ('（重名）' if item.conflict else '')
+            else:
+                state = '已符合'
+            table.add((state, item.title, describe(item, base_dir=plan.base_dir),
+                       describe(item, base_dir=plan.base_dir) if not item.changed else
+                       os.path.relpath(item.target, plan.base_dir) if not item.target.startswith('..') else item.target),
+                      tags=(('odd',) if index % 2 else ()))
+        if not plan.items:
+            table.set_empty_state('书库里没有可处理的记录。')
+
+        footer = ttk.Frame(dialog, padding=(14, 8, 14, 12))
+        footer.pack(fill='x')
+        status = tk.StringVar(master=self.root, value='')
+        ttk.Label(footer, textvariable=status, style='Muted.TLabel').pack(side='left')
+
+        # 记住弹窗尺寸/位置：拖动或缩放时记录，关闭时写回设置（与“今日完成”一致）
+        geometry_state = {'value': ''}
+
+        def remember_geometry(event):
+            if event.widget is dialog:
+                geometry_state['value'] = dialog.geometry()
+
+        def save_geometry():
+            value = geometry_state['value']
+            if value and value != getattr(self.ctx.settings, 'rename_plan_geometry', ''):
+                self.ctx.settings.rename_plan_geometry = value
+                try:
+                    self.ctx.config_manager.save(self.ctx.settings)
+                except OSError as exc:
+                    log.warning('保存重排窗口尺寸失败：%s', exc)
+
+        def close():
+            save_geometry()
+            dialog.destroy()
+
+        dialog.bind('<Configure>', remember_geometry, add='+')
+        dialog.bind('<Destroy>', lambda event: save_geometry() if event.widget is dialog else None, add='+')
+
+        def execute():
+            moves = plan.moves
+            if not moves:
+                messagebox.showinfo('按模板重排', '没有需要移动的文件。', parent=dialog)
+                return
+            if not messagebox.askyesno('按模板重排',
+                                       '将移动 %d 个文件，并更新书库记录。\n重名会自动加序号，不会覆盖已有文件。\n\n继续？' % len(moves),
+                                       parent=dialog):
+                return
+            confirm_button.configure(state='disabled')
+            status.set('正在移动 %d 个文件…' % len(moves))
+
+            def work():
+                return apply_rename(plan, update_path=lambda record_id, path: self.ctx.db.relink_download(record_id, path))
+
+            def done(result):
+                dialog.destroy()
+                self.refresh_library()
+                self._refresh_home_recent()
+                message = '已移动 %d 个文件' % result['moved']
+                if result['skipped']:
+                    message += '；跳过 %d 个' % result['skipped']
+                if result['failed']:
+                    message += '；%d 个失败（详见日志）' % result['failed']
+                self.toast(message, 'warning' if result['failed'] else 'success')
+
+            self.run_async(work, on_done=done, name='按模板重排文件')
+
+        confirm_button = action_button(footer, text='开始重排', icon='check', command=execute)
+        confirm_button.pack(side='right')
+        action_button(footer, text='关闭', command=close).pack(side='right', padx=6)
+        dialog.protocol('WM_DELETE_WINDOW', close)
+        dialog.bind('<Escape>', lambda e: close())

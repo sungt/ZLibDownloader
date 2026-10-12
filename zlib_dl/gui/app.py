@@ -28,11 +28,13 @@ from .history_view import HistoryMixin
 from .home_view import HomeMixin
 from .logs_view import LogsMixin
 from .newbooks_view import NewBooksMixin
+from .notices_view import NoticesMixin
 from .queue_view import QueueMixin
 from .search_view import SearchMixin
 from .search_tools import SearchToolsMixin
 from .library_view import LibraryMixin
 from .data_actions import DataActionsMixin
+from .epub_preview import EpubPreviewMixin
 from .about_view import AboutMixin
 from .settings_view import SettingsMixin
 from .widgets import action_button, set_button_role, setup_theme, show_busy, install_input_context_menu
@@ -47,8 +49,8 @@ from .taskbar import TaskbarProgress
 from .tray import TrayIcon, newbook_notice, play_notice_sound
 
 
-class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
-                   AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
+class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
+                   EpubPreviewMixin, AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         self.root = root
         self.ctx = context
@@ -298,6 +300,11 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.statusbar = StatusBar(self, body, scale=self._ui_scale)
         self.statusbar.frame.pack(side="bottom", fill="x")
         self.statusbar.attach_badge(scroller, self._nav_buttons["queue"])
+        # 通知未读角标：与队列角标同样挂在导航按钮右上角，由 _update_notice_badge 维护
+        from tkinter import ttk as _ttk
+        self.notice_button = self._nav_buttons.get("notices")
+        self.notice_badge = _ttk.Label(scroller, style="NavBadge.TLabel")
+        self._update_notice_badge()
         self.status_vars = self.statusbar.vars
         self.page_container.pack(fill="both", expand=True, padx=22, pady=(18, 12))
 
@@ -574,6 +581,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._update_tray_tooltip(stats)
             self._refresh_queue_rows_live()
             self.update_queue_summary()
+            if getattr(self.ctx, "notices", None) is not None and self.ctx.notices.unread():
+                self._update_notice_badge()   # 窗口从托盘恢复时重新摆角标
             if self.current_page == 'home':
                 self._refresh_home_cards(stats)
         except Exception as exc:  # noqa: BLE001
@@ -686,6 +695,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._refresh_home_recent()
             if self.current_page == 'library':
                 self.refresh_library()
+        if kind == "task_updated" and model.status == TaskStatus.FAILED.value:
+            self._record_failure_notice(model)
         if kind in ("task_added", "task_updated"):
             self._refresh_book_download_markers()
 
@@ -752,6 +763,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             log.debug('系统通知未显示：%s', exc)
 
     def _notify_download_complete(self, task: DownloadTask) -> None:
+        self._add_notice("complete", task.title or task.book_id,
+                         "%s · %s" % (task.extension.upper() or "文件", task.account_name or task.account_id or ""),
+                         task_id=task.id)
         if self.ctx.settings.system_notifications:
             self._system_notify('ZLibrary 下载完成', task.title or task.book_id)
         if not self.ctx.settings.notify_on_complete:
@@ -764,6 +778,50 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         except Exception:
             pass
 
+    def _record_failure_notice(self, task: DownloadTask) -> None:
+        """失败只进通知中心，不弹窗打断；重试成功的书会自动被新的完成通知覆盖视线。"""
+        detail = task.error or "下载失败"
+        if task.retries:
+            detail = "%s（已重试 %d 次）" % (detail, task.retries)
+        self._add_notice("failed", task.title or task.book_id, detail, task_id=task.id)
+
+    def _add_notice(self, kind: str, title: str, detail: str = "", *, task_id: str = "") -> None:
+        """写通知中心并刷新侧栏角标；本身不弹窗，不阻断下载。"""
+        center = getattr(self.ctx, "notices", None)
+        if center is None:
+            return
+        try:
+            center.add(kind, title, detail, task_id=task_id)
+        except Exception as exc:  # noqa: BLE001 - 通知失败不能影响下载
+            log.debug("写入通知中心失败：%s", exc)
+            return
+        try:
+            self._update_notice_badge()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("刷新通知角标失败：%s", exc)
+
+    def _update_notice_badge(self) -> None:
+        badge = getattr(self, "notice_badge", None)
+        if badge is None:
+            return
+        unread = self.ctx.notices.unread() if getattr(self.ctx, "notices", None) is not None else 0
+        if unread:
+            badge.configure(text="%d" % min(unread, 99), style="NavBadge.TLabel")
+            self._place_notice_badge()
+        else:
+            badge.place_forget()
+
+    def _place_notice_badge(self) -> None:
+        badge = getattr(self, "notice_badge", None)
+        button = getattr(self, "notice_button", None)
+        if badge is None or button is None or not button.winfo_ismapped():
+            return
+        try:
+            badge.place(in_=button, relx=1.0, rely=0.5, x=-6, anchor="e")
+            badge.lift()
+        except Exception:  # noqa: BLE001 - 按钮不可见时不显示角标
+            pass
+
     def _notify_newbooks_found(self, page) -> None:
         """联网刷新确认出现新书：响铃 + 托盘气泡（设置可关）。"""
         try:
@@ -774,6 +832,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             return
         titles = list(getattr(page, "new_titles", ()) or ())
         log.info("最近收录发现 %d 本新书：%s", count, "、".join(titles[:5]) or "（无书名）")
+        self._add_notice("newbooks", "发现 %d 本新书" % count, "、".join(titles[:5]) or "")
         if not getattr(self.ctx.settings, "notify_on_newbooks", True):
             return
         if not play_notice_sound():

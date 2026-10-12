@@ -58,7 +58,8 @@ class HistoryMixin:
         actions = ttk.Frame(parent)
         actions.pack(fill="x", pady=(0, 4))
         self.history_action_buttons = {}
-        for label, callback in [('打开文件', self._history_open_file), ('打开目录', self._history_open_dir),
+        for label, callback in [('预览', self._history_preview), ('打开文件', self._history_open_file),
+                ('打开目录', self._history_open_dir),
                 ('重新下载', self._history_redownload), ('删除历史记录', self._history_delete)]:
             button = action_button(actions, text=label, command=callback)
             button.pack(side='left', padx=2)
@@ -188,15 +189,28 @@ class HistoryMixin:
     def sync_history_actions(self):
         count = len(self._selected_history())
         for label, button in self.history_action_buttons.items():
-            enabled = count == 1 if label in ('打开文件', '打开目录') else count > 0
+            enabled = count == 1 if label in ('打开文件', '打开目录', '预览') else count > 0
             button.configure(state='normal' if enabled else 'disabled')
 
+    def _history_preview(self) -> None:
+        """内置预览选中的 EPUB（只读解析，不改文件、不联网）。"""
+        entries = self._selected_history()
+        if not entries:
+            self.toast('请先选择一条记录', 'warning')
+            return
+        self.preview_epub(entries[0].file_path, entries[0].title or '')
+
     def _history_double_click(self, event):
+        """双击：EPUB 走内置预览，其它格式仍交给系统默认程序。"""
         tree = self.history_table.tree
         if tree.identify_column(event.x) != '#1':
             entry = self._history_entries.get(tree.identify_row(event.y))
             if entry:
-                self.open_path(entry.file_path)
+                path = entry.file_path or ''
+                if os.path.splitext(path)[1].lower() == '.epub' and os.path.isfile(path):
+                    self.preview_epub(path, entry.title or '')
+                else:
+                    self.open_path(path)
         return 'break'
 
     def _history_open_file(self) -> None:

@@ -121,6 +121,10 @@ def button_icon(master, name: str, color: str):
     elif name == "language":
         line([(2, 5), (13, 5)]); line([(7, 2), (7, 5)]); line([(11, 5), (9, 12), (3, 16)])
         line([(4, 8), (11, 15)]); line([(13, 21), (17, 10), (22, 21)]); line([(15, 17), (20, 17)])
+    elif name == "bell":
+        # 通知中心：钟形 + 底部小舌
+        line([(6, 10), (6, 16), (4, 19), (20, 19), (18, 16), (18, 10), (16, 6), (12, 4), (8, 6), (6, 10)])
+        line([(12, 3), (12, 4)]); line([(10, 19), (10, 21), (14, 21), (14, 19)])
     else:
         ellipse((3, 3, 21, 21)); line([(12, 7), (12, 13)]); line([(12, 17), (12, 18)])
     resampling = getattr(Image, "Resampling", Image)  # 兼容 requirements 中的 Pillow 9.0。

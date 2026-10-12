@@ -1274,7 +1274,21 @@ def book_row(book: Book, db=None, queue=None) -> Tuple:
         book.id,
         book.hash,
         status,
+        site_rating(book),
     )
+
+
+def site_rating(book: Book) -> str:
+    """网站自己的兴趣/质量评分（interestScore / qualityScore）。
+
+    与豆瓣评分是两回事：这里只显示网站接口给的值，没有就留空，
+    不要拿豆瓣评分回填，否则用户会以为是同一份数据。
+    """
+    interest = str(getattr(book, "rating", "") or "").strip()
+    quality = str(getattr(book, "quality", "") or "").strip()
+    if interest and quality:
+        return "%s / %s" % (interest, quality)
+    return interest or quality
 
 
 BOOK_COLUMNS = [
@@ -1289,6 +1303,8 @@ BOOK_COLUMNS = [
     ("book_id", "Book ID", 84),
     ("hash", "Hash", 64),
     ("status", "下载状态", 70),
+    # 网站自己的评分（兴趣分 / 质量分）：默认不在可见列里，需要时用右键“显示列”打开
+    ("site_rating", "站内评分", 92),
 ]
 
 

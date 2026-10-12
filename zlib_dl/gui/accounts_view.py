@@ -207,11 +207,34 @@ class AccountsMixin:
             self.hide_busy(busy)
             self._refresh_accounts_table()
             log.info("账户刷新完成：%s", results)
+            self._record_quota_notice(results)
             messagebox.showinfo("刷新状态", "刷新完成：\n" + "\n".join(
                 "%s：%s" % ((self.ctx.accounts.get(account_id).display_name if self.ctx.accounts.get(account_id) else account_id), result)
                 for account_id, result in results.items()), parent=self.root)
 
         self.run_async(work, on_done=done, on_error=lambda exc: self.hide_busy(busy), name="刷新账户状态")
+
+    def _record_quota_notice(self, results) -> None:
+        """刷新额度后只提醒一次“某个账户额度已用完”，不重复刷屏。
+
+        同一账户在额度恢复前不再重复记录；额度恢复（>0）时清掉标记，
+        下次再耗尽会重新提醒。
+        """
+        add_notice = getattr(self, "_add_notice", None)
+        if add_notice is None:
+            return
+        exhausted = getattr(self, "_quota_exhausted_accounts", None)
+        if exhausted is None:
+            exhausted = self._quota_exhausted_accounts = set()
+        for account_id, result in (results or {}).items():
+            account = self.ctx.accounts.get(account_id)
+            name = account.display_name if account is not None else account_id
+            if isinstance(result, str) and ("额度已用完" in result or "额度不足" in result):
+                if account_id not in exhausted:
+                    exhausted.add(account_id)
+                    add_notice("quota", "%s 今日额度已用完" % name, "明天恢复，或添加其它账户继续下载。")
+            elif account is not None and account.record.downloads_remaining > 0:
+                exhausted.discard(account_id)
 
     def test_selected_account(self) -> None:
         ids = self._selected_account_ids()

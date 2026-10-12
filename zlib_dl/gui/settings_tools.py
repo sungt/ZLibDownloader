@@ -26,7 +26,8 @@ def choice_value(field, label):
 
 
 EXTRA_FIELDS = ('filename_template', 'after_download_action', 'calibre_library', 'after_download_command', 'font_size', 'density', 'compact_nav', 'selection_click_mode', 'double_line_rows',
-    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'confirm_delete_files')
+    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'confirm_delete_files',
+    'speed_limit_kbps')
 
 
 def snapshot(host):
@@ -112,18 +113,19 @@ def build_settings(host, parent):
     action_button(bottom, text='移除', command=host._remove_format).pack(side='left')
     field(frame, 3, '语言筛选默认值', 'language', config.LANGUAGE_LABELS.get(settings.language_filter, '全部'), choices=list(config.LANGUAGE_LABELS.values()))
     field(frame, 4, '同时下载数量（1–3；每账户最多 1 个）', 'max_concurrent', settings.max_concurrent)
-    switch(frame, 5, '启用文件身份校验的断点续传', 'resume', settings.resume_enabled)
-    switch(frame, 6, '大批次开始前显示计划', 'show_batch_plan', settings.show_batch_plan)
+    field(frame, 5, '全局限速（KB/s，0 = 不限速）', 'speed_limit_kbps', settings.speed_limit_kbps)
+    switch(frame, 6, '启用文件身份校验的断点续传', 'resume', settings.resume_enabled)
+    switch(frame, 7, '大批次开始前显示计划', 'show_batch_plan', settings.show_batch_plan)
     from ..naming import PLACEHOLDERS, PRESETS, preview as naming_preview
-    ttk.Label(frame, text='文件命名').grid(row=7, column=0, sticky='w', pady=(10, 6))
+    ttk.Label(frame, text='文件命名').grid(row=8, column=0, sticky='w', pady=(10, 6))
     template_var = variable('filename_template', settings.filename_template)
-    ttk.Combobox(frame, textvariable=template_var, values=PRESETS).grid(row=7, column=1, sticky='ew', pady=(10, 6))
+    ttk.Combobox(frame, textvariable=template_var, values=PRESETS).grid(row=8, column=1, sticky='ew', pady=(10, 6))
     host.setting_template_preview = tk.StringVar(master=host.root)
     ttk.Label(frame, textvariable=host.setting_template_preview, style='Muted.TLabel', wraplength=650,
-              justify='left').grid(row=8, column=1, sticky='w')
+              justify='left').grid(row=9, column=1, sticky='w')
     ttk.Label(frame, text='留空使用网站原文件名；“/”表示子文件夹；可用 ' + ' '.join('{%s}' % k for k in PLACEHOLDERS)
               + '。缺少的信息会自动省略，扩展名按实际格式添加。', style='Muted.TLabel', wraplength=650,
-              justify='left').grid(row=9, column=1, sticky='w', pady=(2, 8))
+              justify='left').grid(row=10, column=1, sticky='w', pady=(2, 8))
 
     def update_preview(*args):
         try:
@@ -135,19 +137,19 @@ def build_settings(host, parent):
     update_preview()
 
     # 下载完成后的动作
-    field(frame, 10, '下载完成后', 'after_download_action',
+    field(frame, 11, '下载完成后', 'after_download_action',
           choice_label('after_download_action', settings.after_download_action),
           choices=list(CHOICE_LABELS['after_download_action'].values()))
-    ttk.Label(frame, text='Calibre 书库').grid(row=11, column=0, sticky='w', pady=6)
+    ttk.Label(frame, text='Calibre 书库').grid(row=12, column=0, sticky='w', pady=6)
     library_row = ttk.Frame(frame)
-    library_row.grid(row=11, column=1, sticky='ew', pady=6)
+    library_row.grid(row=12, column=1, sticky='ew', pady=6)
     ttk.Entry(library_row, textvariable=variable('calibre_library', settings.calibre_library)).pack(side='left', fill='x', expand=True)
     action_button(library_row, text='选择书库…', icon='folder', command=lambda: _choose_calibre_library(host)).pack(side='left', padx=4)
-    field(frame, 12, '自定义命令', 'after_download_command', settings.after_download_command, width=45)
+    field(frame, 13, '自定义命令', 'after_download_command', settings.after_download_command, width=45)
     ttk.Label(frame, text='Calibre：留空书库则加入 Calibre 当前默认书库；Calibre 主程序打开时，calibredb 可能无法写入，失败会在日志与提示中说明。\n'
               '自定义命令：可用 {文件} {文件夹} {书名} {作者} {格式} {ID}，每个值自动加引号、不经命令解释器执行；'
               '例如 "C:\\Program Files\\Sigil\\Sigil.exe" {文件}', style='Muted.TLabel', wraplength=650,
-              justify='left').grid(row=13, column=1, sticky='w', pady=(2, 8))
+              justify='left').grid(row=14, column=1, sticky='w', pady=(2, 8))
     frame=frames['网络']
     proxy = field(frame, 0, '代理（http / https / socks5 / socks5h）', 'proxy', settings.proxy, width=45)
     proxy.configure(show='*')
@@ -232,7 +234,8 @@ def save_settings(host, *, on_saved=None):
     try:
         values = snapshot(host)
         numbers = {'max_concurrent': (1,3), 'timeout': (5,300), 'retries': (0,10), 'cache_ttl': (0,86400),
-            'font_size': (9,16), 'cover_cache_mb': (20,500), 'cover_cache_days': (1,365)}
+            'font_size': (9,16), 'cover_cache_mb': (20,500), 'cover_cache_days': (1,365),
+            'speed_limit_kbps': (0, 100 * 1024)}
         for key, (low, high) in numbers.items():
             values[key] = int(values[key])
             if not low <= values[key] <= high:

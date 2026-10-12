@@ -395,6 +395,7 @@ class DownloadTask:
     filesize: int = 0
     md5: str = ""                    # 网站记录的原版本 MD5；仅当实际下载的就是该版本时用于校验
     publisher: str = ""              # 命名模板用
+    isbn: str = ""                   # 书库高级筛选用；网站接口提供时才非空
     year: str = ""
     source: str = "manual"           # search / newbooks / history / manual
     status: str = TaskStatus.WAITING.value
@@ -474,6 +475,7 @@ class Settings:
     format_preference: List[str] = field(default_factory=lambda: list(config.DEFAULT_FORMAT_PREFERENCE))
     language_filter: str = config.LANGUAGE_ALL
     max_concurrent: int = 1
+    speed_limit_kbps: int = 0      # 全局下载限速（KB/s），0 = 不限速
     network_timeout: float = config.DEFAULT_TIMEOUT
     max_retries: int = config.DOWNLOAD_RETRIES
     proxy: str = ""
@@ -500,6 +502,8 @@ class Settings:
     window_zoomed: bool = False     # 上次关闭时是否最大化
     today_done_geometry: str = ""   # “本程序今日完成”弹窗尺寸与位置，WxH+X+Y
     refresh_log_geometry: str = ""  # “刷新记录”弹窗尺寸与位置，WxH+X+Y
+    rename_plan_geometry: str = ""  # “按模板重排”弹窗尺寸与位置，WxH+X+Y
+    epub_preview_geometry: str = ""  # EPUB 预览弹窗尺寸与位置，WxH+X+Y
     filename_template: str = ""     # 文件命名模板，空 = 网站原文件名；见 naming.py
     search_group_versions: bool = False  # 搜索结果合并同书不同文件
     after_download_action: str = "none"  # none / calibre / command；见 post_actions.py
@@ -530,6 +534,11 @@ class Settings:
             data["max_concurrent"] = max(1, min(3, int(data.get("max_concurrent", 1))))
         except (TypeError, ValueError):
             data["max_concurrent"] = 1
+        try:
+            # 0 = 不限速；上限 100 MB/s，避免误填超大数字让令牌桶失去意义
+            data["speed_limit_kbps"] = max(0, min(100 * 1024, int(data.get("speed_limit_kbps", 0) or 0)))
+        except (TypeError, ValueError):
+            data["speed_limit_kbps"] = 0
         try:
             data["network_timeout"] = max(5.0, float(data.get("network_timeout", config.DEFAULT_TIMEOUT)))
         except (TypeError, ValueError):
@@ -567,6 +576,10 @@ class Settings:
             data["today_done_geometry"] = ""
         if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("refresh_log_geometry") or "")):
             data["refresh_log_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("rename_plan_geometry") or "")):
+            data["rename_plan_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("epub_preview_geometry") or "")):
+            data["epub_preview_geometry"] = ""
         data["window_zoomed"] = bool(data.get("window_zoomed", False))
         data["search_group_versions"] = bool(data.get("search_group_versions", False))
         if data.get("after_download_action") not in ("none", "calibre", "command"):

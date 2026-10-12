@@ -52,6 +52,7 @@ from .errors import (
     SessionExpiredError,
 )
 from .synchronization import serialized
+from .ratelimit import SpeedLimitCancelled
 from .logs import log
 from .models import (
     Book,
@@ -703,11 +704,13 @@ class ZLibraryClient:
     def download(self, target, dest_dir: str, *, filename: str = "", expected_size: int = 0,
                  progress=None, cancel_event=None, resume: bool = True,
                  max_retries: Optional[int] = None, book: Optional[Book] = None,
-                 transfer_id: str = "", on_part_ready=None, required_extension: str = "") -> DownloadResult:
+                 transfer_id: str = "", on_part_ready=None, required_extension: str = "",
+                 limiter=None) -> DownloadResult:
         """下载一本书。target 可以是 Book 或已解析的 URL。
 
         可靠落盘：写任务独立的 .part，大小和内容校验后再改名。
         支持 HTTP Range 续传；取消/网络错误都会保留 .part。
+        limiter 是全局限速器（可为 None = 不限速）。
         """
         if isinstance(target, Book):
             book = target
@@ -779,6 +782,7 @@ class ZLibraryClient:
                         expected_size=expected_size, progress=progress,
                         cancel_event=cancel_event, resume=resume,
                         expected_md5=book.md5 if book is not None else "",
+                        limiter=limiter,
                     )
                 except DownloadContentError:
                     # 错误网页或错误格式不能当作断点继续拼接。
@@ -811,7 +815,7 @@ class ZLibraryClient:
 
     def _download_attempt(self, url: str, part_path: str, final_path: str, filename: str, *,
                           expected_size: int, progress, cancel_event, resume: bool,
-                          expected_md5: str = "") -> Optional[DownloadResult]:
+                          expected_md5: str = "", limiter=None) -> Optional[DownloadResult]:
         from .resume import ResumeState, content_range
         state = ResumeState(part_path, url, expected_size)
         offset = 0
@@ -890,7 +894,8 @@ class ZLibraryClient:
                 if offset:
                     log.info("服务端文件或续传范围已变化，从头下载：%s", filename)
                     return self._download_attempt(url, part_path, final_path, filename,
-                        expected_size=expected_size, progress=progress, cancel_event=cancel_event, resume=False)
+                        expected_size=expected_size, progress=progress, cancel_event=cancel_event, resume=False,
+                        limiter=limiter)
                 raise DownloadError("服务器返回的文件范围无效，未拼接断点")
 
         if response.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
@@ -916,6 +921,9 @@ class ZLibraryClient:
                         raise DownloadCancelledError("下载取消")
                     if not chunk:
                         continue
+                    # 全局限速：按实际写入字节扣令牌（limiter 为 None 或未启用时零开销）
+                    if limiter is not None:
+                        limiter.consume(len(chunk), cancel_event=cancel_event)
                     handle.write(chunk)
                     downloaded += len(chunk)
                     now = time.monotonic()
@@ -933,6 +941,9 @@ class ZLibraryClient:
         except DownloadCancelledError:
             response.close()
             raise
+        except SpeedLimitCancelled:
+            response.close()
+            raise DownloadCancelledError("下载取消")
         except requests.RequestException as exc:
             response.close()
             self._observe_network(url, error=exc, kind="download")

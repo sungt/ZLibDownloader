@@ -101,7 +101,7 @@ class GuiSmokeTest(unittest.TestCase):
             self.assertEqual(len(table.tree.get_children()), count)
 
     def test_all_pages_can_show(self):
-        for page in ("home", "search", "newbooks", "queue", "history", "accounts", "settings", "logs"):
+        for page in ("home", "search", "newbooks", "queue", "history", "library", "notices", "accounts", "settings", "logs", "about"):
             self.app.show_page(page)
             self._pump(0.05)
         self.assertIn("accounts", self.app.status_vars)

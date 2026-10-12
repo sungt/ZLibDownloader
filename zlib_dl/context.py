@@ -19,6 +19,7 @@ from .db import DatabaseManager
 from .domains import DomainManager
 from .logs import log, setup_file_logging
 from .models import DomainCheck, Settings, TaskStatus
+from .notices import NotificationCenter
 from .services.download import DownloadManager
 from .services.douban import DoubanService
 from .services.newbooks import NewBookService
@@ -37,6 +38,8 @@ class AppContext:
         self.settings = settings or self.config_manager.load()
         self.config_manager._settings = self.settings
         self.network = NetworkState()
+        # 通知中心：下载完成/失败/额度/收录的集中时间线（内存环形缓冲，不落盘）
+        self.notices = NotificationCenter(capacity=200)
         self.db = DatabaseManager(self.paths.db_path)
         self._reset_douban_softblock_cache()
         self.cache = SearchCache(self.paths.search_cache_path,

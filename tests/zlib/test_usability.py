@@ -595,6 +595,72 @@ class YearFilterDatabaseTest(unittest.TestCase):
         self.assertEqual(([r["title"] for r in records], count), (["有年份"], 1))
 
 
+class LibraryAdvancedFilterTest(unittest.TestCase):
+    """书库高级筛选：ISBN（可带连字符）、出版年区间、文件大小区间。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = DatabaseManager(os.path.join(self._tmp.name, "z.db"))
+        self.db.record_download(book_id="1", book_hash="a", extension="epub", title="旧书", author="甲",
+                                year="1998", isbn="978-7-101-00001-1", filesize=300 * 1024)
+        self.db.record_download(book_id="2", book_hash="b", extension="pdf", title="新书", author="乙",
+                                year="2010", isbn="9787101000028", filesize=5 * 1024 ** 2)
+        self.db.record_download(book_id="3", book_hash="c", extension="epub", title="无信息", author="丙")
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def titles(self, **filters):
+        return [r["title"] for r in self.db.library(**filters)[0]]
+
+    def sorted_titles(self, **filters):
+        """书库按 id DESC 返回；区间断言用排序后的集合，不依赖插入顺序。"""
+        return sorted(self.titles(**filters))
+
+    def test_isbn_matches_with_or_without_hyphens(self):
+        self.assertEqual(self.titles(isbn="9787101000028"), ["新书"])
+        self.assertEqual(self.titles(isbn="978-7-101-00001-1"), ["旧书"])
+        self.assertEqual(self.titles(isbn="978 7 101 00001 1"), ["旧书"])
+        self.assertEqual(self.titles(isbn="978710100002"), ["新书"], "ISBN 支持部分匹配")
+        self.assertEqual(self.titles(isbn="9999999999999"), [])
+
+    def test_keyword_query_also_matches_isbn(self):
+        self.assertEqual(self.titles(query="9787101000028"), ["新书"])
+
+    def test_year_range_excludes_rows_without_year(self):
+        self.assertEqual(self.titles(year_from="2000", year_to="2015"), ["新书"])
+        self.assertEqual(self.sorted_titles(year_from="1990"), sorted(["旧书", "新书"]))
+        self.assertEqual(self.titles(year_to="1999"), ["旧书"])
+        self.assertEqual(self.titles(year_from="2020"), [], "无年份的记录不应被当成 0 年混进来")
+
+    def test_size_range(self):
+        self.assertEqual(self.titles(min_size=1024 ** 2), ["新书"])
+        self.assertEqual(self.sorted_titles(max_size=1024 ** 2), sorted(["旧书", "无信息"]),
+                         "0 字节记录不设下限时仍会返回")
+        self.assertEqual(self.titles(min_size=200 * 1024, max_size=1024 ** 2), ["旧书"])
+
+    def test_filters_combine_with_year_state_and_extension(self):
+        self.assertEqual(self.titles(year_state="none", extension="epub"), ["无信息"])
+        self.assertEqual(self.titles(year_state="has", min_size=1024 ** 2), ["新书"])
+        self.assertEqual(self.titles(year_state="has", max_size=1024 ** 2), ["旧书"])
+
+    def test_size_text_parser(self):
+        from zlib_dl.gui.library_view import LibraryMixin
+        parse = LibraryMixin._parse_size
+        self.assertEqual(parse(""), 0)
+        self.assertEqual(parse("2"), 2)
+        self.assertEqual(parse("2K"), 2048)
+        self.assertEqual(parse("1.5M"), int(1.5 * 1024 ** 2))
+        self.assertEqual(parse("1G"), 1024 ** 3)
+        self.assertEqual(parse("乱写"), 0, "识别不了就不过滤，不要报错")
+
+    def test_isbn_is_recorded_and_survives_upsert(self):
+        self.db.record_download(book_id="1", book_hash="a", extension="epub", title="旧书", author="甲",
+                                year="1998", isbn="", filesize=300 * 1024)
+        self.assertEqual(self.titles(isbn="9787101000011"), ["旧书"], "本次没带 ISBN 时不能清掉已有值")
+
+
 class SettingsGeometryTest(unittest.TestCase):
     def test_today_done_geometry_roundtrip_and_validation(self):
         from zlib_dl.models import Settings
@@ -602,6 +668,13 @@ class SettingsGeometryTest(unittest.TestCase):
         self.assertEqual(Settings.from_dict({'today_done_geometry': 'garbage'}).today_done_geometry, '')
         self.assertEqual(Settings.from_dict({'today_done_geometry': None}).today_done_geometry, '')
         self.assertEqual(Settings().to_dict()['today_done_geometry'], '')
+
+    def test_rename_plan_geometry_roundtrip_and_validation(self):
+        from zlib_dl.models import Settings
+        self.assertEqual(Settings.from_dict({'rename_plan_geometry': '980x600+10+20'}).rename_plan_geometry, '980x600+10+20')
+        self.assertEqual(Settings.from_dict({'rename_plan_geometry': 'garbage'}).rename_plan_geometry, '')
+        self.assertEqual(Settings.from_dict({'rename_plan_geometry': None}).rename_plan_geometry, '')
+        self.assertEqual(Settings().to_dict()['rename_plan_geometry'], '')
 
 
 @unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk 图形环境")
@@ -733,12 +806,75 @@ class InteractionPersistenceTest(unittest.TestCase):
         self.assertEqual(visible.index("completed_at"), visible.index("year") + 1)
 
 
+@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk 图形环境")
+class LibraryRenameDialogTest(unittest.TestCase):
+    """书库“按模板重排”：无模板时给提示，有模板时先出预览再移动，重名不覆盖。"""
+
+    setUp = gui_fixture.GuiSmokeTest.setUp
+    tearDown = gui_fixture.GuiSmokeTest.tearDown
+    _pump = gui_fixture.GuiSmokeTest._pump
+    _wait_rows = gui_fixture.GuiSmokeTest._wait_rows
+    _wait_until = gui_fixture.GuiSmokeTest._wait_until
+
+    def add_record(self, number, title, path, extension="epub"):
+        self.ctx.db.record_download(book_id=str(number), book_hash="h%d" % number, extension=extension,
+                                    title=title, author="作者", year="2005", file_path=str(path))
+
+    def test_without_template_shows_hint_and_does_not_open_dialog(self):
+        self.ctx.settings.filename_template = ""
+        self.app.show_page("library")
+        self._pump(0.2)
+        with mock.patch("tkinter.messagebox.showinfo") as info:
+            self.app.library_rename_by_template()
+        self.assertTrue(info.called, "没有模板时应提示先去设置")
+        self.assertIn("命名模板", info.call_args.args[1])
+
+    def test_with_template_previews_then_moves_and_updates_records(self):
+        source = Path(self._tmp.name) / "旧名字.epub"
+        source.write_bytes(b"content")
+        self.add_record(1, "中国现代小说史", source)
+        self.ctx.settings.filename_template = "{作者}/{书名}"
+        self.ctx.settings.download_dir = self._tmp.name
+        self.app.show_page("library")
+        self._wait_rows(self.app.library_table, 1)
+        self.app.library_rename_by_template()
+        self.assertTrue(self._wait_until(self._plan_dialog_exists), "应弹出重排预览")
+        dialog = self._plan_dialog()
+        buttons = self._buttons(dialog)
+        confirm = next(button for button in buttons if button.cget("text") == "开始重排")
+        with mock.patch("tkinter.messagebox.askyesno", return_value=True):
+            confirm.invoke()
+        target = Path(self._tmp.name) / "作者" / "中国现代小说史.epub"
+        self.assertTrue(self._wait_until(lambda: target.is_file()), "文件应移动到模板位置")
+        self.assertEqual(target.read_bytes(), b"content")
+        self.assertFalse(source.exists())
+        records, _ = self.ctx.db.library()
+        self.assertEqual(Path(records[0]["file_path"]), target, "书库记录应指向新位置")
+
+    def _plan_dialog(self):
+        return next(child for child in self.root.winfo_children()
+                    if child.winfo_class() == "Toplevel" and "重排" in str(child.title()))
+
+    def _plan_dialog_exists(self):
+        try:
+            self._plan_dialog()
+            return True
+        except StopIteration:
+            return False
+
+    @staticmethod
+    def _buttons(widget):
+        found, pending = [], [widget]
+        while pending:
+            current = pending.pop()
+            if current.winfo_class() == "TButton":
+                found.append(current)
+            pending.extend(current.winfo_children())
+        return found
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk 图形环境")
-class SidebarOverflowTest(unittest.TestCase):
     """最小窗口下侧栏不能丢入口：1024×640 时“日志”“帮助与关于”曾经被压成 0 高度而消失。"""
 
     setUp = gui_fixture.GuiSmokeTest.setUp

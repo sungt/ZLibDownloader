@@ -285,6 +285,9 @@ class DownloadManager(DownloadControlsMixin):
         self._target_workers = 1
         self._next_serial = 0
         self._active_worker_serials = set()
+        # 全局限速：多个 worker 共享同一个令牌桶；设置变化时在 apply_settings 里同步
+        from ..ratelimit import SpeedLimiter
+        self.limiter = SpeedLimiter(getattr(self.settings, "speed_limit_kbps", 0))
 
     # —— 生命周期 ——
 
@@ -314,9 +317,13 @@ class DownloadManager(DownloadControlsMixin):
         log.info("下载管理器已停止")
 
     def apply_settings(self) -> None:
-        """按设置调整 worker 数量（默认 1，最多 3）。"""
+        """按设置调整 worker 数量（默认 1，最多 3）与全局限速。"""
 
         wanted = max(1, min(3, int(self.settings.max_concurrent or 1)))
+        # 限速在运行中改变也要立刻生效，不必重启任务
+        limiter = getattr(self, "limiter", None)
+        if limiter is not None:
+            limiter.set_limit(getattr(self.settings, "speed_limit_kbps", 0))
         with self._worker_lock:
             if self._stop.is_set():
                 return
@@ -357,6 +364,7 @@ class DownloadManager(DownloadControlsMixin):
             filesize=book.filesize,
             md5=book.md5,
             publisher=book.publisher,
+            isbn=str(getattr(book, "isbn", "") or ""),
             year=str(book.year or ""),
             total=book.filesize,
             source=source,
@@ -488,6 +496,7 @@ class DownloadManager(DownloadControlsMixin):
             language_classified=getattr(task, "language_classified", ""),
             filesize=task.downloaded or task.filesize, file_path=task.file_path,
             account_id=task.account_id, account_name=task.account_name, task_id=task.id, cover=task.cover,
+            isbn=getattr(task, "isbn", ""),
             year=getattr(task, "year", ""))
 
     def repair_records(self, task_ids=None):
@@ -728,6 +737,7 @@ class DownloadManager(DownloadControlsMixin):
                 transfer_id=task.id,
                 on_part_ready=lambda path: self.queue.update(task.id, part_path=path),
                 required_extension="epub" if mode == "epub_only" else "",
+                limiter=self.limiter,
             )
         except DownloadCancelledError:
             if self.queue.get(task.id) is not task:

@@ -206,7 +206,7 @@ class DatabaseManager:
             library_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(downloads)")}
             for column, sql_type in (("cover", "TEXT DEFAULT ''"), ("tags", "TEXT DEFAULT ''"),
                                      ("read_state", "TEXT DEFAULT '未读'"), ("favorite", "INTEGER DEFAULT 0"),
-                                     ("year", "TEXT DEFAULT ''")):
+                                     ("year", "TEXT DEFAULT ''"), ("isbn", "TEXT DEFAULT ''")):
                 if column not in library_columns:
                     self._conn.execute("ALTER TABLE downloads ADD COLUMN %s %s" % (column, sql_type))
             # 出版年份（v1.3.1）：只新增可空列，不改 schema 版本，旧版程序仍可打开同一数据库
@@ -492,7 +492,7 @@ class DatabaseManager:
     def record_download(self, *, book_id: str, book_hash: str, extension: str, title: str, author: str,
                         language: str = "", filesize: int = 0, file_path: str = "",
                         account_id: str = "", account_name: str = "", event: str = "download", task_id: str = "", cover: str = "",
-                        year: str = "", language_classified: str = "") -> None:
+                        year: str = "", language_classified: str = "", isbn: str = "") -> None:
         stamp = _now()
         from .models import normalize_year
         year = normalize_year(year)
@@ -508,8 +508,8 @@ class DatabaseManager:
                 year = row[0] if row else ""
             self._conn.execute(
                 """INSERT INTO downloads(book_id, book_hash, extension, title, author, language, language_classified,
-                        filesize, file_path, account_id, account_name, downloaded_at, year)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        filesize, file_path, account_id, account_name, downloaded_at, year, isbn)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(book_id, book_hash, extension) DO UPDATE SET
                         title=excluded.title, author=excluded.author, language=excluded.language,
                         language_classified=CASE WHEN excluded.language_classified<>'' THEN excluded.language_classified
@@ -517,10 +517,11 @@ class DatabaseManager:
                         filesize=excluded.filesize, file_path=excluded.file_path,
                         account_id=excluded.account_id, account_name=excluded.account_name,
                         downloaded_at=excluded.downloaded_at,
+                        isbn=CASE WHEN excluded.isbn<>'' THEN excluded.isbn ELSE downloads.isbn END,
                         year=CASE WHEN excluded.year<>'' THEN excluded.year ELSE downloads.year END""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
                  language or "", language_classified or "", int(filesize or 0), file_path or "", account_id or "",
-                 account_name or "", stamp, year))
+                 account_name or "", stamp, year, str(isbn or "")))
             self._conn.execute(
                 """INSERT OR IGNORE INTO history(book_id, book_hash, extension, title, author, language,
                         language_classified, filesize, file_path, account_id, account_name, downloaded_at, event, task_id, year)
@@ -683,11 +684,14 @@ class DatabaseManager:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM history" + where, params).fetchone()[0])
 
-    def library(self, *, query="", extension="", favorite=False, read_state="", year_state="", limit=100, offset=0):
+    def library(self, *, query="", extension="", favorite=False, read_state="", year_state="",
+                isbn="", year_from="", year_to="", min_size=0, max_size=0, limit=100, offset=0):
+        """书库查询。除关键词/格式/阅读状态/年份三态外，还支持 ISBN、出版年区间与文件大小区间。"""
         clauses, params = [], []
         if query:
-            clauses.append("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')")
-            params.extend([_like(query)] * 3)
+            clauses.append("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'"
+                           " OR isbn LIKE ? ESCAPE '\\')")
+            params.extend([_like(query)] * 4)
         if extension:
             clauses.append("lower(extension)=?")
             params.append(extension.lower())
@@ -700,6 +704,22 @@ class DatabaseManager:
             clauses.append("(year IS NULL OR TRIM(year)='')")
         elif year_state == "has":
             clauses.append("(year IS NOT NULL AND TRIM(year)<>'')")
+        if isbn:
+            clauses.append("REPLACE(REPLACE(REPLACE(isbn,'-',''),' ',''),'\u2013','') LIKE ? ESCAPE '\\'")
+            params.append("%" + str(isbn).replace("-", "").replace(" ", "") + "%")
+        # 年份与大小用 CAST 后比较；先要求 year 非空，否则空串会被 CAST 成 0、混进“年份 ≤ 1999”的结果
+        if str(year_from).strip():
+            clauses.append("TRIM(year)<>'' AND CAST(year AS INTEGER) >= ?")
+            params.append(int(year_from))
+        if str(year_to).strip():
+            clauses.append("TRIM(year)<>'' AND CAST(year AS INTEGER) <= ?")
+            params.append(int(year_to))
+        if min_size:
+            clauses.append("filesize >= ?")
+            params.append(int(min_size))
+        if max_size:
+            clauses.append("filesize <= ?")
+            params.append(int(max_size))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._lock:
             count = int(self._conn.execute("SELECT COUNT(*) FROM downloads" + where, params).fetchone()[0])

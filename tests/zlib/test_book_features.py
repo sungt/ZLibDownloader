@@ -260,5 +260,39 @@ class BookFeaturesTest(unittest.TestCase):
         self.infos.assert_called()
 
 
+@unittest.skipUnless(gui.HAVE_TK, "需要 Tk")
+class SiteRatingColumnTest(unittest.TestCase):
+    """站内评分列（网站的兴趣分/质量分）：与豆瓣评分分开显示，默认隐藏。"""
+
+    setUp = gui.GuiSmokeTest.setUp
+    tearDown = gui.GuiSmokeTest.tearDown
+    _pump = gui.GuiSmokeTest._pump
+
+    def test_site_rating_text(self):
+        from zlib_dl.gui.widgets import site_rating
+        self.assertEqual(site_rating(Book(id="1", title="书", rating="4.5", quality="80")), "4.5 / 80")
+        self.assertEqual(site_rating(Book(id="1", title="书", rating="4.5")), "4.5")
+        self.assertEqual(site_rating(Book(id="1", title="书", quality="80")), "80")
+        self.assertEqual(site_rating(Book(id="1", title="书")), "", "没有站内评分时留空，不拿豆瓣评分冒充")
+
+    def test_site_rating_never_falls_back_to_douban(self):
+        from zlib_dl.gui.widgets import book_row, site_rating
+        book = Book(id="1", title="书", rating="", quality="", douban_rating="8.8")
+        self.assertEqual(site_rating(book), "")
+        self.assertEqual(book_row(book)[-1], "", "book_row 最后一列应是站内评分")
+
+    def test_site_rating_column_is_available_but_hidden_by_default(self):
+        from zlib_dl.gui.widgets import BOOK_COLUMNS, DataTable
+        keys = [column[0] for column in BOOK_COLUMNS]
+        self.assertIn("site_rating", keys)
+        table = DataTable(self.root, columns=[("checked", "选择", 40), *BOOK_COLUMNS])
+        table.configure_layout(["checked", "title", "author", "extension", "size", "status"])
+        self.assertNotIn("site_rating", table.tree.cget("displaycolumns"),
+                         "站内评分默认隐藏，不挤最小窗口")
+        table._toggle_column("site_rating")   # 相当于右键“显示列”里勾上它（弹出菜单在测试里会阻塞）
+        self.assertIn("site_rating", table.tree.cget("displaycolumns"), "右键“显示列”可以打开")
+        table.frame.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ PAGES = (
     PageSpec("queue", "下载队列", "queue", "_build_queue_page", section="下载"),
     PageSpec("history", "下载历史", "history", "_build_history_page"),
     PageSpec("library", "本地书库", "book", "_build_library_page"),
+    PageSpec("notices", "通知中心", "bell", "_build_notices_page"),
     PageSpec("accounts", "账户管理", "user", "_build_accounts_page", section="管理"),
     PageSpec("settings", "设置", "settings", "_build_settings_page"),
     PageSpec("logs", "日志", "file", "_build_logs_page"),
