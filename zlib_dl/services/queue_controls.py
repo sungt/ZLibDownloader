@@ -1,11 +1,42 @@
 """逐任务控制、条件等待唤醒、优先级和可解释的汇总进度。"""
+from __future__ import annotations
+
 import threading
 import time
+from typing import Any, Dict, List
+
 from ..models import TaskStatus
 
 CONDITION_STATUSES = (TaskStatus.WAITING_ACCOUNT.value, TaskStatus.WAITING_QUOTA.value, TaskStatus.WAITING_NETWORK.value)
 LIVE_STATUSES = (TaskStatus.PLANNED.value, TaskStatus.WAITING.value, TaskStatus.DOWNLOADING.value,
                  TaskStatus.PAUSED.value, *CONDITION_STATUSES)
+
+
+FAILURE_LABELS = {
+    "network": "网络 / 网站端故障",
+    "auth": "登录失效",
+    "quota": "额度不足",
+    "domain": "域名不可用",
+    "parse": "页面解析失败",
+    "incomplete": "内容不完整",
+    "local": "本地磁盘 / 权限",
+    "other": "其它原因",
+}
+
+
+def failure_breakdown(tasks) -> List[Dict[str, Any]]:
+    """把失败任务按原因归类，供队列汇总显示（评审 §4.6：失败原因分类统计）。
+
+    返回按数量倒序的 [{kind, label, count}]，只统计失败状态的任务。
+    """
+    counts: Dict[str, int] = {}
+    for task in tasks:
+        if task.status != TaskStatus.FAILED.value:
+            continue
+        kind = str(getattr(task, "error_kind", "") or "other")
+        counts[kind] = counts.get(kind, 0) + 1
+    return [{"kind": kind, "label": FAILURE_LABELS.get(kind, kind), "count": count}
+            for kind, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
 
 
 class DownloadControlsMixin:
@@ -102,4 +133,5 @@ class DownloadControlsMixin:
             "record_pending": record_pending,
             "remaining": remaining, "unknown": unknown, "speed": speed,
             "eta": remaining / speed if speed > 0 and not unknown and unfinished and not blocked else None,
-            "eta_reason": eta_reason}
+            "eta_reason": eta_reason,
+            "failures": failure_breakdown(tasks)}

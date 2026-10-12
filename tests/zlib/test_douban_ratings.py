@@ -312,11 +312,13 @@ class DoubanRatingGuiTest(unittest.TestCase):
     def test_missing_and_unrated_texts(self):
         missing = Book(id="1", hash="a", title="找不到的书", author="某人", extension="epub")
         unrated = Book(id="2", hash="b", title="暂无评分的书", author="某人", extension="epub")
-        self.show_search([missing, unrated])
 
         def fake(title, author="", isbn="", year=""):
             return DoubanRating(status="unrated") if title == "暂无评分的书" else DoubanRating()
 
+        # 只展示一次，且从一开始就装好 mock：先 show_search 再打补丁时，
+        # 去抖定时器可能在补丁生效前发起真实请求，失败后这本书会长时间显示占位符
+        # （在 Windows 上表现为偶发失败，进而静默停在旧版本）。
         with mock.patch.object(self.ctx.douban, "lookup", side_effect=fake):
             self.show_search([missing, unrated])
             self.assertTrue(self.wait(lambda: self.app.search_table.tree.set("s-2-b", "douban_rating") == "暂无"))

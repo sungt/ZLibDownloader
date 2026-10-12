@@ -353,6 +353,10 @@ class QueueMixin:
         if summary.get('record_pending'):
             # 文件已保存但历史写入失败：不算“已完成”，提示用户可修复
             text += ' · 记录待修复 %d' % summary['record_pending']
+        failures = summary.get('failures') or []
+        if failures:
+            # 失败原因分类统计：用户一眼看出“这次 12 个失败里 9 个是网络”
+            text += ' · 失败原因：' + '、'.join('%s %d' % (item['label'], item['count']) for item in failures[:4])
         self.queue_summary.set(text)
 
     def jump_queue_tasks(self, task_ids=None):

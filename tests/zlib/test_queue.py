@@ -366,3 +366,59 @@ class RestoreTest(ManagerTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailureBreakdownTest(unittest.TestCase):
+    """队列汇总的失败原因分类（评审 §4.6）。"""
+
+    def test_counts_by_error_kind_and_sorts(self):
+        from zlib_dl.services.queue_controls import failure_breakdown
+        tasks = [DownloadTask(id="1", status=TaskStatus.FAILED.value, error_kind="network"),
+                 DownloadTask(id="2", status=TaskStatus.FAILED.value, error_kind="network"),
+                 DownloadTask(id="3", status=TaskStatus.FAILED.value, error_kind="quota"),
+                 DownloadTask(id="4", status=TaskStatus.COMPLETED.value, error_kind="network"),
+                 DownloadTask(id="5", status=TaskStatus.FAILED.value)]
+        result = {item["kind"]: item["count"] for item in failure_breakdown(tasks)}
+        self.assertEqual(result["network"], 2)
+        self.assertEqual(result["quota"], 1)
+        self.assertEqual(result["other"], 1, "没有 error_kind 的失败归到 other")
+        self.assertNotIn("completed", result, "只统计失败状态")
+        self.assertEqual(failure_breakdown(tasks)[0]["kind"], "network", "数量多的排前面")
+
+    def test_labels_are_chinese(self):
+        from zlib_dl.services.queue_controls import FAILURE_LABELS, failure_breakdown
+        self.assertIn("network", FAILURE_LABELS)
+        self.assertEqual(failure_breakdown([DownloadTask(id="1", status=TaskStatus.FAILED.value,
+                                                         error_kind="network")])[0]["label"],
+                         FAILURE_LABELS["network"])
+
+    def test_empty_when_no_failures(self):
+        from zlib_dl.services.queue_controls import failure_breakdown
+        self.assertEqual(failure_breakdown([DownloadTask(id="1", status=TaskStatus.COMPLETED.value)]), [])
+
+    def test_progress_summary_includes_breakdown(self):
+        from zlib_dl.services.download import DownloadManager
+
+        class FakeAccounts:
+            def accounts(self):
+                return []
+
+            def enabled_accounts(self):
+                return []
+
+            def quota_summary(self):
+                return (0, 0, 0)
+
+            def count(self):
+                return 0
+
+        manager = DownloadManager(accounts=FakeAccounts(), settings_provider=lambda: Settings())
+        try:
+            task = manager.prepare_task(Book(id="1", hash="a", title="书", extension="epub"))
+            task.status = TaskStatus.FAILED.value
+            task.error_kind = "auth"
+            manager.queue.add(task)
+            summary = manager.progress_summary()
+            self.assertEqual(summary["failures"][0]["kind"], "auth")
+        finally:
+            manager.stop(timeout=3)
