@@ -13,6 +13,7 @@ from unittest import mock
 from tests.zlib.book_fixtures import EPUB_BYTES
 from tests.zlib.fake_http import FakeResponse, FakeSession, json_response
 from zlib_dl.client import ZLibraryClient
+from zlib_dl.db import DatabaseManager
 from zlib_dl.errors import (
     DiskSpaceError,
     DownloadCancelledError,
@@ -217,3 +218,93 @@ class DownloadTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IsbnDuplicateTest(unittest.TestCase):
+    """同一本书的不同上传者（book_id/hash 不同、ISBN 相同）应被识别为已下载（评审 §4.8）。"""
+
+    def setUp(self):
+        import tempfile
+        self._tmp_obj = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = DatabaseManager(os.path.join(self._tmp_obj.name, "z.db"))
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp_obj.cleanup()
+
+    def record(self, book_id, book_hash, isbn, *, extension="epub", title="书"):
+        self.db.record_download(book_id=book_id, book_hash=book_hash, extension=extension,
+                                title=title, author="作者", isbn=isbn,
+                                file_path=os.path.join(self._tmp_obj.name, "%s.%s" % (book_id, extension)))
+
+    def test_normalize_strips_separators(self):
+        normalize = DatabaseManager._normalize_isbn
+        self.assertEqual(normalize("978-7-101-00001-1"), "9787101000011")
+        self.assertEqual(normalize("978 7 101 00001 1"), "9787101000011")
+        self.assertEqual(normalize("080442957X"), "080442957X")
+        self.assertEqual(normalize(""), "")
+        self.assertEqual(normalize(None), "")
+
+    def test_finds_other_upload_by_isbn(self):
+        self.record("111", "aaa", "978-7-101-00001-1")
+        found = self.db.find_download_by_isbn("9787101000011", exclude_key=("999", "zzz", "epub"))
+        self.assertIsNotNone(found)
+        self.assertEqual(found["book_id"], "111")
+
+    def test_excludes_the_same_version(self):
+        self.record("111", "aaa", "9787101000011")
+        self.assertIsNone(self.db.find_download_by_isbn("9787101000011", exclude_key=("111", "aaa", "epub")),
+                          "同一个版本不应被当成“其它上传者”")
+
+    def test_invalid_isbn_returns_none(self):
+        self.record("111", "aaa", "")
+        self.assertIsNone(self.db.find_download_by_isbn(""))
+        self.assertIsNone(self.db.find_download_by_isbn("123"))
+        self.assertIsNone(self.db.find_download_by_isbn("12345678901234567890"))
+
+    def test_hyphen_variants_match(self):
+        self.record("111", "aaa", "9787101000011")
+        self.assertIsNotNone(self.db.find_download_by_isbn("978-7-101-00001-1"))
+
+    def test_different_isbn_does_not_match(self):
+        self.record("111", "aaa", "9787101000011")
+        self.assertIsNone(self.db.find_download_by_isbn("9787101000028"))
+
+    def test_manager_treats_other_upload_as_duplicate(self):
+        from tests.zlib.test_queue import ManagerTestCase, BOOK
+        # 直接复用 ManagerTestCase 的装配太重：这里只验证 find_download_by_isbn 与 add_book 的接线
+        import tempfile
+        from zlib_dl.db import DatabaseManager as DB
+        from zlib_dl.services.download import DownloadManager
+        from zlib_dl.models import Settings
+
+        class FakeAccounts:
+            def accounts(self):
+                return []
+
+            def enabled_accounts(self):
+                return []
+
+            def quota_summary(self):
+                return (0, 0, 0)
+
+            def count(self):
+                return 0
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        db = DB(os.path.join(tmp.name, "z.db"))
+        self.addCleanup(db.close)
+        path = os.path.join(tmp.name, "already.epub")
+        with open(path, "wb") as handle:
+            handle.write(b"fixture")
+        db.record_download(book_id="999", book_hash="old", extension="epub", title="同一本书",
+                           author="作者", isbn="9787101000011", file_path=path)
+        manager = DownloadManager(accounts=FakeAccounts(), db=db, settings_provider=lambda: Settings())
+        self.addCleanup(manager.stop)
+        other = Book(id="111", hash="new", title="同一本书", author="作者",
+                     extension="epub", isbn="9787101000011")
+        task, duplicate = manager.add_book(other, source="search")
+        self.assertIsNotNone(duplicate, "ISBN 相同应识别为已下载")
+        self.assertEqual(duplicate.get("book_id"), "999")
+        self.assertIsNone(manager.queue.get(task.id), "重复时不应入队")

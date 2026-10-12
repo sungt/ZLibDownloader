@@ -34,6 +34,7 @@ from .search_view import SearchMixin
 from .search_tools import SearchToolsMixin
 from .library_view import LibraryMixin
 from .data_actions import DataActionsMixin
+from .command_palette import CommandPaletteMixin
 from .cover_grid import CoverGridMixin
 from .epub_preview import EpubPreviewMixin
 from .about_view import AboutMixin
@@ -51,7 +52,7 @@ from .tray import TrayIcon, newbook_notice, play_notice_sound
 
 
 class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
-                   EpubPreviewMixin, CoverGridMixin, AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
+                   EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         self.root = root
         self.ctx = context
@@ -443,6 +444,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.root.bind('<Control-Return>', download)
         self.root.bind('<Control-q>', lambda e: self.quit_explicitly())
         self.root.bind('<F5>', lambda e: self.refresh_current_page())
+        # Ctrl+K 命令面板：键盘直达页面、动作与已下载的书（评审 §4.9）
+        self.root.bind('<Control-k>', self.show_command_palette)
 
     def refresh_current_page(self) -> None:
         """F5：按当前页面语义刷新内容。"""

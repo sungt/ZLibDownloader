@@ -479,6 +479,33 @@ class DatabaseManager:
                     "SELECT * FROM downloads WHERE book_id=? ORDER BY id DESC LIMIT 1", (book_id,)).fetchone()
             return dict(row) if row else None
 
+    @staticmethod
+    def _normalize_isbn(value: str) -> str:
+        """去掉连字符/空格，只保留数字与 X（ISBN-10 校验位可能是 X）。"""
+        return "".join(ch for ch in str(value or "").upper() if ch.isdigit() or ch == "X")
+
+    def find_download_by_isbn(self, isbn: str, *, exclude_key=()) -> Optional[Dict[str, Any]]:
+        """按 ISBN 找同一本书的其它上传者版本（评审 §4.8）。
+
+        book_id/hash 只能识别同一份上传；同一本书常被不同用户重复上传，ISBN 才是稳定标识。
+        只在 ISBN 有效（10 或 13 位）时查询，避免空值/短串误匹配。
+        """
+        normalized = self._normalize_isbn(isbn)
+        if len(normalized) not in (10, 13):
+            return None
+        wanted = tuple(str(part or "") for part in exclude_key)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM downloads WHERE REPLACE(REPLACE(REPLACE(UPPER(isbn),'-',''),' ',''),'–','') = ? "
+                "ORDER BY id DESC LIMIT 20", (normalized,)).fetchall()
+        for row in rows:
+            record = dict(row)
+            if wanted and (str(record.get("book_id") or ""), str(record.get("book_hash") or ""),
+                           str(record.get("extension") or "").lower()) == wanted:
+                continue
+            return record
+        return None
+
     def find_related_download(self, title: str, author: str) -> Optional[Dict[str, Any]]:
         """同书名同作者的其它版本，只用于界面提醒，不自动阻止下载。"""
         if not (title or "").strip() or not (author or "").strip():

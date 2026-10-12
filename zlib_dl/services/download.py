@@ -393,6 +393,10 @@ class DownloadManager(DownloadControlsMixin):
             duplicate = self.db.find_download(book.id, book.hash, book.extension, exact=True) if check_record and self.db else None
             if duplicate is None and check_record:
                 duplicate = self.find_saved_task(book)
+            if duplicate is None and check_record and self.db is not None:
+                # 同一本书常被不同用户重复上传：book_id/hash 不同但 ISBN 相同，视为已下载（评审 §4.8）
+                duplicate = self.db.find_download_by_isbn(
+                    getattr(book, "isbn", ""), exclude_key=(book.id, book.hash, book.extension))
             if duplicate is not None and os.path.isfile(duplicate.get("file_path") or "") and not force:
                 return task, duplicate
             self.queue.add(task)

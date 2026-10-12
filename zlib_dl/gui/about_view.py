@@ -38,7 +38,7 @@ class AboutMixin:
             '同一数据目录只能运行一个实例，再次启动会唤回窗口。数据升级前会保存数据库备份。\n'
             '回退需使用旧程序和相应的旧数据库备份；跨电脑迁移记录后应重新登录并修复书库路径。',
             wraplength=740, justify='left').pack(anchor='w', pady=18)
-        ttk.Label(parent, text='快捷键：Ctrl+F 搜索 · Ctrl+Enter 下载勾选 · Space 勾选 · Shift 范围 · Ctrl+A 全选本页 · Shift+F10 菜单 · Ctrl+Q 退出',
+        ttk.Label(parent, text='快捷键：Ctrl+K 命令面板 · Ctrl+F 搜索 · Ctrl+Enter 下载勾选 · Space 勾选 · Shift 范围 · Ctrl+A 全选本页 · Shift+F10 菜单 · Ctrl+Q 退出',
             wraplength=740).pack(anchor='w', pady=8)
 
     def open_help(self, name='使用说明.txt'):

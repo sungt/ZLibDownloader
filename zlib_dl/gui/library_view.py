@@ -51,7 +51,6 @@ class LibraryMixin:
         library_year.bind('<<ComboboxSelected>>', lambda e: self.refresh_library(1))
         action_button(filters, text='查询 / 扫描', icon='refresh', command=lambda: self.refresh_library(1)).pack(side='left', padx=4)
         action_button(filters, text='高级筛选', icon='search', command=self.library_advanced_filters).pack(side='left', padx=4)
-        action_button(filters, text='分组浏览', icon='sort', command=self.library_browse_groups).pack(side='left', padx=4)
         actions = ttk.Frame(parent)
         actions.pack(fill='x', pady=(0, 8))
         self.library_action_buttons = {}
@@ -399,6 +398,7 @@ class LibraryMixin:
                          state='normal' if len(records) == 1 else 'disabled')
         menu.add_command(label='封面墙（当前页）', command=self.library_cover_grid,
                          state='normal' if self.library_table.tree.get_children() else 'disabled')
+        menu.add_command(label='分组浏览（作者/年份/出版社/格式）', command=self.library_browse_groups)
         menu.add_separator()
         menu.add_command(label='按当前命名模板重排文件…', command=self.library_rename_by_template)
         x, y = self.root.winfo_pointerxy()

@@ -1,0 +1,211 @@
+# -*- coding: utf-8 -*-
+"""命令面板（Ctrl+K）：键盘直达页面、动作与已下载的书。
+
+背景（评审 §4.9）：设置里列了很多快捷键，但表格列显隐、弹窗按钮、跨页跳转都只能鼠标。
+这里提供一个统一的模糊搜索入口：输入几个字就能跳页、执行动作或打开某本书。
+
+设计：
+- 命令是纯数据（标签、关键词、回调），便于测试；
+- 面板本身只做过滤与列表，执行动作时先关面板再调用回调，避免弹窗被挡在面板后面；
+- 书籍来自本地书库与下载历史（各取最近 N 条），不联网。
+"""
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+MAX_RESULTS = 40
+MAX_BOOKS = 400
+
+
+class Command:
+    """一条命令：label 显示、keywords 参与匹配、run 执行。"""
+
+    __slots__ = ("label", "keywords", "run", "hint")
+
+    def __init__(self, label: str, run: Callable[[], None], *, keywords: str = "", hint: str = "") -> None:
+        self.label = label
+        self.keywords = keywords
+        self.run = run
+        self.hint = hint
+
+    def match_text(self) -> str:
+        return ("%s %s %s" % (self.label, self.keywords, self.hint)).lower()
+
+
+def score(command: Command, query: str) -> Optional[Tuple[int, int]]:
+    """返回 (匹配优先级, 位置)；不匹配返回 None。
+
+    优先级：0 = 标签前缀，1 = 标签包含，2 = 关键词/提示包含。
+    """
+    query = (query or "").strip().lower()
+    if not query:
+        return (3, 0)
+    label = command.label.lower()
+    if label.startswith(query):
+        return (0, 0)
+    position = label.find(query)
+    if position >= 0:
+        return (1, position)
+    if query in command.match_text():
+        return (2, 0)
+    return None
+
+
+def filter_commands(commands: Sequence[Command], query: str, *, limit: int = MAX_RESULTS) -> List[Command]:
+    scored = []
+    for index, command in enumerate(commands):
+        result = score(command, query)
+        if result is not None:
+            scored.append((result[0], result[1], index, command))
+    scored.sort(key=lambda item: item[:3])
+    return [item[3] for item in scored[:limit]]
+
+
+def build_commands(host) -> List[Command]:
+    """把页面跳转与常用动作汇总成命令列表。host 是 ZLibraryApp。"""
+    from .pages import PAGES
+    commands: List[Command] = []
+    for page in PAGES:
+        commands.append(Command("前往：%s" % page.label, lambda key=page.key: host.show_page(key),
+                                keywords="页面 导航 page %s" % page.key))
+    actions: List[Tuple[str, Callable[[], None], str]] = [
+        ("刷新当前页面", host.refresh_current_page, "F5 reload"),
+        ("打开设置", lambda: host.show_page("settings"), "设置 preferences"),
+        ("添加账户", host.add_account_dialog, "账户 登录 cookie"),
+        ("刷新账户状态", lambda: host.show_page("accounts") or host.refresh_accounts(selected_only=False),
+         "额度 账户 刷新"),
+        ("查看下载队列", lambda: host.show_page("queue"), "任务 队列"),
+        ("查看下载历史", lambda: host.show_page("history"), "历史 记录"),
+        ("查看本地书库", lambda: host.show_page("library"), "书库 文件"),
+        ("查看通知中心", lambda: host.show_page("notices"), "通知 提醒"),
+        ("最近收录：立即刷新", lambda: host.show_page("newbooks") or host.refresh_newbooks(force=True),
+         "新书 收录 刷新"),
+        ("导入书目链接", host.import_book_links, "链接 导入 url"),
+        ("按 ISBN 批量查找", host.import_isbn_list, "isbn 查找 批量"),
+        ("查看跨页清单", host.show_book_basket, "清单 暂存 basket"),
+        ("保存本次搜索", host.save_search_preset, "搜索 预设 保存"),
+        ("常用搜索 / 作者", host.show_search_presets, "搜索 预设 作者"),
+        ("打开数据目录", lambda: host.open_directory(host.ctx.paths.root), "数据 目录 文件夹"),
+        ("导出书库清单", lambda: host.show_page("library"), "导出 书库"),
+        ("切换深浅色", host.toggle_theme, "主题 深色 浅色"),
+        ("退出程序", host.quit_explicitly, "退出 关闭 quit"),
+    ]
+    for label, callback, keywords in actions:
+        commands.append(Command(label, callback, keywords=keywords))
+    return commands
+
+
+class CommandPaletteMixin:
+    def show_command_palette(self, event=None):
+        """Ctrl+K：命令面板。"""
+        existing = getattr(self, "_command_palette", None)
+        if existing is not None and existing.winfo_exists():
+            existing.destroy()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("命令面板")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.geometry("+%d+%d" % (self.root.winfo_rootx() + 80, self.root.winfo_rooty() + 80))
+        self._command_palette = dialog
+
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        query = tk.StringVar(master=dialog, value="")
+        entry = ttk.Entry(body, textvariable=query, width=52)
+        entry.pack(fill="x")
+        hint = tk.StringVar(master=dialog, value="输入关键字筛选；↑↓ 选择，回车执行，Esc 关闭")
+        ttk.Label(body, textvariable=hint, style="Muted.TLabel").pack(anchor="w", pady=(4, 6))
+        listbox = tk.Listbox(body, height=12, activestyle="dotbox", exportselection=False,
+                             borderwidth=1, relief="solid")
+        listbox.pack(fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=listbox.yview)
+        scrollbar.pack(side="right", fill="y")
+        listbox.configure(yscrollcommand=scrollbar.set)
+
+        state: Dict[str, List[Command]] = {"results": []}
+        commands = build_commands(self) + self._command_palette_book_commands()
+
+        def refresh(event=None):
+            results = filter_commands(commands, query.get())
+            state["results"] = results
+            listbox.delete(0, "end")
+            for command in results:
+                suffix = ("　—　" + command.hint) if command.hint else ""
+                listbox.insert("end", command.label + suffix)
+            if results:
+                listbox.selection_clear(0, "end")
+                listbox.selection_set(0)
+                listbox.activate(0)
+            hint.set("共 %d 项；↑↓ 选择，回车执行，Esc 关闭" % len(results))
+
+        def run_selected(event=None):
+            selection = listbox.curselection()
+            if not selection:
+                return "break"
+            command = state["results"][selection[0]]
+            dialog.destroy()
+            try:
+                command.run()
+            except Exception as exc:  # noqa: BLE001 - 命令失败要给提示，不能静默
+                from ..logs import log
+                log.warning("命令面板执行失败：%s", exc)
+                self.toast("执行失败：%s" % exc, "warning")
+            return "break"
+
+        def move(delta):
+            if not state["results"]:
+                return "break"
+            selection = listbox.curselection()
+            index = (selection[0] if selection else 0) + delta
+            index = max(0, min(len(state["results"]) - 1, index))
+            listbox.selection_clear(0, "end")
+            listbox.selection_set(index)
+            listbox.activate(index)
+            listbox.see(index)
+            return "break"
+
+        query.trace_add("write", lambda *_: refresh())
+        entry.bind("<Down>", lambda event: move(1))
+        entry.bind("<Up>", lambda event: move(-1))
+        entry.bind("<Return>", run_selected)
+        listbox.bind("<Double-Button-1>", run_selected)
+        listbox.bind("<Return>", run_selected)
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        refresh()
+        entry.focus_set()
+        # 供测试与键盘操作调用：Tk 的 event_generate 在隐藏窗口里不一定派发
+        dialog._zlib_run_selected = run_selected
+        dialog._zlib_move = move
+        dialog._zlib_results = lambda: list(state["results"])
+        return "break"
+
+    def _command_palette_book_commands(self) -> List[Command]:
+        """把最近的书库/历史条目也变成可搜索命令（打开文件或预览）。"""
+        commands: List[Command] = []
+        try:
+            records, _ = self.ctx.db.library(limit=MAX_BOOKS, offset=0)
+        except Exception:  # noqa: BLE001 - 书库读取失败不影响面板
+            records = []
+        for record in records:
+            path = record.get("file_path") or ""
+            title = record.get("title") or record.get("book_id") or ""
+            author = record.get("author") or ""
+            label = "书库：%s" % title
+            keywords = "书库 打开 %s %s" % (author, record.get("extension") or "")
+
+            def open_book(path=path, title=title):
+                if not path:
+                    self.toast("这条记录没有文件路径", "warning")
+                    return
+                import os
+                if os.path.splitext(path)[1].lower() == ".epub" and os.path.isfile(path):
+                    self.preview_epub(path, title)
+                else:
+                    self.open_path(path)
+
+            commands.append(Command(label, open_book, keywords=keywords,
+                                    hint="%s · %s" % (author, (record.get("extension") or "").upper())))
+        return commands
