@@ -346,6 +346,11 @@ class NewBooksMixin:
     def _selected_newbooks(self) -> List[Book]:
         return [self._newbooks_books[iid] for iid in self.newbooks_table.selected() if iid in self._newbooks_books]
 
+    def newbooks_cover_grid(self):
+        """把当前页收录做成封面墙（复用本地封面缓存，不额外联网）。"""
+        books = [(iid, self._newbooks_books.get(iid)) for iid in self.newbooks_table.tree.get_children()]
+        self.show_cover_grid('newbooks_table', books, '最近收录')
+
     def _newbooks_add(self, start: bool) -> None:
         books = self._selected_newbooks()
         if not books:

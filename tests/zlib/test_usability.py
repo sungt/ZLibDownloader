@@ -873,8 +873,8 @@ class LibraryRenameDialogTest(unittest.TestCase):
         return found
 
 
-if __name__ == "__main__":
-    unittest.main()
+@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk 图形环境")
+class SidebarOverflowTest(unittest.TestCase):
     """最小窗口下侧栏不能丢入口：1024×640 时“日志”“帮助与关于”曾经被压成 0 高度而消失。"""
 
     setUp = gui_fixture.GuiSmokeTest.setUp
@@ -1047,3 +1047,127 @@ class HomePageFitsMinimumWindowTest(unittest.TestCase):
             with self.subTest(table=name):
                 self.assertGreaterEqual(self.rows_visible(getattr(self.app, name)), 2,
                                         "%s 收起引导条后应能看到至少两行" % name)
+
+
+class LibraryGroupsDatabaseTest(unittest.TestCase):
+    """书库分组统计（作者 / 出版年 / 出版社 / 格式）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = DatabaseManager(os.path.join(self._tmp.name, "z.db"))
+        self.db.record_download(book_id="1", book_hash="a", extension="epub", title="甲一", author="作者甲", year="2000")
+        self.db.record_download(book_id="2", book_hash="b", extension="epub", title="甲二", author="作者甲", year="2001")
+        self.db.record_download(book_id="3", book_hash="c", extension="pdf", title="乙一", author="作者乙", year="2000")
+        self.db.record_download(book_id="4", book_hash="d", extension="epub", title="无信息", author="")
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_groups_by_author(self):
+        groups = self.db.library_groups("author")
+        self.assertEqual(groups[0], {"group": "作者甲", "total": 2, "favorites": 0})
+        self.assertIn({"group": "作者乙", "total": 1, "favorites": 0}, groups)
+        self.assertIn({"group": "", "total": 1, "favorites": 0}, groups, "空作者归到空字符串一组")
+
+    def test_groups_by_year(self):
+        groups = {row["group"]: row["total"] for row in self.db.library_groups("year")}
+        self.assertEqual(groups.get("2000"), 2)
+        self.assertEqual(groups.get("2001"), 1)
+        self.assertEqual(groups.get(""), 1)
+
+    def test_groups_by_extension(self):
+        groups = {row["group"]: row["total"] for row in self.db.library_groups("extension")}
+        self.assertEqual(groups, {"epub": 3, "pdf": 1})
+
+    def test_favorites_are_counted(self):
+        records, _ = self.db.library()
+        self.db.update_library(records[0]["id"], favorite=True)
+        groups = {row["group"]: row for row in self.db.library_groups("author")}
+        self.assertEqual(groups["作者甲"]["favorites"] + groups["作者乙"]["favorites"]
+                         + groups[""]["favorites"], 1)
+
+    def test_unknown_field_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.db.library_groups("title; DROP TABLE downloads")
+
+
+@unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk 图形环境")
+class LibraryGroupBrowseDialogTest(unittest.TestCase):
+    setUp = gui_fixture.GuiSmokeTest.setUp
+    tearDown = gui_fixture.GuiSmokeTest.tearDown
+    _pump = gui_fixture.GuiSmokeTest._pump
+    _wait_until = gui_fixture.GuiSmokeTest._wait_until
+
+    def group_dialog(self):
+        return next(child for child in self.root.winfo_children()
+                    if child.winfo_class() == "Toplevel" and str(child.title()) == "分组浏览")
+
+    def test_dialog_lists_groups_and_applying_filters_the_library(self):
+        for number, author in ((1, "作者甲"), (2, "作者乙")):
+            self.ctx.db.record_download(book_id=str(number), book_hash="h%d" % number, extension="epub",
+                                        title="书%d" % number, author=author)
+        self.app.show_page("library")
+        self._pump(0.2)
+        self.app.library_browse_groups()
+        self.assertTrue(self._wait_until(lambda: self._dialog_exists()))
+        self._pump(0.2)
+        dialog = self.group_dialog()
+        tables = [widget for widget in self._widgets(dialog) if widget.winfo_class() == "Treeview"]
+        self.assertTrue(tables, "分组浏览应有一个表格")
+        tree = tables[0]
+        rows = tree.get_children()
+        self.assertEqual(len(rows), 2)
+        # 选中“作者乙”并查看这一组
+        target = next(row for row in rows if tree.set(row, "group") == "作者乙")
+        tree.selection_set(target)
+        for widget in self._widgets(dialog):
+            try:
+                text = widget.cget("text")
+            except Exception:  # noqa: BLE001
+                continue
+            if text == "查看这一组":
+                widget.invoke()
+                break
+        self.assertTrue(self._wait_until(
+            lambda: [self.app.library_table.tree.set(row, "title")
+                     for row in self.app.library_table.tree.get_children()] == ["书2"]),
+            "应用分组后书库应只剩该作者的书")
+
+    def test_clear_button_resets_filters(self):
+        self.ctx.db.record_download(book_id="1", book_hash="a", extension="epub", title="书", author="甲")
+        self.app.show_page("library")
+        self._pump(0.2)
+        self.app.library_query.set("不会匹配")
+        self.app.library_browse_groups()
+        self.assertTrue(self._wait_until(lambda: self._dialog_exists()))
+        self._pump(0.2)
+        dialog = self.group_dialog()
+        for widget in self._widgets(dialog):
+            try:
+                text = widget.cget("text")
+            except Exception:  # noqa: BLE001
+                continue
+            if text == "清除筛选":
+                widget.invoke()
+                break
+        self.assertEqual(self.app.library_query.get(), "")
+        self.assertEqual(self.app.library_year_filter.get(), "全部")
+
+    def _dialog_exists(self):
+        try:
+            return self.group_dialog().winfo_exists()
+        except StopIteration:
+            return False
+
+    @staticmethod
+    def _widgets(widget):
+        pending = [widget]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(current.winfo_children())
+
+
+if __name__ == "__main__":
+    unittest.main()

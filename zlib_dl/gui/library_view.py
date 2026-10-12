@@ -51,6 +51,7 @@ class LibraryMixin:
         library_year.bind('<<ComboboxSelected>>', lambda e: self.refresh_library(1))
         action_button(filters, text='查询 / 扫描', icon='refresh', command=lambda: self.refresh_library(1)).pack(side='left', padx=4)
         action_button(filters, text='高级筛选', icon='search', command=self.library_advanced_filters).pack(side='left', padx=4)
+        action_button(filters, text='分组浏览', icon='sort', command=self.library_browse_groups).pack(side='left', padx=4)
         actions = ttk.Frame(parent)
         actions.pack(fill='x', pady=(0, 8))
         self.library_action_buttons = {}
@@ -153,6 +154,132 @@ class LibraryMixin:
                 else:
                     self.open_path(path)
         return 'break'
+
+    def library_browse_groups(self):
+        """按作者 / 出版年 / 出版社 / 格式分组浏览书库（评审 §4.3）。
+
+        选中一组就把该组条件填回书库筛选并刷新；点“全部”恢复未筛选状态。
+        """
+        dialog = tk.Toplevel(self.root)
+        dialog.title('分组浏览')
+        dialog.transient(self.root)
+        dialog.minsize(520, 380)
+        if not self._restore_dialog_geometry(dialog, getattr(self.ctx.settings, 'library_groups_geometry', '')):
+            dialog.geometry('620x560')
+        ttk.Label(dialog, text='按作者、出版年、出版社或格式汇总书库；双击一组查看该组书目。',
+                  style='Muted.TLabel', padding=(14, 12, 14, 4), wraplength=560,
+                  justify='left').pack(anchor='w')
+        selector = ttk.Frame(dialog, padding=(14, 0, 14, 6))
+        selector.pack(fill='x')
+        ttk.Label(selector, text='分组依据：').pack(side='left')
+        field_labels = {'author': '作者', 'year': '出版年', 'publisher': '出版社', 'extension': '格式'}
+        field_var = tk.StringVar(master=dialog, value='作者')
+        combo = ttk.Combobox(selector, textvariable=field_var, values=list(field_labels.values()),
+                             width=10, state='readonly')
+        combo.pack(side='left', padx=4)
+        status = tk.StringVar(master=dialog, value='')
+        ttk.Label(selector, textvariable=status, style='Muted.TLabel').pack(side='left', padx=8)
+        table = DataTable(dialog, columns=[('group', '分组', 260), ('total', '数量', 70),
+                                           ('favorites', '收藏', 70)], height=14, show_tree=False)
+        table.frame.pack(fill='both', expand=True, padx=14, pady=(0, 6))
+        table.configure_layout(['group', 'total', 'favorites'],
+                               saved=self.ctx.settings.table_layouts.get('library_groups'),
+                               on_change=lambda layout: self._save_table_layout('library_groups', layout))
+        groups = {}
+
+        def label_for(value):
+            return value if value else '（未填写）'
+
+        def refresh(event=None):
+            label = field_var.get()
+            field = next(key for key, text in field_labels.items() if text == label)
+            dialog.update_idletasks()
+            try:
+                rows = self.ctx.db.library_groups(field)
+            except Exception as exc:  # noqa: BLE001
+                status.set('读取分组失败：%s' % exc)
+                return
+            table.clear()
+            groups.clear()
+            total = 0
+            for index, row in enumerate(rows):
+                iid = 'grp-%d' % index
+                groups[iid] = row
+                total += row['total']
+                table.add((label_for(row['group']), str(row['total']), str(row['favorites'])),
+                          iid=iid, tags=(('odd',) if index % 2 else ()))
+            if not rows:
+                table.set_empty_state('书库还是空的。\n下载完成的书会自动收入书库。')
+            status.set('共 %d 组、%d 本' % (len(rows), total))
+
+        def apply_group():
+            rows = table.tree.selection()
+            if not rows:
+                self.toast('请先选择一组', 'warning')
+                return
+            row = groups.get(rows[0])
+            if row is None:
+                return
+            field = next(key for key, text in field_labels.items() if text == field_var.get())
+            value = row['group']
+            if field == 'author':
+                self.library_query.set(value)
+                self.library_format.set('全部格式')
+            elif field == 'year':
+                self.library_query.set('')
+                if value:
+                    self.library_year_from.set(value)
+                    self.library_year_to.set(value)
+                else:
+                    self.library_year_filter.set('只看无年份')
+            elif field == 'publisher':
+                self.library_query.set(value)
+            elif field == 'extension':
+                self.library_query.set('')
+                self.library_format.set(value.upper() if value else '全部格式')
+            dialog.destroy()
+            self.refresh_library(1)
+
+        def clear_group():
+            for var in (self.library_query, self.library_year_from, self.library_year_to,
+                        self.library_isbn, self.library_size_from, self.library_size_to):
+                var.set('')
+            self.library_year_filter.set('全部')
+            self.library_format.set('全部格式')
+            dialog.destroy()
+            self.refresh_library(1)
+
+        combo.bind('<<ComboboxSelected>>', refresh)
+        table.tree.bind('<Double-1>', lambda event: apply_group())
+        buttons = ttk.Frame(dialog, padding=(14, 0, 14, 12))
+        buttons.pack(fill='x')
+        action_button(buttons, text='清除筛选', command=clear_group).pack(side='left')
+        action_button(buttons, text='查看这一组', icon='check', command=apply_group).pack(side='right')
+        refresh()
+
+        geometry_state = {'value': ''}
+
+        def remember_geometry(event):
+            if event.widget is dialog:
+                geometry_state['value'] = dialog.geometry()
+
+        def save_geometry():
+            value = geometry_state['value']
+            if value and value != getattr(self.ctx.settings, 'library_groups_geometry', ''):
+                self.ctx.settings.library_groups_geometry = value
+                try:
+                    self.ctx.config_manager.save(self.ctx.settings)
+                except OSError as exc:
+                    log.warning('保存分组浏览窗口尺寸失败：%s', exc)
+
+        dialog.bind('<Configure>', remember_geometry, add='+')
+        dialog.bind('<Destroy>', lambda event: save_geometry() if event.widget is dialog else None, add='+')
+        dialog.bind('<Escape>', lambda event: dialog.destroy())
+
+    def library_cover_grid(self):
+        """把当前页书库记录做成封面墙（复用本地封面缓存，不额外联网）。"""
+        books = [(iid, self.library_book(record)) for iid, record in self._library_records.items()]
+        self.show_cover_grid('library_table', books, '本地书库')
 
     def library_preview(self):
         """内置预览选中的 EPUB（只读解析，不改文件、不联网）。"""
@@ -270,6 +397,8 @@ class LibraryMixin:
         menu.add_command(label='导出选中书单', command=lambda: self.export_book_list([self.library_book(r) for r in records]), state='normal' if records else 'disabled')
         menu.add_command(label='内置预览（EPUB）', command=self.library_preview,
                          state='normal' if len(records) == 1 else 'disabled')
+        menu.add_command(label='封面墙（当前页）', command=self.library_cover_grid,
+                         state='normal' if self.library_table.tree.get_children() else 'disabled')
         menu.add_separator()
         menu.add_command(label='按当前命名模板重排文件…', command=self.library_rename_by_template)
         x, y = self.root.winfo_pointerxy()

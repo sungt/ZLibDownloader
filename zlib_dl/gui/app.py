@@ -34,6 +34,7 @@ from .search_view import SearchMixin
 from .search_tools import SearchToolsMixin
 from .library_view import LibraryMixin
 from .data_actions import DataActionsMixin
+from .cover_grid import CoverGridMixin
 from .epub_preview import EpubPreviewMixin
 from .about_view import AboutMixin
 from .settings_view import SettingsMixin
@@ -50,7 +51,7 @@ from .tray import TrayIcon, newbook_notice, play_notice_sound
 
 
 class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
-                   EpubPreviewMixin, AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
+                   EpubPreviewMixin, CoverGridMixin, AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         self.root = root
         self.ctx = context

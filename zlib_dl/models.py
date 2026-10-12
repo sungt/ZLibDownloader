@@ -504,6 +504,8 @@ class Settings:
     refresh_log_geometry: str = ""  # “刷新记录”弹窗尺寸与位置，WxH+X+Y
     rename_plan_geometry: str = ""  # “按模板重排”弹窗尺寸与位置，WxH+X+Y
     epub_preview_geometry: str = ""  # EPUB 预览弹窗尺寸与位置，WxH+X+Y
+    cover_grid_geometry: str = ""   # 封面墙弹窗尺寸与位置，WxH+X+Y
+    library_groups_geometry: str = ""  # 分组浏览弹窗尺寸与位置，WxH+X+Y
     filename_template: str = ""     # 文件命名模板，空 = 网站原文件名；见 naming.py
     search_group_versions: bool = False  # 搜索结果合并同书不同文件
     after_download_action: str = "none"  # none / calibre / command；见 post_actions.py
@@ -580,6 +582,10 @@ class Settings:
             data["rename_plan_geometry"] = ""
         if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("epub_preview_geometry") or "")):
             data["epub_preview_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("cover_grid_geometry") or "")):
+            data["cover_grid_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("library_groups_geometry") or "")):
+            data["library_groups_geometry"] = ""
         data["window_zoomed"] = bool(data.get("window_zoomed", False))
         data["search_group_versions"] = bool(data.get("search_group_versions", False))
         if data.get("after_download_action") not in ("none", "calibre", "command"):

@@ -176,6 +176,7 @@ def more_menu(host, button):
         ('保存搜索与收录条件', host.save_search_preset, True),
         ('只看简体中文', lambda: host._quick_language(config.LANGUAGE_ZH_HANS), True),
         ('只看繁体中文', lambda: host._quick_language(config.LANGUAGE_ZH_HANT), True),
+        ('封面墙', host.newbooks_cover_grid, bool(host.newbooks_table.tree.get_children())),
         ('刷新记录', lambda: host.show_refresh_log(), True)]:
         menu.add_command(label=text, command=callback, state='normal' if enabled else 'disabled')
     menu.post(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())

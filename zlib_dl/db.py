@@ -727,6 +727,23 @@ class DatabaseManager:
                 (*params, max(1, int(limit)), max(0, int(offset)))).fetchall()
         return [dict(row) for row in rows], count
 
+    def library_groups(self, field: str, *, limit: int = 500) -> List[Dict[str, Any]]:
+        """按作者或出版年分组统计书库（评审 §4.3：图书管理工具最常被要求的维度）。
+
+        field 只接受白名单，避免把任意列名拼进 SQL。空值归到“未填写”一组。
+        """
+        column = {"author": "author", "year": "year", "publisher": "publisher", "extension": "extension"}.get(field)
+        if column is None:
+            raise ValueError("不支持的分组字段：%s" % field)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT CASE WHEN TRIM(COALESCE(%s,''))='' THEN '' ELSE %s END AS grp, "
+                "COUNT(*) AS total, COALESCE(SUM(favorite),0) AS favorites "
+                "FROM downloads GROUP BY grp ORDER BY total DESC, grp ASC LIMIT ?" % (column, column),
+                (max(1, int(limit)),)).fetchall()
+        return [{"group": row["grp"], "total": int(row["total"]), "favorites": int(row["favorites"])}
+                for row in rows]
+
     def update_library(self, record_id, *, tags=None, read_state=None, favorite=None):
         values = {k: v for k, v in (("tags", tags), ("read_state", read_state), ("favorite", favorite)) if v is not None}
         if read_state is not None and read_state not in ("未读", "在读", "已读"):

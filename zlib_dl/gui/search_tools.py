@@ -92,6 +92,7 @@ class SearchToolsMixin:
             ('复制作者', lambda: self.copy_book_field('author'), bool(books)),
             ('打开详情', lambda: self.show_book_detail_dialog(single), single is not None),
             ('打开网页', lambda: self.open_book_page(single), single is not None),
+            ('封面墙', self.search_cover_grid, bool(self.search_table.tree.get_children())),
             ('暂存选中到跨页清单', lambda: self.stage_books(books), bool(books)),
             ('查看跨页清单', self.show_book_basket, bool(self._book_basket)),
             ('保存本次搜索', self.save_search_preset, True),
@@ -107,6 +108,11 @@ class SearchToolsMixin:
         menu.add_command(label='全选本页 EPUB', command=lambda: self.select_search_format('epub'), state='normal' if rows else 'disabled')
         self.search_more = menu
         menu.post(self.search_more_button.winfo_rootx(), self.search_more_button.winfo_rooty() + self.search_more_button.winfo_height())
+
+    def search_cover_grid(self):
+        """把当前页搜索结果做成封面墙（复用本地封面缓存，不额外联网）。"""
+        books = [(iid, self._search_books.get(iid)) for iid in self.search_table.tree.get_children()]
+        self.show_cover_grid('search_table', books, '搜索结果')
 
     def stage_books(self, books):
         for book in books:
