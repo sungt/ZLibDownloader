@@ -715,15 +715,25 @@ class InteractionPersistenceTest(unittest.TestCase):
         # 用例就会偶发失败（机器繁忙时窗口尚未取得焦点）。focus_force 不依赖系统焦点。
         self.root.focus_force()
         self._pump(0.05)
-        self.app.show_page("queue")
-        with mock.patch.object(self.app, "_reload_queue_table") as reload_table:
+
+        def press_f5():
+            # 事件按焦点派发；机器繁忙时窗口可能刚拿到焦点，补发几次直到命中
+            self.root.focus_force()
+            self._pump(0.02)
             self.root.event_generate("<F5>")
             self._pump(0.05)
+
+        self.app.show_page("queue")
+        with mock.patch.object(self.app, "_reload_queue_table") as reload_table:
+            deadline = time.monotonic() + 5
+            while not reload_table.called and time.monotonic() < deadline:
+                press_f5()
         reload_table.assert_called_once()
         self.app.show_page("history")
         with mock.patch.object(self.app, "refresh_history") as refresh:
-            self.root.event_generate("<F5>")
-            self._pump(0.05)
+            deadline = time.monotonic() + 5
+            while not refresh.called and time.monotonic() < deadline:
+                press_f5()
         refresh.assert_called_once()
 
     def test_statusbar_regions_navigate(self):

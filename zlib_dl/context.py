@@ -191,6 +191,7 @@ class AppContext:
                 counts[task.status] += 1
         enabled, usable, remaining = self.accounts.quota_summary()
         network = self.network.snapshot()
+        current = next((task for task in tasks if task.status == TaskStatus.DOWNLOADING.value), None)
         return {
             "accounts_total": self.accounts.count(),
             "accounts_enabled": enabled,
@@ -214,6 +215,15 @@ class AppContext:
             "conditions": sum(counts[s.value] for s in (TaskStatus.WAITING_ACCOUNT, TaskStatus.WAITING_QUOTA, TaskStatus.WAITING_NETWORK)),
             "speed": sum(max(0.0, float(t.speed or 0.0)) for t in tasks
                          if t.status == TaskStatus.DOWNLOADING.value),
+            # 底部“当前下载”迷你条：标题、进度、速度（全部页面可见）
+            "current": None if current is None else {
+                "id": current.id,
+                "title": current.title or current.book_id,
+                "progress": current.progress,
+                "downloaded": current.downloaded,
+                "total": current.total,
+                "speed": max(0.0, float(current.speed or 0.0)),
+            },
         }
 
     def backfill_years(self) -> int:

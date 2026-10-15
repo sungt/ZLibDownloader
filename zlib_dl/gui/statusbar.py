@@ -17,7 +17,8 @@ class StatusBar:
         self.app = app
         root = app.root
         wrap = self.frame = ttk.Frame(parent, style="Status.TFrame")
-        ttk.Frame(wrap, style="StatusLine.TFrame", height=1).pack(fill="x")
+        self._mini_sep = ttk.Frame(wrap, style="StatusLine.TFrame", height=1)
+        self._mini_sep.pack(fill="x")
         line = ttk.Frame(wrap, padding=(22, 7, 22, 8), style="Status.TFrame")
         line.pack(fill="x")
         self.vars = {
@@ -52,6 +53,22 @@ class StatusBar:
                              (self.speed_label, "queue")):
             widget.configure(cursor="hand2")
             widget.bind("<Button-1>", lambda event, key=page: app.show_page(key), add="+")
+        # “当前下载”迷你条：有任务在下载时出现在状态栏上方，所有页面可见；点击跳到队列页
+        self.mini_title = tk.StringVar(master=root, value="")
+        self.mini_meta = tk.StringVar(master=root, value="")
+        self.mini = ttk.Frame(wrap, padding=(22, 6, 22, 0), style="Status.TFrame")
+        self.mini_icon = ttk.Label(self.mini, text="⬇", style="StatusStrong.TLabel")
+        self.mini_icon.pack(side="left", padx=(0, 6))
+        self.mini_title_label = ttk.Label(self.mini, textvariable=self.mini_title, style="Status.TLabel")
+        self.mini_title_label.pack(side="left")
+        self.mini_bar = ttk.Progressbar(self.mini, mode="determinate", maximum=100, length=160,
+                                        style="Horizontal.TProgressbar")
+        self.mini_bar.pack(side="left", padx=10)
+        self.mini_meta_label = ttk.Label(self.mini, textvariable=self.mini_meta, style="Status.TLabel")
+        self.mini_meta_label.pack(side="left")
+        for widget in (self.mini, self.mini_icon, self.mini_title_label, self.mini_bar, self.mini_meta_label):
+            widget.configure(cursor="hand2")
+            widget.bind("<Button-1>", lambda event: app.show_page("queue"), add="+")
         self.badge = None
         self.badge_target = None
         self._last_ok = None
@@ -98,6 +115,28 @@ class StatusBar:
         s["domain"].set("API 域名：%s" % (stats["domain"] or "-").split("://", 1)[-1].rstrip("/"))
         self.paint_dot(stats["network_ok"])
         self.update_badge(stats)
+        self._update_mini(stats.get("current"))
+
+    def _update_mini(self, current) -> None:
+        """“当前下载”迷你条：只在下辖时有内容时占位，空闲时完全收起。"""
+        if not current:
+            if self.mini.winfo_manager():
+                self.mini.pack_forget()
+            return
+        title = str(current.get("title") or "未命名").strip()
+        if len(title) > 30:
+            title = title[:29] + "…"
+        progress = max(0.0, min(1.0, float(current.get("progress") or 0.0)))
+        downloaded = int(current.get("downloaded") or 0)
+        total = int(current.get("total") or 0)
+        self.mini_title.set("当前下载：%s" % title)
+        self.mini_bar.configure(value=progress * 100)
+        parts = ["%d%%" % round(progress * 100)]
+        parts.append("%s / %s" % (human_size(downloaded), human_size(total)) if total > 0 else human_size(downloaded))
+        parts.append("%s/s" % (human_size(float(current.get("speed") or 0.0)) or "0 B"))
+        self.mini_meta.set(" · ".join(parts))
+        if not self.mini.winfo_manager():
+            self.mini.pack(fill="x", before=self._mini_sep)
 
     def update_badge(self, stats) -> None:
         """侧栏“下载队列”右侧的数字角标：显示进行中与等待中的任务数。"""

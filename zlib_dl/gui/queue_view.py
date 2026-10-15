@@ -9,7 +9,7 @@ from tkinter import messagebox, ttk
 from ..logs import log
 from ..models import TaskStatus, normalize_year
 from ..netutil import human_size
-from ..services.queue_controls import FAILURE_LABELS, LIVE_STATUSES
+from ..services.queue_controls import FAILURE_LABELS, FILTER_FAILURE_KINDS, LIVE_STATUSES
 from .widgets import action_button, apply_task_row, DataTable, progress_column_width, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import deletion_rows
 
@@ -43,12 +43,12 @@ class QueueMixin:
         filters = ttk.Frame(parent)
         filters.pack(fill='x', pady=(4, 6))
         ttk.Label(filters, text='状态筛选：').pack(side='left')
-        status_values = ['全部', *[s.label for s in TaskStatus]]
+        status_values = ['全部', *[s.label for s in TaskStatus], *FILTER_FAILURE_KINDS]
         saved_status = getattr(self.ctx.settings, 'queue_status_filter', '全部')
         if saved_status not in status_values:
             saved_status = '全部'
         self.queue_status_filter = tk.StringVar(master=self.root, value=saved_status)
-        combo = ttk.Combobox(filters, textvariable=self.queue_status_filter, values=status_values, width=10, state='readonly')
+        combo = self.queue_status_combo = ttk.Combobox(filters, textvariable=self.queue_status_filter, values=status_values, width=10, state='readonly')
         combo.pack(side='left')
         combo.bind('<<ComboboxSelected>>', lambda e: self._queue_filter_changed())
         ttk.Label(filters, text='年份：').pack(side='left', padx=(10, 0))
@@ -78,6 +78,11 @@ class QueueMixin:
             tree_width=progress_column_width(self.root))
         self.queue_table.frame.pack(fill="both", expand=True)
         self.queue_table.tree.bind("<Delete>", self._queue_delete_selected)
+        # 拖拽调整等待任务的顺序（规则与“上移/下移”一致，只动未开始任务）
+        self._queue_drag = None
+        self.queue_table.tree.bind('<ButtonPress-1>', self._queue_drag_begin, add='+')
+        self.queue_table.tree.bind('<B1-Motion>', self._queue_drag_move, add='+')
+        self.queue_table.tree.bind('<ButtonRelease-1>', self._queue_drag_end, add='+')
         self.queue_table.set_empty_state("这里还没有任务。\n在搜索或最近收录页勾选书目，点击“立即下载”。",
                                          action_text="去搜索", command=lambda: self.show_page("search"), icon="search")
         from .theme import on_theme_change
@@ -407,7 +412,12 @@ class QueueMixin:
 
     def queue_accepts_task(self, task):
         label = self.queue_status_filter.get()
-        if not (label == '全部' or task.status == next((s.value for s in TaskStatus if s.label == label), '')):
+        wanted_kind = FILTER_FAILURE_KINDS.get(label)
+        if wanted_kind is not None:
+            # 失败原因筛选：只看失败任务且 error_kind 匹配（旧记录无原因归入“其它”，不匹配任何短项）
+            if task.status != TaskStatus.FAILED.value or str(task.error_kind or 'other') != wanted_kind:
+                return False
+        elif not (label == '全部' or task.status == next((s.value for s in TaskStatus if s.label == label), '')):
             return False
         state = year_filter_state(self.queue_year_filter.get())
         if state == 'none':
@@ -429,6 +439,69 @@ class QueueMixin:
     def reorder_selected_tasks(self, direction):
         self.ctx.downloads.reorder(self._selected_task_ids(), direction)
         self._reload_queue_table()
+
+    # —— 拖拽排序 ——
+
+    QUEUE_DRAG_THRESHOLD = 6   # 像素：小于它视为普通点击
+
+    def _queue_drag_begin(self, event):
+        """按下可移动任务行时记录拖动状态；“选择”列与封面列不参与拖动。"""
+        table = self.queue_table
+        self._queue_drag = None
+        if table.tree.identify_region(event.x, event.y) != 'cell':
+            return None
+        if table.tree.identify_column(event.x) in ('#0', '#1'):
+            return None
+        iid = table.tree.identify_row(event.y)
+        task_id = iid[len('task-'):] if iid.startswith('task-') else ''
+        movable = set(self.ctx.downloads.movable_ids())
+        if task_id not in movable:
+            return None
+        selected = [i for i in self._selected_task_ids() if i in movable]
+        if task_id not in selected:
+            selected = [task_id]
+        self._queue_drag = {'ids': selected, 'y': event.y, 'anchor': None, 'moved': False}
+        return None
+
+    def _queue_drag_move(self, event):
+        drag = getattr(self, '_queue_drag', None)
+        if not drag:
+            return None
+        if not drag['moved']:
+            if abs(event.y - drag['y']) < self.QUEUE_DRAG_THRESHOLD:
+                return None
+            drag['moved'] = True
+            self.queue_table.tree.configure(cursor='hand2')
+        drag['anchor'] = self._queue_drop_anchor(event.y, set(drag['ids']))
+        return None
+
+    def _queue_drop_anchor(self, y, dragged):
+        """落点之后第一个可移动任务 id（把它插到该任务之前）；没有则返回 None（移到末尾）。"""
+        table = self.queue_table
+        iid = table.tree.identify_row(y)
+        rows = list(table.tree.get_children())
+        start = rows.index(iid) if iid in rows else len(rows)
+        movable = set(self.ctx.downloads.movable_ids())
+        for row in rows[start:]:
+            task_id = row[len('task-'):] if row.startswith('task-') else ''
+            if task_id in dragged or task_id not in movable:
+                continue
+            return task_id
+        return None
+
+    def _queue_drag_end(self, event):
+        drag = getattr(self, '_queue_drag', None)
+        self._queue_drag = None
+        if not drag:
+            return None
+        self.queue_table.tree.configure(cursor='')
+        if not drag['moved']:
+            return None
+        count = self.ctx.downloads.move_tasks(drag['ids'], drag.get('anchor'))
+        self._reload_queue_table()
+        if count:
+            self.toast('已调整 %d 个任务的顺序' % count, 'success')
+        return 'break'
 
     def update_queue_summary(self):
         summary = self.ctx.downloads.progress_summary()

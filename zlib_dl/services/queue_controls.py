@@ -23,6 +23,16 @@ FAILURE_LABELS = {
     "other": "其它原因",
 }
 
+# “状态筛选”里的失败原因筛选项：短标签 → error_kind
+FILTER_FAILURE_KINDS = {
+    "网络": "network",
+    "登录": "auth",
+    "额度": "quota",
+    "域名": "domain",
+    "解析": "parse",
+    "本地": "local",
+}
+
 
 def failure_breakdown(tasks) -> List[Dict[str, Any]]:
     """把失败任务按原因归类，供队列汇总显示（评审 §4.6：失败原因分类统计）。
@@ -56,10 +66,23 @@ class DownloadControlsMixin:
                     self._pause_events[task_id].clear()
                 self.queue.update(task_id, status=TaskStatus.WAITING.value, pause_reason="", error="", retry_at=0.0)
 
+    MOVABLE_STATUSES = (TaskStatus.PLANNED.value, TaskStatus.WAITING.value, TaskStatus.PAUSED.value)
+
+    def movable_tasks(self):
+        """可调整顺序的任务：未开始、未在运行、状态为待开始/等待/暂停，按当前优先级。"""
+        with self.queue._cond:
+            return self._movable_tasks_locked()
+
+    def _movable_tasks_locked(self):
+        return sorted((t for t in self.queue.all() if not t.has_started and t.id not in self.queue._running
+                       and t.status in self.MOVABLE_STATUSES), key=lambda t: t.priority)
+
+    def movable_ids(self):
+        return [task.id for task in self.movable_tasks()]
+
     def reorder(self, task_ids, direction):
         with self.queue._cond:
-            movable = sorted((t for t in self.queue.all() if not t.has_started and t.id not in self.queue._running
-                and t.status in (TaskStatus.PLANNED.value, TaskStatus.WAITING.value, TaskStatus.PAUSED.value)), key=lambda t: t.priority)
+            movable = self._movable_tasks_locked()
             wanted = set(task_ids)
             if direction == "top":
                 movable = [t for t in movable if t.id in wanted] + [t for t in movable if t.id not in wanted]
@@ -75,6 +98,24 @@ class DownloadControlsMixin:
                 raise ValueError("无效的队列调整方向")
             for index, task in enumerate(movable, 1):
                 self.queue.update(task.id, priority=index)
+
+    def move_tasks(self, task_ids, anchor_id=None) -> int:
+        """拖拽排序：把选中任务整体插到 anchor 任务之前（anchor 为空、不可用或在选中集内时放到可移动区末尾），
+        选中项保持它们在队列中的相对顺序；只动未开始的任务，规则与“上移/下移”一致。返回移动的任务数。"""
+        wanted = [i for i in dict.fromkeys(task_ids)]
+        with self.queue._cond:
+            movable = self._movable_tasks_locked()
+            wanted_set = set(wanted)
+            chosen = [task for task in movable if task.id in wanted_set]
+            if not chosen:
+                return 0
+            rest = [task for task in movable if task.id not in wanted_set]
+            index = len(rest)
+            if anchor_id and anchor_id not in wanted_set:
+                index = next((i for i, task in enumerate(rest) if task.id == anchor_id), len(rest))
+            for position, task in enumerate(rest[:index] + chosen + rest[index:], 1):
+                self.queue.update(task.id, priority=position)
+            return len(chosen)
 
     JUMPABLE = (TaskStatus.PLANNED.value, TaskStatus.WAITING.value, TaskStatus.PAUSED.value, *CONDITION_STATUSES)
 

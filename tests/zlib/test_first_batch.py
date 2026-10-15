@@ -270,6 +270,7 @@ class FirstBatchGuiTest(unittest.TestCase):
     setUp = gui.GuiSmokeTest.setUp
     tearDown = gui.GuiSmokeTest.tearDown
     _pump = gui.GuiSmokeTest._pump
+    _wait_until = gui.GuiSmokeTest._wait_until
     prepare_mocks = buttons.ButtonAuditTest.prepare_mocks
 
     def test_search_newest_success_and_error_own_the_interface(self):
@@ -341,15 +342,16 @@ class FirstBatchGuiTest(unittest.TestCase):
         self.ctx.db.record_download(book_id=book.id, book_hash=book.hash, extension="epub", title=book.title,
                                     author=book.author, filesize=len(EPUB_BYTES), file_path=os.path.join(self._tmp.name, "missing.epub"))
         self.app._show_search_results(SearchPage(books=[book]))
-        self._pump(.3)
         tree = self.app.search_table.tree
-        self.assertIn("文件缺失", tree.set("s-50-aa", "status"))
+        self.assertTrue(self._wait_until(lambda: "文件缺失" in tree.set("s-50-aa", "status"), timeout=10),
+                        "后台缺失标记未刷新：%r" % tree.set("s-50-aa", "status"))
         self.assertNotIn("downloaded", tree.item("s-50-aa", "tags"))
         relocated = Path(self._tmp.name) / "relocated.epub"
         relocated.write_bytes(EPUB_BYTES)
         with mock.patch("tkinter.filedialog.askopenfilename", return_value=str(relocated)):
             self.app._relink_downloaded_book(book)
-            self._pump(.4)
+            self.assertTrue(self._wait_until(lambda: tree.set("s-50-aa", "status") == "✓ 已下载", timeout=10),
+                            "重新定位后未刷新：%r" % tree.set("s-50-aa", "status"))
         self.assertEqual(tree.set("s-50-aa", "status"), "✓ 已下载")
         self.assertEqual(self.ctx.db.history()[0].file_path, str(relocated))
         relocated.unlink()
@@ -357,7 +359,8 @@ class FirstBatchGuiTest(unittest.TestCase):
             self.assertEqual(self.app.add_books_to_queue([book]), 1)
             self.assertEqual(self.app.add_books_to_queue([book]), 0)
             ask.assert_not_called()
-        self._pump(.3)
+        self.assertTrue(self._wait_until(lambda: tree.set("s-50-aa", "status") == "已在队列", timeout=10),
+                        "入队后未刷新：%r" % tree.set("s-50-aa", "status"))
         self.assertEqual(tree.set("s-50-aa", "status"), "已在队列")
         self.assertEqual(len(self.ctx.downloads.queue.all()), 1)
         self.errors.assert_not_called()

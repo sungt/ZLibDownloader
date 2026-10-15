@@ -175,11 +175,15 @@ class AccountsMixin:
         if not ids:
             self.toast("请先选择账户", 'warning')
             return
-        account = self.ctx.accounts.get(ids[0])
-        if account is None:
+        self.relogin_account(ids[0])
+
+    def relogin_account(self, account_id: str) -> None:
+        """对指定账户打开重新登录对话框（账户管理页与队列失败任务右键共用）。"""
+        if not account_id or self.ctx.accounts.get(account_id) is None:
+            self.toast("该账户不存在或已被删除", 'warning')
             return
         from .login_dialog import show_login_dialog
-        show_login_dialog(self, account_id=ids[0])
+        show_login_dialog(self, account_id=account_id)
 
     def refresh_accounts(self, *, selected_only: bool) -> None:
         ids = self._selected_account_ids() if selected_only else \

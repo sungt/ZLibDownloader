@@ -3,6 +3,7 @@
 书库跳页、设置搜索、托盘暂停/继续全部。"""
 from __future__ import annotations
 
+import time
 import unittest
 from unittest import mock
 
@@ -115,7 +116,7 @@ class LowCostWinsGuiTest(unittest.TestCase):
         rows = tree.get_children()
         tree.selection_set(rows)
         tree.focus(rows[0])
-        tree.focus_set()
+        tree.focus_force()
         tree.event_generate("<Control-c>")
         self._pump(.05)
         lines = self.root.clipboard_get().splitlines()
@@ -152,20 +153,27 @@ class LowCostWinsGuiTest(unittest.TestCase):
         app = self.app
         self.assertTrue(app.settings_search_entry.winfo_exists())
 
-        def search(query):
-            app.settings_search_entry.focus_set()   # 定位后焦点移到控件，下一次搜索前需重新聚焦
-            app.settings_search_var.set(query)
-            app.settings_search_entry.event_generate("<Return>")
-            self._pump(.05)
-            return app.settings_search_hint.get()
+        def search(query, expected):
+            # 键盘事件按焦点派发；窗口不一定拿到系统焦点，用 focus_force 强制并把重发当作双保险
+            deadline = time.monotonic() + 5
+            hint = ''
+            while time.monotonic() < deadline:
+                app.settings_search_entry.focus_force()
+                app.settings_search_var.set(query)
+                app.settings_search_entry.event_generate("<Return>")
+                self._pump(.05)
+                hint = app.settings_search_hint.get()
+                if expected in hint:
+                    return hint
+            return hint
 
-        self.assertIn("已定位", search("代理"))
+        self.assertIn("已定位", search("代理", "已定位"))
         self.assertEqual(app.settings_notebook.tab(app.settings_notebook.select(), "text"), "网络")
-        self.assertIn("已定位", search("浅色"))
+        self.assertIn("已定位", search("浅色", "已定位"))
         self.assertEqual(app.settings_notebook.tab(app.settings_notebook.select(), "text"), "界面", "当前值命中时也要能定位")
-        self.assertIn("已切换到", search("数据"))
+        self.assertIn("已切换到", search("数据", "已切换到"))
         self.assertEqual(app.settings_notebook.tab(app.settings_notebook.select(), "text"), "数据")
-        self.assertIn("没有找到", search("不存在设置项 xyz"))
+        self.assertIn("没有找到", search("不存在设置项 xyz", "没有找到"))
 
 
 if __name__ == "__main__":

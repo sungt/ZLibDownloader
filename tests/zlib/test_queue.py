@@ -227,6 +227,46 @@ class ManagerTestCase(unittest.TestCase):
         return self.manager.queue.get(task_id)
 
 
+class QueueDragReorderTest(ManagerTestCase):
+    """拖拽排序 move_tasks：只动未开始任务，保持选中相对顺序，落点与“上移/下移”同规则。"""
+
+    def seed(self, statuses):
+        for i, status in enumerate(statuses, 1):
+            self.manager.queue.add(DownloadTask(id="t%d" % i, title="书%d" % i, status=status))
+
+    def order(self):
+        return [task.id for task in self.manager.movable_tasks()]
+
+    def test_drag_moves_selection_before_anchor_and_keeps_relative_order(self):
+        self.seed([TaskStatus.WAITING.value] * 4)
+        self.assertEqual(self.manager.move_tasks(["t3", "t4"], anchor_id="t2"), 2)
+        self.assertEqual(self.order(), ["t1", "t3", "t4", "t2"])
+        # 优先级重新编号，但只落在可移动任务上
+        self.assertEqual([self.manager.queue.get(i).priority for i in self.order()], [1, 2, 3, 4])
+
+    def test_drag_to_end_when_anchor_missing_or_dragged(self):
+        self.seed([TaskStatus.WAITING.value] * 3)
+        self.assertEqual(self.manager.move_tasks(["t1"]), 1)
+        self.assertEqual(self.order(), ["t2", "t3", "t1"])
+        self.assertEqual(self.manager.move_tasks(["t3", "t1"], anchor_id="t3"), 2, "落点在选中集内时移到末尾")
+        self.assertEqual(self.order(), ["t2", "t3", "t1"])
+
+    def test_drag_ignores_started_running_and_finished_tasks(self):
+        self.manager.queue.add(DownloadTask(id="done", status=TaskStatus.COMPLETED.value))
+        self.manager.queue.add(DownloadTask(id="started", status=TaskStatus.WAITING.value, has_started=True))
+        self.manager.queue.add(DownloadTask(id="run", status=TaskStatus.WAITING.value))
+        self.manager.queue._running.add("run")
+        self.manager.queue.add(DownloadTask(id="wait", status=TaskStatus.WAITING.value))
+        self.assertEqual(self.manager.movable_ids(), ["wait"])
+        self.assertEqual(self.manager.move_tasks(["done", "started", "run"], anchor_id=None), 0)
+        self.assertEqual(self.manager.queue.get("started").priority, 2, "不可移动任务的优先级不受影响")
+
+    def test_paused_tasks_are_movable_like_up_down_buttons(self):
+        self.seed([TaskStatus.PAUSED.value, TaskStatus.WAITING.value, TaskStatus.PLANNED.value])
+        self.assertEqual(self.manager.move_tasks(["t3"], anchor_id="t1"), 1)
+        self.assertEqual(self.order(), ["t3", "t1", "t2"])
+
+
 class DownloadFlowTest(ManagerTestCase):
     def test_completion_event_is_sent_after_library_record_is_written(self):
         seen = []

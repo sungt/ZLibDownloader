@@ -277,6 +277,13 @@ class BookActionsMixin:
                 ('重试所指失败任务', lambda: self.ctx.downloads.retry_failed(ids)),
                 ('置顶未开始任务', lambda: self.ctx.downloads.reorder(ids, 'top'))]:
                 menu.add_command(label=label, command=callback)
+            clicked_task = self.ctx.downloads.queue.get(iid[len('task-'):]) if iid.startswith('task-') else None
+            account_id = getattr(clicked_task, 'account_id', '') or ''
+            account = self.ctx.accounts.get(account_id) if account_id else None
+            if failed:
+                command('重新登录所选任务账户…', 'user', lambda: self.relogin_account(account_id),
+                        state='normal' if account is not None else 'disabled')
+                command('检测域名', 'globe', lambda: self.check_domains_dialog())
             command('查看错误详情…', 'search', lambda: self.show_task_error_details(ids),
                     state='normal' if failed else 'disabled')
             command('复制错误信息', 'copy', lambda: self.copy_failed_task_errors(ids),
