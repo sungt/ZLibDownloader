@@ -77,7 +77,8 @@ class HistoryMixin:
         ], height=18, on_double_click=self._history_double_click)
         self.history_table.frame.pack(fill="both", expand=True)
         self.history_table.tree.bind("<Delete>", self._history_delete_shortcut)
-        self.history_table.set_empty_state("没有符合条件的下载记录。\n每次下载完成都会记在这里。")
+        self.history_table.set_empty_state("没有符合条件的下载记录。\n每次下载完成都会记在这里。",
+                                           action_text="去搜索", command=lambda: self.show_page("search"), icon="search")
         self.history_status_var = tk.StringVar(master=self.root, value="")
         # 点表头按列排序（服务端排序 + 按页保存）；不参与排序的列保持默认的“最新在前”
         self.history_table.enable_sort(self._sort_history_column,

@@ -31,6 +31,7 @@ class AboutMixin:
         for label, filename in [('使用说明', '使用说明.txt'), ('更新记录', '更新记录.txt')]:
             action_button(controls, text=label, icon='book', command=lambda name=filename: self.open_help(name)).pack(side='left', padx=4)
         action_button(controls, text='检查本地新版包', icon='refresh', command=self.check_local_release).pack(side='left', padx=4)
+        action_button(controls, text='本次更新亮点', icon='check', command=self.show_release_highlights).pack(side='left', padx=4)
         action_button(controls, text='备份数据', icon='save', command=self.backup_data).pack(side='left', padx=4)
         ttk.Label(parent, text='数据目录：' + self.ctx.paths.root, wraplength=740).pack(anchor='w', pady=12)
         action_button(parent, text='打开数据目录', command=lambda: self.open_directory(self.ctx.paths.root)).pack(anchor='w')

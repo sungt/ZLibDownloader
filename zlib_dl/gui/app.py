@@ -86,6 +86,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.tray.start()
         self._tray_tip_shown = False
         self._tray_zoomed = False
+        self._balloon_action = None   # 点击当前托盘气泡时执行的回调（如打开刚下载的文件）
         self._tray_menu: Optional[tk.Menu] = None
         self.root.bind("<Unmap>", self._on_window_unmap, add="+")
         self.taskbar = TaskbarProgress(self.root)
@@ -119,6 +120,13 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         # 数据库损坏被自动重建时，起步后明确告知原文件位置，并引导从备份恢复
         if getattr(self.ctx.db, "recovered_corruption", ""):
             self._after_startup.append(self.root.after(600, self._notify_db_recovery))
+        # 全新数据目录：首次启动向导；升级后第一次启动：本次更新亮点（各只自动出现一次）
+        if getattr(self.ctx, "first_run", False):
+            self._after_startup.append(self.root.after(900, self.show_first_run_wizard))
+        if (getattr(self.ctx, "settings_loaded_from_disk", False)
+                and not getattr(self.ctx, "first_run", False)
+                and self.ctx.settings.seen_version != APP_VERSION):
+            self._after_startup.append(self.root.after(1100, self.show_release_highlights))
 
     # —— 窗口 ——
 
@@ -195,7 +203,18 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._after_tray = self.root.after(150, self._poll_tray)
 
     def _handle_tray_event(self, event: str) -> None:
-        if event in ("show", "balloon_click"):
+        if event == "balloon_click":
+            action = self._balloon_action
+            self._balloon_action = None
+            if action is not None:
+                try:
+                    action()
+                except Exception as exc:  # noqa: BLE001 - 点击处理失败不能影响运行
+                    log.warning("通知点击处理失败：%s", exc)
+                    self.restore_from_tray()
+                return
+            self.restore_from_tray()
+        elif event == "show":
             self.restore_from_tray()
         elif event == "menu":
             self._show_tray_menu()
@@ -223,13 +242,13 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.pause_all_downloads()
         tray = getattr(self, "tray", None)
         if tray is not None and getattr(tray, "available", False):
-            tray.notify("已暂停全部下载", "当前任务在下一个数据块处停下，断点保留")
+            self._system_notify("已暂停全部下载", "当前任务在下一个数据块处停下，断点保留")
 
     def _tray_resume_all(self) -> None:
         self.resume_all_downloads()
         tray = getattr(self, "tray", None)
         if tray is not None and getattr(tray, "available", False):
-            tray.notify("已继续全部下载", "等待中的任务会继续排队下载")
+            self._system_notify("已继续全部下载", "等待中的任务会继续排队下载")
 
     def _on_window_unmap(self, event=None) -> None:
         """用户点任务栏最小化：收进托盘，而不是留在任务栏。"""
@@ -258,8 +277,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             return False
         if not self._tray_tip_shown:
             self._tray_tip_shown = True
-            tray.notify("%s 仍在后台运行" % APP_NAME,
-                        "窗口已收进系统托盘：单击或双击托盘图标恢复；右键可退出程序。")
+            self._system_notify("%s 仍在后台运行" % APP_NAME,
+                                "窗口已收进系统托盘：单击或双击托盘图标恢复；右键可退出程序。")
         log.info("窗口已收进系统托盘（%s）", reason or "后台")
         return True
 
@@ -891,12 +910,18 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         except OSError as exc:
             log.warning("保存列布局失败：%s", exc)
 
-    def _system_notify(self, title: str, text: str) -> None:
-        """系统通知：优先走常驻托盘图标的气泡；没有托盘时退回临时通知区气泡。"""
+    def _system_notify(self, title: str, text: str, action=None) -> None:
+        """系统通知：优先走常驻托盘图标的气泡；没有托盘时退回临时通知区气泡。
+
+        action：点击托盘气泡时执行的回调（如打开刚下载文件所在目录）；
+        没有托盘时点击无人接收，会清空挂起动作，避免下次气泡误用旧动作。
+        """
         tray = getattr(self, "tray", None)
         if tray is not None and getattr(tray, "available", False):
+            self._balloon_action = action
             tray.notify(title, text)
             return
+        self._balloon_action = None
         try:
             import ctypes
             from ctypes import wintypes
@@ -916,7 +941,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                          "%s · %s" % (task.extension.upper() or "文件", task.account_name or task.account_id or ""),
                          task_id=task.id)
         if self.ctx.settings.system_notifications:
-            self._system_notify('ZLibrary 下载完成', task.title or task.book_id)
+            self._system_notify('ZLibrary 下载完成', task.title or task.book_id,
+                                action=lambda current=task: self._open_completed_download(current))
         if not self.ctx.settings.notify_on_complete:
             return
         try:
@@ -926,6 +952,20 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self.root.after(4000, lambda: self.root.title("%s v%s" % (APP_NAME, APP_VERSION)))
         except Exception:
             pass
+
+    def _open_completed_download(self, task: DownloadTask) -> None:
+        """点击“下载完成”气泡：优先在资源管理器中选中文件，其次打开下载目录。"""
+        path = str(getattr(task, "file_path", "") or "")
+        if path and os.path.exists(path):
+            self.reveal_file(path)
+            return
+        directory = (self._normalize_path(self.ctx.settings.download_dir)
+                     or self._normalize_path(config.default_download_dir()))
+        if directory:
+            self.open_directory(directory)
+            return
+        self.restore_from_tray()
+        self.toast("下载完成：%s（找不到文件与下载目录）" % (task.title or task.book_id), "warning")
 
     def _record_failure_notice(self, task: DownloadTask) -> None:
         """失败只进通知中心，不弹窗打断；重试成功的书会自动被新的完成通知覆盖视线。"""
@@ -992,9 +1032,23 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         title, text = newbook_notice(count, titles)
         tray = getattr(self, "tray", None)
         if tray is not None and getattr(tray, "available", False):
-            tray.notify(title, text)
+            self._system_notify(title, text, action=self._open_newbooks_notification)
         else:
             self.toast("%s：%s" % (title, text), "info")
+
+    def _open_newbooks_notification(self) -> None:
+        self.restore_from_tray()
+        self.show_page("newbooks")
+
+    def show_first_run_wizard(self):
+        """打开首次启动向导（仅全新数据目录的第一次启动会自动调用）。"""
+        from .first_run import show_first_run_wizard
+        return show_first_run_wizard(self)
+
+    def show_release_highlights(self):
+        """打开“本次更新亮点”；当前版本没有配置亮点时静默返回 None。"""
+        from .highlights import show_release_highlights
+        return show_release_highlights(self)
 
     # —— 下载入队（含重复检测）——
 

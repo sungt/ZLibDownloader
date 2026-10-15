@@ -424,6 +424,47 @@ class SettingsToggleTest(unittest.TestCase):
                          "非字典的脏数据回默认")
         self.assertEqual(Settings.from_dict({}).page_sizes, dict(config.PAGE_SIZE_DEFAULTS))
 
+    def test_first_run_and_seen_version_normalization(self):
+        """首启向导与更新亮点的记忆字段：默认值安全，脏数据类型不会抛错。"""
+        self.assertFalse(Settings().first_run_done)
+        self.assertEqual(Settings().seen_version, "")
+        self.assertIn("first_run_done", Settings().to_dict())
+        self.assertIn("seen_version", Settings().to_dict())
+        settings = Settings.from_dict({"first_run_done": 1, "seen_version": 17})
+        self.assertTrue(settings.first_run_done)
+        self.assertEqual(settings.seen_version, "17")
+        self.assertFalse(Settings.from_dict({"first_run_done": 0}).first_run_done)
+        self.assertEqual(Settings.from_dict({}).seen_version, "")
+
+
+class FirstRunDetectionTest(unittest.TestCase):
+    """首次启动标志：只有真实启动（没注入 settings）且数据目录里没有 settings.json 才成立。"""
+
+    def test_first_run_flag_only_when_settings_file_missing(self):
+        from zlib_dl.context import AppContext
+        from zlib_dl.storage import AppPaths
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = AppPaths(root=tmp).ensure()
+            ctx = AppContext(paths=paths, enable_logging=False)
+            try:
+                self.assertTrue(ctx.first_run, "全新数据目录的第一次启动")
+                self.assertTrue(ctx.settings_loaded_from_disk)
+                ctx.config_manager.save(ctx.settings)
+            finally:
+                ctx.close()
+            ctx = AppContext(paths=paths, enable_logging=False)
+            try:
+                self.assertFalse(ctx.first_run, "已有 settings.json 后不再视为首次启动")
+                self.assertTrue(ctx.settings_loaded_from_disk)
+            finally:
+                ctx.close()
+            ctx = AppContext(paths=paths, settings=Settings(), enable_logging=False)
+            try:
+                self.assertFalse(ctx.first_run, "注入设置（测试/恢复）不触发启动弹窗")
+                self.assertFalse(ctx.settings_loaded_from_disk)
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -88,6 +88,7 @@ def build_commands(host) -> List[Command]:
         ("保存本次搜索", host.save_search_preset, "搜索 预设 保存"),
         ("常用搜索 / 作者", host.show_search_presets, "搜索 预设 作者"),
         ("打开数据目录", lambda: host.open_directory(host.ctx.paths.root), "数据 目录 文件夹"),
+        ("查看本次更新亮点", host.show_release_highlights, "更新 亮点 版本 whatsnew"),
         ("导出书库清单", lambda: host.show_page("library"), "导出 书库"),
         ("切换深浅色", host.toggle_theme, "主题 深色 浅色"),
         ("退出程序", host.quit_explicitly, "退出 关闭 quit"),

@@ -50,7 +50,10 @@ class AppContext:
         if enable_logging:
             setup_file_logging(self.paths.log_path)
         self.config_manager = ConfigManager(self.paths)
-        self.settings = settings or self.config_manager.load()
+        # 只有真实启动（未注入 settings）才允许出现“首次向导 / 更新亮点”：测试与数据恢复不会触发
+        self.settings_loaded_from_disk = settings is None
+        self.first_run = bool(settings is None and not os.path.isfile(self.paths.settings_path))
+        self.settings = self.config_manager.load() if settings is None else settings
         self.config_manager._settings = self.settings
         self.network = NetworkState()
         # 通知中心：下载完成/失败/额度/收录的集中时间线（内存环形缓冲，不落盘）

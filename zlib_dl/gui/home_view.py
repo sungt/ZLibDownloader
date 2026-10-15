@@ -394,7 +394,8 @@ class HomeMixin:
                        human_size(entry.filesize), entry.account_name or entry.account_id, entry.file_path),
                       iid=iid, tags=(("odd",) if index % 2 else ()))
         if not entries:
-            table.set_empty_state("今天还没有完成任何下载。\n完成的书会记录在这里。")
+            table.set_empty_state("今天还没有完成任何下载。\n完成的书会记录在这里。",
+                                  action_text="查看下载历史", command=lambda: self.show_page("history"), icon="download")
 
         def selected_entry():
             row = (table.selected() or [""])[0]

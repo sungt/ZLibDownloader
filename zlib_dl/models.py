@@ -525,6 +525,9 @@ class Settings:
     queue_year_filter: str = "全部"     # 下载队列年份筛选
     # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
     page_sizes: Dict[str, int] = field(default_factory=lambda: dict(config.PAGE_SIZE_DEFAULTS))
+    # 首次启动向导与“本次更新亮点”：只在全新数据目录 / 版本升级后的第一次启动自动出现
+    first_run_done: bool = False
+    seen_version: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -579,6 +582,8 @@ class Settings:
                 value = config.PAGE_SIZE_DEFAULTS[page]
             clean_sizes[page] = value if value in choices else config.PAGE_SIZE_DEFAULTS[page]
         data["page_sizes"] = clean_sizes
+        data["first_run_done"] = bool(data.get("first_run_done", False))
+        data["seen_version"] = str(data.get("seen_version") or "")
         data.setdefault("download_dir", defaults.download_dir)
         for key, low, high in (("font_size", 9, 16), ("cover_cache_mb", 20, 500), ("cover_cache_days", 1, 365)):
             try:

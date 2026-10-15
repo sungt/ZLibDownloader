@@ -118,7 +118,8 @@ class SearchMixin:
 
         self.search_table = DataTable(parent, columns=[('checked', '选择', 44), *BOOK_COLUMNS], height=17, on_double_click=self._search_double_click)
         self.search_table.frame.pack(fill="both", expand=True)
-        self.search_table.set_empty_state("输入书名、作者或 ISBN，按回车开始搜索。\nCtrl+F 可随时回到搜索框。")
+        self.search_table.set_empty_state("输入书名、作者或 ISBN，按回车开始搜索。\nCtrl+F 可随时回到搜索框。",
+                                          action_text="输入关键词", command=lambda: self.search_entry.focus_set(), icon="search")
         self._search_page = 1
         self._search_request_id = 0
         self._search_pending_id = None

@@ -87,7 +87,9 @@ def show_downloaded_files(host, book, records: Optional[List[Dict[str, Any]]] = 
             path,
         ), iid=iid, tags=(("downloaded",) if exists else ("download_missing",)))
     if not records:
-        table.set_empty_state("没有找到这本书的已下载文件。\n在列表里重新下载或修复书库路径后，这里会显示明细。")
+        table.set_empty_state("没有找到这本书的已下载文件。\n在列表里重新下载或修复书库路径后，这里会显示明细。",
+                              action_text="打开下载目录", icon="folder",
+                              command=lambda: host.open_directory(host.ctx.settings.download_dir))
 
     def selected_record() -> Optional[Dict[str, Any]]:
         selection = table.selected()

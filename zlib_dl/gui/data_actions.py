@@ -97,7 +97,8 @@ class DataActionsMixin:
                                    ('author', '作者', 120), ('year', '年份', 56), ('extension', '格式', 70), ('size', '大小', 80),
                                    ('note', '说明', 200)],
                           height=10, show_tree=False)
-        table.set_empty_state('粘贴 ISBN 后点击“开始查找”。')
+        table.set_empty_state('粘贴 ISBN 后点击“开始查找”。', action_text='粘贴并聚焦输入框',
+                              command=lambda: text.focus_set(), icon='file')
         checks = CheckSelection(table)
         mapping = {}
         self.bind_book_table_actions(table, lambda: mapping, source='manual')

@@ -45,7 +45,8 @@ class NoticesMixin:
         self.notices_table.configure_layout(["time", "kind", "title", "detail", "state"],
                                             saved=self.ctx.settings.table_layouts.get("notices"),
                                             on_change=lambda layout: self._save_table_layout("notices", layout))
-        self.notices_table.set_empty_state("还没有通知。\n下载完成、失败、额度不足与发现新书都会记录在这里。")
+        self.notices_table.set_empty_state("还没有通知。\n下载完成、失败、额度不足与发现新书都会记录在这里。",
+                                           action_text="去搜索", command=lambda: self.show_page("search"), icon="search")
         self._notice_records = {}
 
     def _on_show_notices(self) -> None:
