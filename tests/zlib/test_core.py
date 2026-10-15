@@ -273,5 +273,24 @@ class StorageConcurrencyTest(unittest.TestCase):
             self.assertIn("remix_userid", record.cookies)
 
 
+class ShortcutDataTest(unittest.TestCase):
+    """快捷键帮助数据：全局键必须收录，且同一按键不重复说明。"""
+
+    def test_groups_cover_global_shortcuts_and_have_unique_keys(self):
+        try:
+            from zlib_dl.gui.shortcuts import SHORTCUT_GROUPS
+        except ImportError:
+            self.skipTest("环境没有 tkinter")
+
+        keys = [key for _, rows in SHORTCUT_GROUPS for key, _ in rows]
+        self.assertEqual(len(keys), len(set(keys)), "同一按键只在一处说明")
+        joined = " ".join(keys)
+        for expected in ("Ctrl+K", "Ctrl+F", "F1 或 ?", "Ctrl+1…9 / Alt+1…9", "Ctrl+, / Alt+,",
+                         "Ctrl+C", "Shift+F10"):
+            self.assertIn(expected, joined)
+        self.assertTrue(all(action.strip() for _, rows in SHORTCUT_GROUPS for _, action in rows),
+                        "每条快捷键都要有说明文字")
+
+
 if __name__ == "__main__":
     unittest.main()

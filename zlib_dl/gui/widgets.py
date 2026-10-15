@@ -206,7 +206,7 @@ def _configure_styles(root, style, size, compact):
     for name in ("TCheckbutton", "TRadiobutton"):
         style.configure(name, background=P["bg"], foreground=P["text"], indicatorbackground=P["surface"],
                         indicatorforeground=P["accent"], indicatormargin=(0, 0, 6, 0), padding=(2, 3),
-                        focusthickness=0)
+                        focuscolor=P["accent"], focusthickness=1)
         style.map(name, background=[("active", P["bg"])], foreground=[("disabled", P["faint"])],
                   indicatorbackground=[("selected", P["accent"]), ("pressed", P["accent_soft"])])
 
@@ -214,7 +214,7 @@ def _configure_styles(root, style, size, compact):
     style.configure("TNotebook", background=P["bg"], bordercolor=P["border"], lightcolor=P["bg"],
                     darkcolor=P["bg"], tabmargins=(0, 0, 0, 0), padding=0)
     style.configure("TNotebook.Tab", background=P["bg"], foreground=P["muted"], padding=(16, 8),
-                    bordercolor=P["bg"], lightcolor=P["bg"], darkcolor=P["bg"], font=base, focuscolor=P["bg"])
+                    bordercolor=P["bg"], lightcolor=P["bg"], darkcolor=P["bg"], font=base, focuscolor=P["accent"])
     style.map("TNotebook.Tab",
               background=[("selected", P["surface"]), ("active", P["subtle"])],
               foreground=[("selected", P["accent"]), ("active", P["ink"])],
@@ -299,7 +299,7 @@ def _configure_styles(root, style, size, compact):
         nav = role.startswith("nav")
         style.configure(name, background=bg, foreground=fg, bordercolor=border, lightcolor=bg,
                         darkcolor=bg, relief="flat" if nav else "solid", borderwidth=1, padding=(12, 6), width=0,
-                        focuscolor=P["accent_border"] if not nav else bg, focusthickness=0 if nav else 1,
+                        focuscolor=P["sidebar_brand"] if nav else P["accent"], focusthickness=1,
                         font=(FONT, size, "bold" if role in ("primary", "nav_active") else "normal"))
         style.map(name,
                   background=[("disabled", P["subtle"] if not nav else bg), ("pressed", pressed), ("active", hover)],
@@ -308,7 +308,7 @@ def _configure_styles(root, style, size, compact):
                   foreground=[("disabled", P["faint"]), ("active", P["on_accent"] if role == "primary" else
                                                          P["sidebar_brand"] if nav else fg)],
                   bordercolor=[("disabled", P["border"] if not nav else bg),
-                               ("focus", P["accent"] if not nav else border),
+                               ("focus", P["sidebar_brand"] if nav else P["accent"]),
                                ("active", P["border_strong"] if role == "secondary" else border)])
     for name in ("Nav.TButton", "NavActive.TButton"):
         style.configure(name, anchor="w", padding=(14, 6 if compact else 9))

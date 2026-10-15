@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .theme import PALETTE as P
+from .widgets import button_icon
 from ..netutil import human_size
 
 
@@ -37,17 +38,25 @@ class StatusBar:
         self.dot._zlib_keep_colors = True   # 主题刷新时不按普通 Canvas 改底色，由 paint_dot 负责
         self.dot.pack(side="left", padx=(0, 6))
         self.short = {key: tk.StringVar(master=root, value="-") for key in ("network", "account", "queue", "speed", "domain")}
+        self.network_icon = ttk.Label(line, style="Status.TLabel")
+        self.network_icon.pack(side="left", padx=(0, 4))
         ttk.Label(line, textvariable=self.short["network"], style="Status.TLabel").pack(side="left")
         ttk.Label(line, text="｜", style="StatusSep.TLabel").pack(side="left", padx=8)
+        self.account_icon = ttk.Label(line, style="Status.TLabel")
+        self.account_icon.pack(side="left", padx=(0, 4))
         self.account_label = ttk.Label(line, textvariable=self.short["account"], style="StatusStrong.TLabel")
         self.account_label.pack(side="left")
         ttk.Label(line, text="｜", style="StatusSep.TLabel").pack(side="left", padx=8)
+        self.queue_icon = ttk.Label(line, style="Status.TLabel")
+        self.queue_icon.pack(side="left", padx=(0, 4))
         self.queue_label = ttk.Label(line, textvariable=self.short["queue"], style="Status.TLabel")
         self.queue_label.pack(side="left")
         ttk.Label(line, textvariable=self.short["domain"], style="Status.TLabel").pack(side="right")
         ttk.Label(line, text="｜", style="StatusSep.TLabel").pack(side="right", padx=8)
         self.speed_label = ttk.Label(line, textvariable=self.short["speed"], style="Status.TLabel")
         self.speed_label.pack(side="right")
+        self.speed_icon = ttk.Label(line, style="Status.TLabel")
+        self.speed_icon.pack(side="right", padx=(0, 4))
         # 状态栏导航：点账户区去账户管理，点队列区/速度区去下载队列
         for widget, page in ((self.account_label, "accounts"), (self.queue_label, "queue"),
                              (self.speed_label, "queue")):
@@ -73,11 +82,27 @@ class StatusBar:
         self.badge_target = None
         self._last_ok = None
         self.paint_dot(None)
+        self._refresh_icons()
         from .theme import on_theme_change
         on_theme_change(self._recolor)
 
+    # 每个状态区前面补一个小图标：颜色之外再有形状，颜色不是唯一信息
+    ICON_NAMES = {"network": "globe", "account": "user", "queue": "queue", "speed": "download"}
+
+    def _refresh_icons(self) -> None:
+        for key, widget in (("network", self.network_icon), ("account", self.account_icon),
+                            ("queue", self.queue_icon), ("speed", self.speed_icon)):
+            color = P["muted"]
+            if key == "network" and self._last_ok is not None:
+                color = P["success"] if self._last_ok else P["danger"]
+            photo = button_icon(self.frame, self.ICON_NAMES[key], color)
+            if photo is not None:
+                widget.configure(image=photo)
+                widget.image = photo   # 保持引用，防止图片被回收
+
     def _recolor(self) -> None:
         self.paint_dot(self._last_ok)
+        self._refresh_icons()
 
     def attach_badge(self, nav_parent, target_button) -> None:
         self.badge = ttk.Label(nav_parent, style="NavBadge.TLabel")

@@ -106,8 +106,8 @@ class SearchMixin:
         self.search_clear_button = action_button(self.search_selected_actions, text="取消选择", command=self.clear_search_selection)
         self.search_clear_button.pack(side="left", padx=4)
         self.search_format_tools = ttk.Frame(bar, style="BarInner.TFrame")
-        action_button(self.search_format_tools, text="全选 PDF", icon="file", command=lambda: self.select_search_format("pdf")).pack(side="left", padx=(0, 4))
-        action_button(self.search_format_tools, text="全选 EPUB", icon="book", command=lambda: self.select_search_format("epub")).pack(side="left", padx=4)
+        action_button(self.search_format_tools, text="全选 PDF", icon="file", underline=3, command=lambda: self.select_search_format("pdf")).pack(side="left", padx=(0, 4))
+        action_button(self.search_format_tools, text="全选 EPUB", icon="book", underline=3, command=lambda: self.select_search_format("epub")).pack(side="left", padx=4)
         self.search_idle_hint = ttk.Label(bar, text="勾选后可下载 · 空格勾选当前行", style="BarHint.TLabel")
         self._book_basket = {}
         self.basket_count_var = tk.StringVar(master=self.root, value='跨页清单 0 本')

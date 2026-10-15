@@ -451,7 +451,7 @@ class DoubanRatingGuiTest(unittest.TestCase):
             return DoubanRating(value="7.7", status="found", subject_id="2")
 
         loader = self.app.douban_loader
-        loader.error_retry = 0.4
+        loader.error_retry = 1.5   # 占位符窗口要足够宽：show_search 自带的 pump 在慢机器上可能超过 0.4 秒
         with mock.patch.object(self.ctx.douban, "lookup", side_effect=fake):
             self.show_search([book])
             self.assertTrue(self.wait(lambda: self.app.search_table.tree.set("s-9-z", "douban_rating") == LOADING_TEXT),

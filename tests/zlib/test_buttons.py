@@ -154,8 +154,14 @@ class ButtonAuditTest(unittest.TestCase):
                 if ancestor is not None:
                     region = ancestor.bbox("all")
                     logical_y = button.winfo_rooty() - ancestor.winfo_rooty() + ancestor.canvasy(0)
-                    ancestor.yview_moveto(max(0, (logical_y - 10) / max(1, region[3])))
-                    self._pump(.04)
+
+                    def reveal(ancestor=ancestor, region=region, logical_y=logical_y, button=button):
+                        ancestor.yview_moveto(max(0, (logical_y - 10) / max(1, region[3])))
+                        self._pump(.03)
+                        return button.winfo_ismapped()
+
+                    # 机器忙时滚动和几何更新会晚一拍，重滚到可见为止（断言不放宽）
+                    self._wait_until(reveal, timeout=3.0)
                 self.assertTrue(button.winfo_ismapped(), label)
                 self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), right, label)
                 self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom, label)

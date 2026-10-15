@@ -213,7 +213,7 @@ def build_settings(host, parent):
     switch(frame, 7, '双行高度（留出长书名与版本信息空间）', 'double_line_rows', settings.double_line_rows)
     switch(frame, 8, '按 Del 删除书库文件前先确认（关闭后与旧版一致，直接移入回收站）',
            'confirm_delete_files', settings.confirm_delete_files)
-    ttk.Label(frame, text='键盘：Ctrl+K 命令面板 · Ctrl+F 搜索 · 空格勾选 · Shift 范围 · Ctrl+A 全选本页 · Esc 取消选择 · Shift+F10 菜单 · Ctrl+Enter 下载', wraplength=650).grid(row=9, column=0, columnspan=2, sticky='w', pady=8)
+    ttk.Label(frame, text='键盘：F1 / ? 快捷键帮助 · Ctrl+K 命令面板 · Ctrl+F 搜索 · Ctrl+1…9 / Alt+1…9 切换页面 · Ctrl+, 设置 · 空格勾选 · Shift 范围 · Ctrl+A 全选本页 · Ctrl+C 复制 · Esc 取消选择 · Shift+F10 菜单 · Ctrl+Enter 下载', wraplength=650).grid(row=9, column=0, columnspan=2, sticky='w', pady=8)
     frame=frames['数据']
     switch(frame, 0, '启用搜索缓存', 'cache', settings.cache_enabled)
     field(frame, 1, '搜索缓存秒数（0–86400）', 'cache_ttl', settings.search_cache_ttl)
