@@ -12,6 +12,7 @@ from typing import Dict, List
 from .. import config
 from ..logs import log
 from ..models import Book, SearchPage
+from .pager import PagerBar
 from .widgets import action_button, BOOK_COLUMNS, DataTable, book_iid, book_row
 
 _LANGUAGE_LABEL_TO_CODE = {"简繁中文": config.LANGUAGE_ALL,
@@ -123,22 +124,17 @@ class NewBooksMixin:
         for column, label in self.NEWBOOK_HEADER_SORT.items():
             self.newbooks_table.tree.heading(column, command=lambda lbl=label: self._sort_newbooks_column(lbl))
         self.newbooks_table.frame.pack(fill="both", expand=True)
-        footer = ttk.Frame(parent)
-        footer.pack(side="bottom", before=self.newbooks_table.frame, fill="x", pady=(8, 0))
-        self.newbooks_prev = action_button(footer, text="上一页", state="disabled",
-                                          command=lambda: self.refresh_newbooks(force=False, page=max(1, self._newbooks_page - 1), source='page'))
-        self.newbooks_prev.pack(side="left")
-        self.newbooks_next = action_button(footer, text="下一页", state="disabled",
-                                          command=lambda: self.refresh_newbooks(force=False, page=self._newbooks_page + 1, source='page'))
-        self.newbooks_next.pack(side="left", padx=4)
-        self.newbooks_jump_var = tk.StringVar(master=self.root, value='1')
-        jump = ttk.Entry(footer, textvariable=self.newbooks_jump_var, width=4)
-        jump.pack(side='left', padx=3)
-        jump.bind('<Return>', lambda e: self.jump_newbook_page())
-        action_button(footer, text='跳页', icon='right', command=self.jump_newbook_page).pack(side='left')
-        action_button(filters, text='离线', icon='book', command=lambda: self.refresh_newbooks(force=False, offline=True, source='offline')).pack(side='left', padx=3)
         self.newbooks_status_var = tk.StringVar(master=self.root, value="选择语言，点击“刷新今日新书”获取书目")
-        ttk.Label(footer, textvariable=self.newbooks_status_var, style="Muted.TLabel", wraplength=470).pack(side="left", padx=12)
+        self.newbooks_pager = PagerBar(parent, on_page=self._newbooks_goto, on_jump=self._newbooks_jump_to,
+                                       on_size=self._newbooks_size_changed,
+                                       sizes=config.PAGE_SIZE_CHOICES['newbooks'], size=self.page_size('newbooks'),
+                                       status_var=self.newbooks_status_var, status_wraplength=470)
+        self.newbooks_pager.frame.pack(side="bottom", before=self.newbooks_table.frame, fill="x", pady=(8, 0))
+        action_button(filters, text='离线', icon='book',
+                      command=lambda: self.refresh_newbooks(force=False, offline=True, source='offline')).pack(side='left', padx=3)
+        # 兼容旧属性名（测试与其它模块直接引用）
+        self.newbooks_prev, self.newbooks_next = self.newbooks_pager.prev, self.newbooks_pager.next
+        self.newbooks_jump_var = self.newbooks_pager.page_var
         self._newbooks_books: Dict[str, Book] = {}
         self._newbooks_loaded = False
         self._newbooks_page = 1
@@ -279,7 +275,7 @@ class NewBooksMixin:
 
         def work():
             kwargs = dict(force=force, language_filter=language, page=page, year_from=start, year_to=end,
-                          source=source)
+                          source=source, limit=self.page_size('newbooks'))
             if languages is not None:
                 kwargs['languages'] = languages
             if offline:
@@ -336,12 +332,10 @@ class NewBooksMixin:
         else:
             self.newbooks_status_var.set("找到 %d 本，共 %s 条 / %s 页，当前第 %d 页%s" %
                                          (len(page.books), page.total_items or "?", page.total_pages or "?", page.page, hint))
-        self.newbooks_prev.configure(state="normal" if page.page > 1 else "disabled")
-        self.newbooks_next.configure(state="normal" if page.total_pages > page.page else "disabled")
+        self.newbooks_pager.set_page(page.page, page.total_pages)
         self.load_covers(cover_pairs)
         self.backfill_years_from(list(getattr(self._newbooks_raw_page, "books", []) or []))
         self._refresh_book_download_markers()
-        self.newbooks_jump_var.set(str(page.page))
 
     def _selected_newbooks(self) -> List[Book]:
         return [self._newbooks_books[iid] for iid in self.newbooks_table.selected() if iid in self._newbooks_books]
@@ -385,16 +379,25 @@ class NewBooksMixin:
             self.show_book_detail_dialog(book)
         return 'break'
 
-    def jump_newbook_page(self):
-        try:
-            page = int(self.newbooks_jump_var.get())
-            total = self._newbooks_raw_page.total_pages if self._newbooks_raw_page else 0
-            if page < 1 or total and page > total:
-                raise ValueError()
-        except ValueError:
+    def _newbooks_goto(self, page: int) -> None:
+        self.refresh_newbooks(force=False, page=max(1, int(page)), source='page')
+
+    def _newbooks_jump_to(self, page: int) -> None:
+        total = self._newbooks_raw_page.total_pages if self._newbooks_raw_page else 0
+        if page < 1 or (total and page > total):
             messagebox.showinfo('跳页', '请输入结果范围内的页码', parent=self.root)
             return
-        self.refresh_newbooks(force=False, page=page, source='page')
+        self._newbooks_goto(page)
+
+    def _newbooks_size_changed(self, size) -> None:
+        if int(size) == self.page_size('newbooks'):
+            return
+        self.set_page_size('newbooks', size)
+        if self._newbooks_loaded:
+            self.refresh_newbooks(force=False, page=1, source='filter')
+
+    def jump_newbook_page(self):
+        self.newbooks_pager.jump()
 
     def apply_newbook_preset(self, preset, *, offline=False):
         self.newbooks_year_from.set(str(preset.get('start', date.today().year - 1)))

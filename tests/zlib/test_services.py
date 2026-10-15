@@ -411,6 +411,19 @@ class SettingsToggleTest(unittest.TestCase):
         self.assertFalse(Settings.from_dict({"search_only_undownloaded": 0}).search_only_undownloaded)
         self.assertFalse(Settings.from_dict({}).search_only_undownloaded)
 
+    def test_page_sizes_default_and_normalization(self):
+        """每页条数：默认值、白名单归一化、损坏值回落，并随设置序列化。"""
+        self.assertEqual(Settings().page_sizes, dict(config.PAGE_SIZE_DEFAULTS))
+        self.assertIn("page_sizes", Settings().to_dict())
+        settings = Settings.from_dict({"page_sizes": {"search": 20, "newbooks": 999, "library": "abc"}})
+        self.assertEqual(settings.page_sizes["search"], 20)
+        self.assertEqual(settings.page_sizes["newbooks"], config.PAGE_SIZE_DEFAULTS["newbooks"])
+        self.assertEqual(settings.page_sizes["library"], config.PAGE_SIZE_DEFAULTS["library"])
+        self.assertEqual(settings.page_sizes["history"], config.PAGE_SIZE_DEFAULTS["history"])
+        self.assertEqual(Settings.from_dict({"page_sizes": [1, 2]}).page_sizes, dict(config.PAGE_SIZE_DEFAULTS),
+                         "非字典的脏数据回默认")
+        self.assertEqual(Settings.from_dict({}).page_sizes, dict(config.PAGE_SIZE_DEFAULTS))
+
 
 if __name__ == "__main__":
     unittest.main()

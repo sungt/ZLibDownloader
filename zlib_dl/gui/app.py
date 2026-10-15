@@ -68,6 +68,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self._cover_futures = self.covers.futures
         self._cover_executor = self.covers.executor
         self._task_rows: Dict[str, str] = {}
+        self._page_scroll: Dict[str, float] = {}   # 各列表离开时的滚动位置，返回时还原
         self._pages: Dict[str, ttk.Frame] = {}
         self._nav_buttons: Dict[str, ttk.Button] = {}
         self._busy_dialogs: List[tk.Toplevel] = []
@@ -419,6 +420,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                 self.save_settings(on_saved=lambda: self.show_page(key))
                 return
             self._sync_settings_controls()
+        previous = getattr(self, "current_page", "")
+        if previous and previous != key:
+            self._remember_page_scroll(previous)
         for preview in getattr(self, "_cover_previews", ()):
             preview.hide()
         for name, frame in self._pages.items():
@@ -432,6 +436,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         panel = getattr(self, "nav_panel", None)
         if panel is not None and key in self._nav_buttons:
             panel.ensure_visible(self._nav_buttons[key])   # 小窗口下把当前页滚进可视区
+        # 还原滚动位置要在 _on_show_* 之前：页面自己的刷新会先记下当前 yview 再回填
+        self._restore_page_scroll(key)
         handler = getattr(self, "_on_show_%s" % key, None)
         if handler is not None:
             try:
@@ -439,6 +445,64 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             except Exception as exc:  # noqa: BLE001
                 log.warning("页面切换处理失败（%s）：%s", key, exc)
         self._schedule_douban_ratings()
+
+    # —— 列表滚动位置与每页条数（评审 §4.9 / 表格与布局一致性）——
+
+    # 页面 -> 持有 DataTable 的属性名（列表返回时记住原处）
+    SCROLL_TABLES = {"home": "home_recent_table", "search": "search_table", "newbooks": "newbooks_table",
+                     "queue": "queue_table", "history": "history_table", "library": "library_table",
+                     "notices": "notices_table", "accounts": "accounts_table"}
+
+    def _page_scroll_table(self, page: str):
+        name = self.SCROLL_TABLES.get(page)
+        table = getattr(self, name, None) if name else None
+        return table if table is not None and hasattr(table, "tree") else None
+
+    def _remember_page_scroll(self, page: str) -> None:
+        table = self._page_scroll_table(page)
+        if table is None:
+            return
+        try:
+            self._page_scroll[page] = table.tree.yview()[0]
+        except tk.TclError:
+            pass
+
+    def _restore_page_scroll(self, page: str) -> None:
+        fraction = self._page_scroll.get(page)
+        table = self._page_scroll_table(page)
+        if fraction is None or table is None:
+            return
+        try:
+            table.tree.yview_moveto(fraction)
+        except tk.TclError:
+            pass
+
+    def page_size(self, page: str) -> int:
+        """该列表当前的“每页条数”；只在设置里保存过且值合法时生效。"""
+        choices = config.PAGE_SIZE_CHOICES.get(page, ())
+        try:
+            value = int((getattr(self.ctx.settings, "page_sizes", None) or {}).get(page))
+        except (TypeError, ValueError):
+            value = 0
+        return value if value in choices else config.PAGE_SIZE_DEFAULTS.get(page, 50)
+
+    def set_page_size(self, page: str, size) -> int:
+        """保存“每页条数”选择（写入设置并持久化），返回实际生效值。"""
+        choices = config.PAGE_SIZE_CHOICES.get(page, ())
+        try:
+            value = int(size)
+        except (TypeError, ValueError):
+            value = config.PAGE_SIZE_DEFAULTS.get(page, 50)
+        if value not in choices:
+            value = config.PAGE_SIZE_DEFAULTS.get(page, 50)
+        sizes = dict(getattr(self.ctx.settings, "page_sizes", None) or {})
+        sizes[page] = value
+        self.ctx.settings.page_sizes = sizes
+        try:
+            self.ctx.config_manager.save(self.ctx.settings)
+        except OSError as exc:
+            log.warning("保存每页条数失败：%s", exc)
+        return value
 
     # —— 日志 ——
 
@@ -1028,12 +1092,20 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         except Exception as exc:
             messagebox.showerror("打开链接失败", str(exc), parent=self.root)
 
-    def open_book_page(self, book: Book) -> None:
+    def book_url(self, book: Book) -> str:
+        """书目详情页链接（右键“复制书目链接”与“打开书目链接”共用）。"""
         url = book.href
         if not url and book.id:
             url = "%s/book/%s" % (self.ctx.current_domain().rstrip("/"), book.id)
             if book.hash:
                 url += "/" + book.hash
+        return url or ""
+
+    def open_book_page(self, book: Book) -> None:
+        url = self.book_url(book)
+        if not url:
+            messagebox.showinfo("打开书目链接", "这本书没有书目链接，无法打开。", parent=self.root)
+            return
         self.open_url(url)
 
     # —— 封面 ——

@@ -97,8 +97,9 @@ class QueueMixin:
 
     def _on_show_queue(self) -> None:
         self._reload_queue_table()
-        # 新增任务总在队尾：每次进入本页直接看最新下载位置
-        self.queue_table.tree.yview_moveto(1.0)
+        # 新增任务总在队尾：首次进入直接看最新下载位置；之后按页面记忆滚动位置
+        if "queue" not in getattr(self, "_page_scroll", {}):
+            self.queue_table.tree.yview_moveto(1.0)
 
     def _queue_filter_changed(self):
         """状态/年份筛选变更：保存到设置，重进页面或重启后仍然生效。"""

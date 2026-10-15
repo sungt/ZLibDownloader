@@ -2,10 +2,12 @@
 import os
 import tkinter as tk
 from tkinter import ttk, messagebox
+from .. import config
 from ..logs import log
 from ..models import Book
 from ..netutil import human_size
 from ..services.douban import text_for
+from .pager import PagerBar
 from .widgets import DataTable, action_button, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import CheckSelection, deletion_rows
 from ..services.rename import apply_rename, describe, plan_rename
@@ -78,19 +80,22 @@ class LibraryMixin:
         self.library_checks = CheckSelection(self.library_table, changed=self.sync_library_actions)
         self._library_page = 1
         self._library_request = 0
-        footer = ttk.Frame(parent)
-        footer.pack(side='bottom', before=self.library_table.frame, fill='x', pady=8)
-        self.library_prev = action_button(footer, text='上一页', command=lambda: self.refresh_library(self._library_page - 1))
-        self.library_prev.pack(side='left')
-        self.library_next = action_button(footer, text='下一页', command=lambda: self.refresh_library(self._library_page + 1))
-        self.library_next.pack(side='left', padx=3)
-        self.library_page_var = tk.StringVar(master=self.root, value='1')
-        ttk.Entry(footer, textvariable=self.library_page_var, width=4).pack(side='left', padx=3)
-        action_button(footer, text='跳页', icon='right', command=self.jump_library_page).pack(side='left')
-        for label, callback in [('全选本页', self.library_checks.select_all), ('取消选择', self.library_checks.clear)]:
-            action_button(footer, text=label, command=callback).pack(side='left', padx=3)
         self.library_status = tk.StringVar(master=self.root)
-        ttk.Label(footer, textvariable=self.library_status, wraplength=470).pack(side='left', padx=10)
+        self.library_pager = PagerBar(parent, on_page=self.refresh_library, on_size=self._library_size_changed,
+                                      sizes=config.PAGE_SIZE_CHOICES['library'], size=self.page_size('library'),
+                                      status_var=self.library_status, status_wraplength=470,
+                                      extra=(('全选本页', self.library_checks.select_all, None),
+                                             ('取消选择', self.library_checks.clear, None)))
+        self.library_pager.frame.pack(side='bottom', before=self.library_table.frame, fill='x', pady=8)
+        # 兼容旧属性名（测试与其它模块直接引用）
+        self.library_prev, self.library_next = self.library_pager.prev, self.library_pager.next
+        self.library_page_var = self.library_pager.page_var
+
+    def _library_size_changed(self, size) -> None:
+        if int(size) == self.page_size('library'):
+            return
+        self.set_page_size('library', size)
+        self.refresh_library(1)
 
     def _on_show_library(self):
         self.refresh_library()
@@ -108,14 +113,7 @@ class LibraryMixin:
         self.refresh_library(1)
 
     def jump_library_page(self):
-        try:
-            page = int(self.library_page_var.get())
-            if page < 1:
-                raise ValueError()
-        except ValueError:
-            messagebox.showinfo('跳页', '请输入正整数页码', parent=self.root)
-            return
-        self.refresh_library(page)
+        self.library_pager.jump()
 
     def refresh_library(self, page=None):
         fmt, state = self.library_format.get(), self.library_read.get()
@@ -130,8 +128,9 @@ class LibraryMixin:
         request = self._library_request
         selected = self.library_table.selected()
         sort, descending = getattr(self, '_library_sort', ('', False))
+        limit = self.page_size('library')
         def work():
-            records, count = self.ctx.db.library(**filters, limit=100, offset=(page - 1) * 100,
+            records, count = self.ctx.db.library(**filters, limit=limit, offset=(page - 1) * limit,
                                                   sort=sort, descending=descending)
             for record in records:
                 record['exists'] = os.path.isfile(record['file_path'])
@@ -140,7 +139,7 @@ class LibraryMixin:
             if request != self._library_request:
                 return
             records, count = result
-            pages = max(1, (count + 99) // 100)
+            pages = max(1, (count + limit - 1) // limit)
             if page > pages:
                 self.refresh_library(pages)
                 return
@@ -159,9 +158,8 @@ class LibraryMixin:
             self.library_checks.sync()
             self.library_status.set('共 %d 本 · 第 %d / %d 页 · 本页缺失 %d；“修复路径”可重新定位' % (
                 count, page, pages, sum(not r['exists'] for r in records)))
-            self.library_prev.configure(state='normal' if page > 1 else 'disabled')
-            self.library_next.configure(state='normal' if page < pages else 'disabled')
-            self.library_page_var.set(str(page))
+            self.library_pager.set_page(page, pages)
+            self.load_covers([(r['cover'], 'lib-' + str(r['id'])) for r in records if r['cover']])
             self.load_covers([(r['cover'], 'lib-' + str(r['id'])) for r in records if r['cover']])
         self.run_async(work, on_done=done, name='扫描本地书库')
 

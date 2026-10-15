@@ -84,14 +84,7 @@ class SearchToolsMixin:
         return result
 
     def jump_search_page(self):
-        try:
-            page = int(self.search_jump_var.get())
-            if page < 1 or self._search_total_pages and page > self._search_total_pages:
-                raise ValueError()
-        except ValueError:
-            messagebox.showinfo('跳页', '请输入当前结果范围内的页码', parent=self.root)
-            return
-        self.do_search(page)
+        self.search_pager.jump()
 
     def search_more_menu(self):
         menu = tk.Menu(self.root, tearoff=False)

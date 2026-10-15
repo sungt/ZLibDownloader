@@ -10,6 +10,7 @@ from typing import List
 from .. import config
 from ..logs import log
 from ..models import Book, SearchPage, normalize_year
+from .pager import PagerBar
 from .widgets import action_button, BOOK_COLUMNS, DataTable, book_download_status, book_iid, book_row, year_filter_state
 
 _LANGUAGE_LABEL_TO_CODE = {label: code for code, label in config.LANGUAGE_LABELS.items()}
@@ -128,20 +129,29 @@ class SearchMixin:
         self.search_checks = CheckSelection(self.search_table, mode=lambda: self.ctx.settings.selection_click_mode, changed=self._sync_search_selection)
         for column in _SORT_COLUMNS:
             self.search_table.tree.heading(column, command=lambda key=column: self._sort_search_column(key))
-        footer = ttk.Frame(parent)
-        footer.pack(side="bottom", before=self.search_table.frame, fill="x", pady=(8, 0))
-        self.search_prev = action_button(footer, text="上一页", command=lambda: self.do_search(max(1, self._search_page - 1)), state='disabled')
-        self.search_prev.pack(side='left')
-        self.search_next = action_button(footer, text="下一页", command=lambda: self.do_search(self._search_page + 1), state='disabled')
-        self.search_next.pack(side='left', padx=3)
-        self.search_jump_var = tk.StringVar(master=self.root, value='1')
-        jump = ttk.Entry(footer, textvariable=self.search_jump_var, width=4)
-        jump.pack(side='left', padx=(6, 2))
-        jump.bind('<Return>', lambda e: self.jump_search_page())
-        action_button(footer, text='跳页', icon='right', command=self.jump_search_page).pack(side='left')
         self.search_status_var = tk.StringVar(master=self.root, value="输入书名 / 作者 / ISBN；空间不足时可在设置收窄侧栏")
-        ttk.Label(footer, textvariable=self.search_status_var, style="Muted.TLabel", wraplength=500).pack(side='left', padx=10)
+        self.search_pager = PagerBar(parent, on_page=self.do_search, on_jump=self._search_jump_to,
+                                     on_size=self._search_size_changed,
+                                     sizes=config.PAGE_SIZE_CHOICES['search'], size=self.page_size('search'),
+                                     status_var=self.search_status_var, status_wraplength=500)
+        self.search_pager.frame.pack(side="bottom", before=self.search_table.frame, fill="x", pady=(8, 0))
+        # 兼容旧属性名（测试与其它模块直接引用）
+        self.search_prev, self.search_next = self.search_pager.prev, self.search_pager.next
+        self.search_jump_var = self.search_pager.page_var
         self._sync_search_selection()
+
+    def _search_jump_to(self, page: int) -> None:
+        if page < 1 or (self._search_total_pages and page > self._search_total_pages):
+            messagebox.showinfo('跳页', '请输入当前结果范围内的页码', parent=self.root)
+            return
+        self.do_search(page)
+
+    def _search_size_changed(self, size) -> None:
+        if int(size) == self.page_size('search'):
+            return
+        self.set_page_size('search', size)
+        if self._search_total_pages or self._search_books:
+            self.do_search(1)
 
     # —— 搜索 ——
 
@@ -170,7 +180,7 @@ class SearchMixin:
         self.search_next.configure(state='disabled')
         input_value = self.search_var.get().strip()
         def work():
-            kwargs = dict(page=page, language_filter=language, force=force, **options)
+            kwargs = dict(page=page, language_filter=language, force=force, limit=self.page_size('search'), **options)
             if offline:
                 kwargs['offline'] = True
             return self.ctx.search.search(query, **kwargs)
@@ -237,9 +247,7 @@ class SearchMixin:
         self._search_total_pages = page.total_pages
         self.search_table.clear()
         self._search_books.clear()
-        self.search_jump_var.set(str(page.page))
-        self.search_prev.configure(state='normal' if page.page > 1 else 'disabled')
-        self.search_next.configure(state='normal' if page.total_pages > page.page else 'disabled')
+        self.search_pager.set_page(page.page, page.total_pages)
         cover_pairs = []
         for index, book in enumerate(books):
             iid = book_iid("s", book)

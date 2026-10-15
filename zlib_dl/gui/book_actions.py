@@ -248,11 +248,14 @@ class BookActionsMixin:
             command("加入下载队列", "queue", lambda: self.add_books_to_queue(chosen, source=source))
             command('加入待开始队列', 'queue', lambda: self.add_books_to_queue(chosen, source=source, planned=True))
         command('暂存到跨页清单', 'queue', lambda: self.stage_books(chosen))
+        command("打开详情…", "book", lambda: self.show_book_detail_dialog(clicked))
         command("打开书目链接", "external", lambda: self.open_book_page(clicked))
         command('打开豆瓣链接', 'external', lambda: self.open_douban_page(clicked))
         command('按书名搜索', 'search', lambda: self.search_by_book_title(clicked),
                 state='normal' if (clicked.title or '').strip() else 'disabled')
         command("复制书名", "copy", lambda: self._copy_book_titles(chosen))
+        command("复制作者", "copy", lambda: self._copy_book_authors(chosen))
+        command("复制书目链接", "copy", lambda: self._copy_book_links(chosen))
         menu.add_separator()
         command("取消选择", "close", lambda: self._clear_book_selection(table))
         menu.add_separator()
@@ -299,8 +302,23 @@ class BookActionsMixin:
         return "break"
 
     def _copy_book_titles(self, books):
+        self._copy_book_field(books, "title")
+
+    def _copy_book_field(self, books, field):
         self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(book.title for book in books))
+        self.root.clipboard_append("\n".join(str(getattr(book, field, "") or "") for book in books))
+
+    def _copy_book_authors(self, books):
+        self._copy_book_field(books, "author")
+
+    def _copy_book_links(self, books):
+        """复制书目链接（Z-Library 详情页）；没有链接时不写剪贴板。"""
+        links = [url for url in (self.book_url(book) for book in books) if url]
+        if not links:
+            self.toast("这些书没有可复制的书目链接。", "warning")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(links))
 
     def _refresh_book_download_markers(self):
         """合并短时间内的多次刷新请求：批量入队/完成时不再为每个任务各起一次全表查询。"""

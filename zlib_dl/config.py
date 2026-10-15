@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 APP_NAME = "ZLibraryDownloader"
-APP_VERSION = "1.16.0"
+APP_VERSION = "1.17.0"
 BUILD_DATE = "2026-10-15"
 
 # 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。
@@ -85,6 +85,12 @@ DIAMWALL_STATUS = frozenset({513, 517})
 # —— 分页 ——
 SEARCH_PAGE_SIZE = 50
 HISTORY_PAGE_SIZE = 50
+
+# —— 各列表“每页条数”——
+# 搜索 / 收录走服务器分页（单页上限 50）；历史 / 书库是本地查询，可以更大。
+PAGE_SIZE_CHOICES = {"search": (20, 30, 50), "newbooks": (20, 30, 50),
+                     "history": (50, 100, 200), "library": (50, 100, 200)}
+PAGE_SIZE_DEFAULTS = {"search": 50, "newbooks": 50, "history": 100, "library": 100}
 
 # —— 格式与语言 ——
 SUPPORTED_EXTENSIONS = ("EPUB", "PDF", "MOBI", "AZW3", "TXT", "AZW", "FB2", "DJVU", "RTF", "LIT")

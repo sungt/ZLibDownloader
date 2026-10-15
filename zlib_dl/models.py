@@ -523,6 +523,8 @@ class Settings:
     douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
     queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
     queue_year_filter: str = "全部"     # 下载队列年份筛选
+    # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
+    page_sizes: Dict[str, int] = field(default_factory=lambda: dict(config.PAGE_SIZE_DEFAULTS))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -566,6 +568,17 @@ class Settings:
             data["table_layouts"] = {}
         if not isinstance(data.get("table_sorts"), dict):
             data["table_sorts"] = {}
+        # 每页条数：只接受界面提供的选项，损坏/手改的值回落到默认值
+        raw_sizes = data.get("page_sizes")
+        raw_sizes = raw_sizes if isinstance(raw_sizes, dict) else {}
+        clean_sizes = {}
+        for page, choices in config.PAGE_SIZE_CHOICES.items():
+            try:
+                value = int(raw_sizes.get(page))
+            except (TypeError, ValueError):
+                value = config.PAGE_SIZE_DEFAULTS[page]
+            clean_sizes[page] = value if value in choices else config.PAGE_SIZE_DEFAULTS[page]
+        data["page_sizes"] = clean_sizes
         data.setdefault("download_dir", defaults.download_dir)
         for key, low, high in (("font_size", 9, 16), ("cover_cache_mb", 20, 500), ("cover_cache_days", 1, 365)):
             try:

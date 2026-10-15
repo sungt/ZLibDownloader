@@ -40,7 +40,7 @@ class NewBookService:
     def fetch_today(self, *, force: bool = False, language_filter: str = "",
                     account=None, page: int = 1, year_from: Optional[int] = None,
                     year_to: Optional[int] = None, languages=None, offline: bool = False,
-                    source: str = "manual") -> SearchPage:
+                    source: str = "manual", limit: int = config.SEARCH_PAGE_SIZE) -> SearchPage:
         settings = self._settings_provider()
         today = date.today()
         start = today.year - 1 if year_from is None else int(year_from)
@@ -48,6 +48,7 @@ class NewBookService:
         if not 1 <= start <= end <= 9999:
             raise ValueError("请输入有效的出版年份范围，起始年份不能大于结束年份")
         page = max(1, int(page))
+        limit = max(1, min(50, int(limit or config.SEARCH_PAGE_SIZE)))
         wanted = language_filter or config.LANGUAGE_ALL
         if languages is not None:
             codes = list(dict.fromkeys(languages))
@@ -61,7 +62,7 @@ class NewBookService:
             languages = [config.LANGUAGE_API_NAMES[wanted]]
         else:
             raise ValueError("不支持的新书语言，请选择列表中的语言")
-        key = search_cache_key(kind="newbooks-filtered-v3", day=today.isoformat(), page=page,
+        key = search_cache_key(kind="newbooks-filtered-v3", day=today.isoformat(), page=page, limit=limit,
                                year_from=start, year_to=end, languages=languages, language=wanted, order="date")
         use_cache = bool(self.cache) and settings.cache_enabled
         if (use_cache and not force) or offline:
@@ -76,7 +77,7 @@ class NewBookService:
 
         client = self._search.client_for(account)
         # 浏览筛选必须省略 message，发送空字符串会被接口拒绝。
-        result = client.search("", page=page, limit=config.SEARCH_PAGE_SIZE,
+        result = client.search("", page=page, limit=limit,
                                year_from=start, year_to=end, languages=languages, order="date")
         self._search.classify_books(result.books)
         self._search._apply_filter(result, wanted)

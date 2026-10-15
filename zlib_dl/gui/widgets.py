@@ -823,7 +823,7 @@ class DataTable:
         return 'break'       # 拖动换过列序：这次释放不再触发排序
 
     def _toggle_column(self, key):
-        visible = set(self.tree.cget("displaycolumns"))
+        visible = set(self._visible_columns())
         if key in visible:
             visible.remove(key)
         else:
@@ -831,6 +831,34 @@ class DataTable:
         visible.update(self._required_columns)
         self.tree.configure(displaycolumns=[column for column in self._column_order if column in visible])
         self._schedule_fit_title()
+        self._save_layout()
+
+    def show_all_columns(self):
+        """列选择器的“全选列”：把所有列都显示出来。"""
+        self.tree.configure(displaycolumns=list(self._column_order))
+        self._schedule_fit_title()
+        self._save_layout()
+
+    def hide_all_columns(self):
+        """列选择器的“全不选列”：只保留“选择/书名”等必选列。"""
+        self.tree.configure(displaycolumns=list(self._required_columns))
+        self._schedule_fit_title()
+        self._save_layout()
+
+    def move_column(self, key, delta):
+        """把可见列上移 / 下移一格；“选择”列固定最左，封面 #0 列不在列序里。"""
+        visible = self._visible_columns()
+        if key not in visible or not delta:
+            return
+        index = visible.index(key)
+        if visible[:1] == ["checked"] and index == 0:
+            return
+        first = 1 if visible[:1] == ["checked"] else 0
+        target = max(first, min(len(visible) - 1, index + int(delta)))
+        if target == index:
+            return
+        visible.insert(target, visible.pop(index))
+        self._apply_column_order(visible)
         self._save_layout()
 
     def reset_columns(self):
@@ -885,13 +913,24 @@ class DataTable:
         if menu is None:
             menu = self.columns_menu = tk.Menu(self.tree, tearoff=False)
         menu.delete(0, "end")
-        visible = set(self.tree.cget("displaycolumns"))
+        visible = set(self._visible_columns())
         self._column_vars = {}
         for key, title, _ in self.columns:
             variable = self._column_vars[key] = tk.BooleanVar(master=self.tree, value=key in visible)
             menu.add_checkbutton(label=title, variable=variable,
                                  state="disabled" if key in self._required_columns else "normal",
                                  command=lambda column=key: self._toggle_column(column))
+        menu.add_separator()
+        menu.add_command(label="全选列", command=self.show_all_columns)
+        menu.add_command(label="全不选列（保留必选列）", command=self.hide_all_columns)
+        order_menu = self.columns_order_menu = tk.Menu(menu, tearoff=False)
+        titles = {key: title for key, title, _ in self.columns}
+        for key in self._visible_columns():
+            submenu = tk.Menu(order_menu, tearoff=False)
+            submenu.add_command(label="上移", command=lambda column=key: self.move_column(column, -1))
+            submenu.add_command(label="下移", command=lambda column=key: self.move_column(column, 1))
+            order_menu.add_cascade(label=titles.get(key, key), menu=submenu)
+        menu.add_cascade(label="调整列顺序", menu=order_menu)
         menu.add_separator()
         menu.add_command(label='调整列宽…', command=self.adjust_column_widths)
         menu.add_command(label="恢复默认列与列宽", command=self.reset_columns)

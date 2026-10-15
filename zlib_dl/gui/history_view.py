@@ -9,9 +9,11 @@ from tkinter import messagebox, ttk
 from typing import Dict, List
 
 from ..logs import log
+from .. import config
 from ..models import Book, HistoryEntry
 from ..netutil import human_size
 from ..services.douban import text_for
+from .pager import PagerBar
 from .widgets import action_button, DataTable, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import deletion_rows
 
@@ -77,8 +79,6 @@ class HistoryMixin:
         self.history_table.tree.bind("<Delete>", self._history_delete_shortcut)
         self.history_table.set_empty_state("没有符合条件的下载记录。\n每次下载完成都会记在这里。")
         self.history_status_var = tk.StringVar(master=self.root, value="")
-        ttk.Label(parent, textvariable=self.history_status_var, style="Muted.TLabel").pack(
-            side="bottom", before=self.history_table.frame, fill="x", pady=(6, 0))
         # 点表头按列排序（服务端排序 + 按页保存）；不参与排序的列保持默认的“最新在前”
         self.history_table.enable_sort(self._sort_history_column,
                                        sortable=('time', 'title', 'author', 'year', 'extension', 'size', 'account'))
@@ -89,17 +89,21 @@ class HistoryMixin:
         self.history_checks = CheckSelection(self.history_table, changed=self.sync_history_actions)
         self._history_page = 1
         self._history_filters = None
-        footer = ttk.Frame(parent)
-        footer.pack(side='bottom', before=self.history_table.frame, fill='x', pady=4)
-        self.history_prev = action_button(footer, text='上一页', command=lambda: self.refresh_history(self._history_page - 1))
-        self.history_prev.pack(side='left')
-        self.history_next = action_button(footer, text='下一页', command=lambda: self.refresh_history(self._history_page + 1))
-        self.history_next.pack(side='left', padx=3)
-        self.history_page_var = tk.StringVar(master=self.root, value='1')
-        ttk.Entry(footer, textvariable=self.history_page_var, width=4).pack(side='left', padx=3)
-        action_button(footer, text='跳页', icon='right', command=self.jump_history_page).pack(side='left')
-        action_button(footer, text='全选本页', command=self.history_checks.select_all).pack(side='left', padx=3)
-        action_button(footer, text='取消选择', command=self.history_checks.clear).pack(side='left')
+        self.history_pager = PagerBar(parent, on_page=self.refresh_history, on_size=self._history_size_changed,
+                                      sizes=config.PAGE_SIZE_CHOICES['history'], size=self.page_size('history'),
+                                      status_var=self.history_status_var, status_wraplength=470,
+                                      extra=(('全选本页', self.history_checks.select_all, None),
+                                             ('取消选择', self.history_checks.clear, None)))
+        self.history_pager.frame.pack(side='bottom', before=self.history_table.frame, fill='x', pady=4)
+        # 兼容旧属性名（测试与其它模块直接引用）
+        self.history_prev, self.history_next = self.history_pager.prev, self.history_pager.next
+        self.history_page_var = self.history_pager.page_var
+
+    def _history_size_changed(self, size) -> None:
+        if int(size) == self.page_size('history'):
+            return
+        self.set_page_size('history', size)
+        self.refresh_history(1)
 
     def _on_show_history(self) -> None:
         self.history_account_combo.configure(values=['', *[a.display_name for a in self.ctx.accounts.accounts()]])
@@ -151,12 +155,13 @@ class HistoryMixin:
         requested_page = int(page if page is not None else self._history_page)
         selected, scroll = self.history_table.selected(), self.history_table.tree.yview()
         sort, descending = getattr(self, '_history_sort', ('', False))
+        limit = self.page_size('history')
 
         def work():
             count = self.ctx.db.history_count(**filters)
-            pages = max(1, (count + 99) // 100)
+            pages = max(1, (count + limit - 1) // limit)
             current = max(1, min(pages, requested_page))
-            entries = self.ctx.db.history(**filters, limit=100, offset=(current - 1) * 100,
+            entries = self.ctx.db.history(**filters, limit=limit, offset=(current - 1) * limit,
                                            sort=sort, descending=descending)
             return count, pages, current, entries
 
@@ -186,19 +191,16 @@ class HistoryMixin:
         if scroll:
             self.history_table.tree.yview_moveto(scroll[0])
         self.history_status_var.set('共 %d 条 · 第 %d / %d 页 · 本页 %d 条' % (count, self._history_page, pages, len(entries)))
-        self.history_prev.configure(state='normal' if self._history_page > 1 else 'disabled')
-        self.history_next.configure(state='normal' if self._history_page < pages else 'disabled')
-        self.history_page_var.set(str(self._history_page))
+        self.history_pager.set_page(self._history_page, pages)
+
+    def _history_size_changed(self, size) -> None:
+        if int(size) == self.page_size('history'):
+            return
+        self.set_page_size('history', size)
+        self.refresh_history(1)
 
     def jump_history_page(self):
-        try:
-            page = int(self.history_page_var.get())
-            if page < 1:
-                raise ValueError()
-        except ValueError:
-            messagebox.showinfo('跳页', '请输入正整数页码', parent=self.root)
-            return
-        self.refresh_history(page)
+        self.history_pager.jump()
 
     # —— 操作 ——
 
