@@ -9,7 +9,7 @@ from tkinter import messagebox, ttk
 from ..logs import log
 from ..models import TaskStatus, normalize_year
 from ..netutil import human_size
-from ..services.queue_controls import LIVE_STATUSES
+from ..services.queue_controls import FAILURE_LABELS, LIVE_STATUSES
 from .widgets import action_button, apply_task_row, DataTable, progress_column_width, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import deletion_rows
 
@@ -336,7 +336,74 @@ class QueueMixin:
         if task.status in (TaskStatus.COMPLETED.value, TaskStatus.RECORD_PENDING.value) and task.file_path:
             self.open_path(task.file_path)
         elif task.error:
-            messagebox.showerror("任务错误", "%s\n\n%s" % (task.title or task.book_id, task.error), parent=self.root)
+            self.show_task_error_details([task.id])
+
+    def failed_tasks_for(self, task_ids=None):
+        """失败任务列表；task_ids 为 None 时返回全部失败任务。"""
+        wanted = None if task_ids is None else set(task_ids)
+        return [task for task in self.ctx.downloads.queue.all()
+                if task.status == TaskStatus.FAILED.value and (wanted is None or task.id in wanted)]
+
+    def failed_task_ids(self, task_ids=None):
+        return [task.id for task in self.failed_tasks_for(task_ids)]
+
+    @staticmethod
+    def failed_task_text(task) -> str:
+        """失败任务的完整信息；错误原文不截断，供“查看 / 复制错误”使用。"""
+        lines = ["【%s】" % (task.title or task.book_id or "未知书名"),
+                 "任务 ID：%s" % task.id]
+        if task.author:
+            lines.append("作者：%s" % task.author)
+        account = task.account_name or task.account_id
+        if account:
+            lines.append("账户：%s" % account)
+        if task.error_kind:
+            lines.append("失败类型：%s" % FAILURE_LABELS.get(task.error_kind, task.error_kind))
+        if task.retries:
+            lines.append("已重试：%d 次" % task.retries)
+        if task.updated_at:
+            lines.append("最近更新：%s" % task.updated_at)
+        lines.append("错误信息：")
+        lines.append(task.error or "（无错误信息）")
+        return "\n".join(lines)
+
+    def copy_failed_task_errors(self, task_ids=None):
+        """复制失败任务的完整错误文本（多选用空行分隔；未选时复制全部失败项）。"""
+        tasks = self.failed_tasks_for(task_ids)
+        if not tasks:
+            self.toast("没有可复制的失败信息（请先选择失败任务）", 'info')
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n\n".join(self.failed_task_text(task) for task in tasks))
+        self.toast("已复制 %d 条失败信息" % len(tasks), 'success')
+
+    def show_task_error_details(self, task_ids=None):
+        """失败任务错误详情窗口：完整错误原文 + 一键复制。"""
+        tasks = self.failed_tasks_for(task_ids)
+        if not tasks:
+            self.toast("请选择失败的任务，或在“更多操作”里查看全部失败详情", 'info')
+            return
+        text = "\n\n".join(self.failed_task_text(task) for task in tasks)
+        window = tk.Toplevel(self.root)
+        window.title("任务错误详情（%d 项）" % len(tasks))
+        window.transient(self.root)
+        frame = ttk.Frame(window, padding=10)
+        frame.pack(fill="both", expand=True)
+        view = tk.Text(frame, width=86, height=max(8, min(24, text.count("\n") + 2)), wrap="word")
+        view.insert("1.0", text)
+        view.configure(state="disabled")
+        view.pack(fill="both", expand=True)
+        window.error_text = view
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(8, 0))
+        def copy():
+            window.clipboard_clear()
+            window.clipboard_append(text)
+            self.toast("已复制 %d 条失败信息" % len(tasks), 'success')
+        action_button(buttons, text="复制错误信息", icon="copy", command=copy).pack(side="left")
+        action_button(buttons, text="关闭", command=window.destroy).pack(side="right")
+        window.bind("<Escape>", lambda event: window.destroy())
+        return window
 
     def queue_accepts_task(self, task):
         label = self.queue_status_filter.get()
@@ -396,6 +463,8 @@ class QueueMixin:
         menu = tk.Menu(self.root, tearoff=False)
         for text, callback in [('插队优先下载', self.jump_queue_tasks), ('从队列移出', self.remove_selected_tasks),
             ('重试选中失败项（未选时全部）', self.retry_failed_tasks),
+            ('查看失败详情', self.show_task_error_details),
+            ('复制失败信息', self.copy_failed_task_errors),
             ('清空已完成', self.clear_finished_tasks), ('清空失败记录', self.clear_failed_tasks),
             ('修复记录', self.repair_download_records)]:
             menu.add_command(label=text, command=callback)

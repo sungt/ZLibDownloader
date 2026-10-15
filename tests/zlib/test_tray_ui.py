@@ -74,6 +74,29 @@ class TrayUiTest(unittest.TestCase):
         self.assertIn("刷新最近收录", labels)
         self.assertIn("退出程序", labels)
 
+    def test_tray_menu_pause_resume_all(self):
+        from zlib_dl.models import Book
+        for i in (1, 2):
+            item = self.ctx.downloads.prepare_task(Book(id=str(i), hash="h%d" % i, title="书%d" % i, extension="epub"))
+            self.ctx.downloads.queue.add(item)
+        with mock.patch("tkinter.Menu.tk_popup"):
+            self.app._handle_tray_event("menu")
+        menu = self.app._tray_menu
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                  if menu.type(i) == "command"]
+        self.assertIn("暂停全部下载", labels)
+        self.assertIn("继续全部下载", labels)
+        self.app.tray.notifications.clear()
+        menu.invoke(menu.index("暂停全部下载"))
+        self._pump(0.05)
+        # 后台 worker 可能已把任务推进到“等待账户”等条件状态，这里验证全局暂停开关而不是单个任务状态
+        self.assertTrue(self.ctx.downloads.queue._paused)
+        self.assertIn("已暂停全部下载", [title for title, _ in self.app.tray.notifications])
+        menu.invoke(menu.index("继续全部下载"))
+        self._pump(0.05)
+        self.assertFalse(self.ctx.downloads.queue._paused)
+        self.assertIn("已继续全部下载", [title for title, _ in self.app.tray.notifications])
+
     def test_tray_tooltip_reflects_download_state(self):
         self.app._update_tray_tooltip({"downloading": 2})
         self.assertIn("2", self.app.tray.tooltips[-1])

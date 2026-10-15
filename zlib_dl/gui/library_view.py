@@ -84,6 +84,9 @@ class LibraryMixin:
         self.library_prev.pack(side='left')
         self.library_next = action_button(footer, text='下一页', command=lambda: self.refresh_library(self._library_page + 1))
         self.library_next.pack(side='left', padx=3)
+        self.library_page_var = tk.StringVar(master=self.root, value='1')
+        ttk.Entry(footer, textvariable=self.library_page_var, width=4).pack(side='left', padx=3)
+        action_button(footer, text='跳页', icon='right', command=self.jump_library_page).pack(side='left')
         for label, callback in [('全选本页', self.library_checks.select_all), ('取消选择', self.library_checks.clear)]:
             action_button(footer, text=label, command=callback).pack(side='left', padx=3)
         self.library_status = tk.StringVar(master=self.root)
@@ -103,6 +106,16 @@ class LibraryMixin:
         self._save_table_sort('library', key, descending)
         self.library_table.set_sort_indicator(key, descending)
         self.refresh_library(1)
+
+    def jump_library_page(self):
+        try:
+            page = int(self.library_page_var.get())
+            if page < 1:
+                raise ValueError()
+        except ValueError:
+            messagebox.showinfo('跳页', '请输入正整数页码', parent=self.root)
+            return
+        self.refresh_library(page)
 
     def refresh_library(self, page=None):
         fmt, state = self.library_format.get(), self.library_read.get()
@@ -148,6 +161,7 @@ class LibraryMixin:
                 count, page, pages, sum(not r['exists'] for r in records)))
             self.library_prev.configure(state='normal' if page > 1 else 'disabled')
             self.library_next.configure(state='normal' if page < pages else 'disabled')
+            self.library_page_var.set(str(page))
             self.load_covers([(r['cover'], 'lib-' + str(r['id'])) for r in records if r['cover']])
         self.run_async(work, on_done=done, name='扫描本地书库')
 

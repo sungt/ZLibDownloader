@@ -270,12 +270,17 @@ class BookActionsMixin:
             command('选择其他版本（共 %d 个文件）…' % len(group), 'book', lambda: self.show_version_picker(iid))
         if table is self.queue_table:
             ids = [row[len('task-'):] for row in chosen_rows]
+            failed = self.failed_task_ids(ids)
             menu.add_separator()
             for label, callback in [('暂停所指任务', lambda: [self.ctx.downloads.pause(i) for i in ids]),
                 ('开始 / 继续所指任务', lambda: [self.ctx.downloads.resume(i) for i in ids]),
                 ('重试所指失败任务', lambda: self.ctx.downloads.retry_failed(ids)),
                 ('置顶未开始任务', lambda: self.ctx.downloads.reorder(ids, 'top'))]:
                 menu.add_command(label=label, command=callback)
+            command('查看错误详情…', 'search', lambda: self.show_task_error_details(ids),
+                    state='normal' if failed else 'disabled')
+            command('复制错误信息', 'copy', lambda: self.copy_failed_task_errors(ids),
+                    state='normal' if failed else 'disabled')
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:

@@ -61,15 +61,30 @@ def build_settings(host, parent):
     action_button(actions, text='恢复默认', command=host.reset_settings).pack(side='left', padx=6)
     host.settings_save_hint = tk.StringVar(master=host.root, value='设置已保存')
     ttk.Label(actions, textvariable=host.settings_save_hint, style="Info.TLabel").pack(side='left', padx=12)
+    search = ttk.Frame(parent)
+    search.pack(fill='x', pady=(0, 8))
+    ttk.Label(search, text='搜索设置：').pack(side='left')
+    host.settings_search_var = tk.StringVar(master=host.root)
+    host.settings_search_entry = ttk.Entry(search, textvariable=host.settings_search_var, width=28)
+    host.settings_search_entry.pack(side='left')
+    host.settings_search_entry.bind('<Return>', lambda event: search_settings(host))
+    action_button(search, text='查找', icon='search', command=lambda: search_settings(host)).pack(side='left', padx=4)
+    host.settings_search_hint = tk.StringVar(master=host.root,
+        value='输入关键字回车，跳到对应选项；例如“代理”“字号”“命名”')
+    ttk.Label(search, textvariable=host.settings_search_hint, style='Info.TLabel').pack(side='left', padx=10)
     notebook = host.settings_notebook = ttk.Notebook(parent)
     notebook.pack(fill='both', expand=True)
     frames = {}
+    panels = {}
     for name in ('下载与格式', '网络', '启动与通知', '界面', '数据'):
         panel = ScrollablePanel(notebook)
         notebook.add(panel, text=name)
         frame = panel.content
         frame.columnconfigure(1, weight=1)
         frames[name] = frame
+        panels[frame] = panel
+    host._settings_panels = panels          # 内容 frame → 所在页，搜索定位用
+    host._settings_search_items = []        # [(frame, 标签, 控件), …]
     host._settings_variables = {}
     host._syncing_settings = True
     def variable(attr, value, kind=tk.StringVar):
@@ -82,15 +97,20 @@ def build_settings(host, parent):
         var = variable(attr, value)
         control = ttk.Combobox(frame, textvariable=var, values=choices, state='readonly', width=width) if choices else ttk.Entry(frame, textvariable=var, width=width)
         control.grid(row=row, column=1, sticky='ew', pady=6)
+        host._settings_search_items.append((frame, label, control))
         return control
     def switch(frame, row, label, attr, value):
         var = variable(attr, value, tk.BooleanVar)
-        ttk.Checkbutton(frame, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=7)
+        toggle = ttk.Checkbutton(frame, text=label, variable=var)
+        toggle.grid(row=row, column=0, columnspan=2, sticky='w', pady=7)
+        host._settings_search_items.append((frame, label, toggle))
     frame=frames['下载与格式']
     ttk.Label(frame, text='保存目录').grid(row=0, column=0, sticky='w')
     directory = ttk.Frame(frame)
     directory.grid(row=0, column=1, sticky='ew', pady=6)
-    ttk.Entry(directory, textvariable=variable('download_dir', settings.download_dir or config.default_download_dir())).pack(side='left', fill='x', expand=True)
+    dir_entry = ttk.Entry(directory, textvariable=variable('download_dir', settings.download_dir or config.default_download_dir()))
+    dir_entry.pack(side='left', fill='x', expand=True)
+    host._settings_search_items.append((frame, '保存目录', dir_entry))
     action_button(directory, text='浏览…', command=host._browse_download_dir).pack(side='left', padx=4)
     action_button(directory, text='打开', command=lambda: host.open_directory(host.setting_download_dir.get())).pack(side='left')
     field(frame, 1, '默认下载模式', 'download_mode', config.DOWNLOAD_MODES[settings.download_mode], choices=list(config.DOWNLOAD_MODES.values()))
@@ -99,6 +119,7 @@ def build_settings(host, parent):
     formats.grid(row=2, column=1, sticky='w', pady=6)
     host.setting_format_list = tk.Listbox(formats, height=5, exportselection=False, width=15)
     host.setting_format_list.pack(side='left')
+    host._settings_search_items.append((frame, 'EPUB 优先后的回退顺序', host.setting_format_list))
     for ext in settings.format_preference:
         host.setting_format_list.insert('end', ext)
     controls = ttk.Frame(formats)
@@ -119,7 +140,9 @@ def build_settings(host, parent):
     from ..naming import PLACEHOLDERS, PRESETS, preview as naming_preview
     ttk.Label(frame, text='文件命名').grid(row=8, column=0, sticky='w', pady=(10, 6))
     template_var = variable('filename_template', settings.filename_template)
-    ttk.Combobox(frame, textvariable=template_var, values=PRESETS).grid(row=8, column=1, sticky='ew', pady=(10, 6))
+    template_box = ttk.Combobox(frame, textvariable=template_var, values=PRESETS)
+    template_box.grid(row=8, column=1, sticky='ew', pady=(10, 6))
+    host._settings_search_items.append((frame, '文件命名', template_box))
     host.setting_template_preview = tk.StringVar(master=host.root)
     ttk.Label(frame, textvariable=host.setting_template_preview, style='Muted.TLabel', wraplength=650,
               justify='left').grid(row=9, column=1, sticky='w')
@@ -143,7 +166,9 @@ def build_settings(host, parent):
     ttk.Label(frame, text='Calibre 书库').grid(row=12, column=0, sticky='w', pady=6)
     library_row = ttk.Frame(frame)
     library_row.grid(row=12, column=1, sticky='ew', pady=6)
-    ttk.Entry(library_row, textvariable=variable('calibre_library', settings.calibre_library)).pack(side='left', fill='x', expand=True)
+    lib_entry = ttk.Entry(library_row, textvariable=variable('calibre_library', settings.calibre_library))
+    lib_entry.pack(side='left', fill='x', expand=True)
+    host._settings_search_items.append((frame, 'Calibre 书库', lib_entry))
     action_button(library_row, text='选择书库…', icon='folder', command=lambda: _choose_calibre_library(host)).pack(side='left', padx=4)
     field(frame, 13, '自定义命令', 'after_download_command', settings.after_download_command, width=45)
     ttk.Label(frame, text='Calibre：留空书库则加入 Calibre 当前默认书库；Calibre 主程序打开时，calibredb 可能无法写入，失败会在日志与提示中说明。\n'
@@ -215,6 +240,57 @@ def _choose_calibre_library(host):
     path = filedialog.askdirectory(parent=host.root, title='选择 Calibre 书库文件夹（含 metadata.db）')
     if path:
         host.setting_calibre_library.set(path)
+
+
+def search_settings(host):
+    """设置搜索：按标签名或控件当前值匹配，切到所在页、滚动并聚焦该控件。"""
+    query = (host.settings_search_var.get() or '').strip().casefold()
+    if not query:
+        host.settings_search_hint.set('请输入关键字，例如“代理”“字号”“命名”')
+        return
+    notebook = host.settings_notebook
+    for tab_id in notebook.tabs():                     # 先匹配页签名
+        title = notebook.tab(tab_id, 'text')
+        if query in title.casefold():
+            notebook.select(tab_id)
+            host.settings_search_hint.set('已切换到“%s”' % title)
+            return
+    match = None
+    for frame, label, widget in host._settings_search_items:
+        if query in label.casefold():
+            match = (frame, label, widget)
+            break
+        try:                                            # 再匹配当前值（如主题“深色”、模式名称）
+            value = str(widget.get())
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            value = ''
+        if value and query in value.casefold():
+            match = (frame, label, widget)
+            break
+    if match is None:
+        host.settings_search_hint.set('没有找到“%s”' % host.settings_search_var.get().strip())
+        return
+    frame, label, widget = match
+    panel = getattr(host, '_settings_panels', {}).get(frame)
+    if panel is not None:
+        notebook.select(panel)
+        try:                                            # 把控件滚到面板可见位置
+            widget.update_idletasks()
+            canvas = panel.canvas
+            y = widget.winfo_y()
+            height = max(1, panel.content.winfo_height())
+            canvas.yview_moveto(max(0.0, min(1.0, (y - 30) / height)))
+        except tk.TclError:
+            pass
+    try:
+        widget.focus_set()
+        widget.select_range(0, 'end')                   # Entry / Combobox 全选便于直接改
+    except (AttributeError, tk.TclError):
+        try:
+            widget.focus_set()
+        except tk.TclError:
+            pass
+    host.settings_search_hint.set('已定位：%s' % label)
 
 
 def finish_sync(host):

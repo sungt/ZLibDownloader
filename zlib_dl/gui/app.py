@@ -206,6 +206,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         menu.add_command(label="刷新最近收录",
                          command=lambda: self.refresh_newbooks(force=True, background=True, source="manual"))
         menu.add_separator()
+        menu.add_command(label="暂停全部下载", command=self._tray_pause_all)
+        menu.add_command(label="继续全部下载", command=self._tray_resume_all)
+        menu.add_separator()
         menu.add_command(label="退出程序", command=self.quit_explicitly)
         try:
             menu.tk_popup(*self.root.winfo_pointerxy())
@@ -214,6 +217,18 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                 menu.grab_release()
             except tk.TclError:
                 pass
+
+    def _tray_pause_all(self) -> None:
+        self.pause_all_downloads()
+        tray = getattr(self, "tray", None)
+        if tray is not None and getattr(tray, "available", False):
+            tray.notify("已暂停全部下载", "当前任务在下一个数据块处停下，断点保留")
+
+    def _tray_resume_all(self) -> None:
+        self.resume_all_downloads()
+        tray = getattr(self, "tray", None)
+        if tray is not None and getattr(tray, "available", False):
+            tray.notify("已继续全部下载", "等待中的任务会继续排队下载")
 
     def _on_window_unmap(self, event=None) -> None:
         """用户点任务栏最小化：收进托盘，而不是留在任务栏。"""

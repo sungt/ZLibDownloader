@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import time
 import tkinter as tk
 from datetime import datetime
 from tkinter import messagebox, ttk
@@ -416,6 +417,7 @@ class DataTable:
         self._default_widths = {}
         self._manual_widths = False
         self._resize = None
+        self._separator_click = None
         self._reorder = None
         self._fit_job = None
         keys = [c[0] for c in self.columns]
@@ -442,7 +444,12 @@ class DataTable:
         self.apply_theme()
         on_theme_change(self.apply_theme)
         if on_double_click is not None:
-            self.tree.bind("<Double-1>", on_double_click)
+            def _double(event, callback=on_double_click):
+                # 列宽自适应优先于业务双击：否则业务的 'break' 会吃掉分隔线双击
+                if self._autofit_column(event) == 'break':
+                    return 'break'
+                return callback(event)
+            self.tree.bind("<Double-1>", _double)
         if on_right_click is not None:
             self.tree.bind("<Button-3>", on_right_click)
         self._bind_rest()
@@ -492,6 +499,8 @@ class DataTable:
         self.tree.bind('<ButtonRelease-1>', self._reorder_end, add='+')
         self.tree.bind('<Configure>', self._schedule_fit_title, add='+')
         self.tree.bind('<Destroy>', self._cancel_fit_title, add='+')
+        self.tree.bind('<Control-c>', self.copy_selection, add='+')
+        self.tree.bind('<Control-C>', self.copy_selection, add='+')
         from .table_tools import CellTooltip
         self.tooltip = CellTooltip(self.tree)
 
@@ -634,9 +643,100 @@ class DataTable:
         if self._resize is None:
             return
         self._resize_move(event)
+        key, start_x, start_width = self._resize
         self._resize = None
         self.tree.configure(cursor='')
+        # 双击分隔线自适应列宽：Tk 的 <Double> 绑定会把快速第二次按下变成双击事件、
+        # 吞掉拖动/排序等 ButtonPress 绑定，所以这里自己按时间与位移判断第二次点击。
+        now = time.monotonic()
+        previous = self._separator_click
+        self._separator_click = (key, now)
+        if event.x == start_x and previous and previous[0] == key \
+                and now - previous[1] <= self.DOUBLE_CLICK_SECONDS:
+            self._fit_column(key)
         self._save_layout()
+        return 'break'
+
+    # —— 双击表头分隔线：按表头与内容自适应列宽 ——
+    # 只量当前可见的前 1000 行，避免队列里几万条记录时卡住；测宽加内边距，窄列不窄于 minwidth。
+
+    COLUMN_FIT_ROWS = 1000
+    COLUMN_FIT_PADDING = 28
+    DOUBLE_CLICK_SECONDS = 0.55
+
+    def _content_width(self, key: str) -> int:
+        """估算某列需要多宽才放得下表头和内容。"""
+        from tkinter.font import Font
+        font = Font(master=self.tree, font=ttk.Style(self.tree).lookup('Treeview', 'font'))
+        rows = self.tree.get_children()[:self.COLUMN_FIT_ROWS]
+        if key == '#0':
+            try:
+                heading = self.tree.heading('#0', 'text') or ''
+            except tk.TclError:
+                heading = ''
+            texts = [self.tree.item(iid, 'text') or '' for iid in rows]
+        else:
+            try:
+                heading = self.tree.heading(key, 'text') or ''
+            except tk.TclError:
+                heading = ''
+            texts = [self.tree.set(iid, key) or '' for iid in rows]
+        longest = font.measure(str(heading))
+        for text in texts:
+            for line in str(text).splitlines() or ['']:
+                longest = max(longest, font.measure(line))
+        minimum = self.tree.column(key, 'minwidth')
+        return max(minimum, min(4096, longest + self.COLUMN_FIT_PADDING))
+
+    def _fit_column(self, key: str) -> None:
+        """把某列宽度调到刚好放下表头和内容（双击分隔线）。"""
+        try:
+            width = self._content_width(key)
+        except tk.TclError:
+            return
+        self._manual_widths = True
+        self._cancel_fit_title()
+        self.tree.column(key, width=width, stretch=False)
+        self._save_layout()
+
+    def _autofit_column(self, event):
+        """双击分隔线时从事件取列；有业务双击的表格由包装器优先调用。"""
+        if self.tree.identify_region(event.x, event.y) != 'separator':
+            return None
+        column = self.tree.identify_column(event.x)
+        if not column:
+            return None
+        key = '#0' if column == '#0' else self.tree.column(column, 'id')
+        self._fit_column(key)
+        return 'break'
+
+    def copy_selection(self, event=None):
+        """Ctrl+C：把选中行按当前可见列复制为制表符文本（可直接粘贴进 Excel）。"""
+        rows = self.tree.selection()
+        if not rows:
+            focused = self.tree.focus()
+            rows = (focused,) if focused else ()
+        if not rows:
+            return 'break'
+        visible = self.tree.cget('displaycolumns')
+        if visible in (('#all',), '#all') or not visible:
+            visible = self.tree['columns']
+        lines = []
+        for iid in rows:
+            if not self.tree.exists(iid):
+                continue
+            cells = []
+            for key in visible:
+                try:
+                    value = self.tree.set(iid, key)
+                except tk.TclError:
+                    value = ''
+                cells.append(' '.join(str(value).split()))   # 换行/制表符压成空格，保证 TSV 结构
+            lines.append('\t'.join(cells))
+        if not lines:
+            return 'break'
+        self.tree.clipboard_clear()
+        self.tree.clipboard_append('\n'.join(lines))
         return 'break'
 
     # —— 拖动表头调整列的位置：所有窗口的列表共用 ——
