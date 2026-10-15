@@ -7,11 +7,12 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tests.zlib import test_gui_smoke as gui_fixture
 from zlib_dl import config
 from zlib_dl.db import DatabaseManager
-from zlib_dl.models import Book
+from zlib_dl.models import Book, SearchPage
 
 
 class LanguageClassificationDbTest(unittest.TestCase):
@@ -66,6 +67,7 @@ class HomeStatsGuiTest(unittest.TestCase):
     setUp = gui_fixture.GuiSmokeTest.setUp
     tearDown = gui_fixture.GuiSmokeTest.tearDown
     _pump = gui_fixture.GuiSmokeTest._pump
+    _wait_until = gui_fixture.GuiSmokeTest._wait_until
 
     def test_home_cards_show_new_books_and_language_breakdown(self):
         for key in ("today_new_books", "total_downloads", "hans_downloads", "hant_downloads"):
@@ -96,6 +98,59 @@ class HomeStatsGuiTest(unittest.TestCase):
         task = self.ctx.downloads.prepare_task(Book(id="1", hash="h", title="我们的书", language="chinese",
                                                     language_classified=config.LANGUAGE_ZH_HANT))
         self.assertEqual(task.language_classified, config.LANGUAGE_ZH_HANT)
+
+    def test_home_tables_show_file_size_column(self):
+        """首页两张表都要有“大小”列（真实反馈：以前只能看到书名、看不到文件大小）。"""
+        self.ctx.db.record_download(book_id="1", book_hash="a", extension="epub", title="书一", author="作者",
+                                    filesize=1024 * 1024)
+        self.app.show_page("home")
+        self.app._refresh_home_recent()
+        row = next(iter(self.app.home_recent_table.tree.get_children()))
+        self.assertEqual(self.app.home_recent_table.tree.set(row, "size"), "1.00 MB")
+
+        books = [Book(id="7", hash="n7", title="新书", author="作者", extension="pdf", filesize=2 * 1024 * 1024)]
+        with mock.patch.object(self.ctx.newbooks, "fetch_today",
+                               return_value=SearchPage(books=books, page=1, total_pages=1, total_items=1)):
+            self.app._refresh_home_newbooks()
+            self.assertTrue(self._wait_until(lambda: self.app.home_new_table.tree.get_children()))
+        self.assertEqual(self.app.home_new_table.tree.set("hn-7-n7", "size"), "2.00 MB")
+
+    def test_remaining_card_has_soft_quota_bar(self):
+        """剩余额度卡片：>50 绿、10–50 黄、<10 红，颜色取自色板里的柔和色。"""
+        from zlib_dl.gui import theme
+        from zlib_dl.gui.home_view import quota_bar_color, quota_bar_ratio
+
+        self.app.show_page("home")
+        canvas = getattr(self.app.home_card_frames["remaining"], "bar_canvas", None)
+        self.assertIsNotNone(canvas, "“账户剩余额度”卡片应有进度条")
+        self.assertEqual(quota_bar_color(68), "quota_ok")
+        self.assertEqual(quota_bar_color(30), "quota_low")
+        self.assertEqual(quota_bar_color(5), "quota_danger")
+        self.assertAlmostEqual(quota_bar_ratio(68, 100), 0.68)
+        self.assertAlmostEqual(quota_bar_ratio(68, 0), 0.68, msg="额度上限未知时按 100 的刻度")
+
+        self.app._quota_bar_values = (68, 100)
+        self.app._render_home_quota_bar()
+        items = canvas.find_all()
+        self.assertEqual(len(items), 2, "应有一条灰色轨道和一条彩色填充")
+        self.assertEqual(canvas.itemcget(items[1], "fill"), theme.PALETTE["quota_ok"])
+        self.app._quota_bar_values = (30, 100)
+        self.app._render_home_quota_bar()
+        self.assertEqual(canvas.itemcget(canvas.find_all()[1], "fill"), theme.PALETTE["quota_low"])
+        self.app._quota_bar_values = (0, 100)
+        self.app._render_home_quota_bar()
+        self.assertEqual(len(canvas.find_all()), 1, "额度为 0 时只留灰色轨道")
+
+        # 深色主题下也要换成相应的柔和色
+        theme.apply_palette("dark")
+        try:
+            self.app._quota_bar_values = (68, 100)
+            self.app._render_home_quota_bar()
+            self.assertEqual(canvas.cget("bg"), theme.PALETTE["surface"])
+            self.assertEqual(canvas.itemcget(canvas.find_all()[1], "fill"), theme.PALETTE["quota_ok"])
+        finally:
+            theme.apply_palette("light")
+            self.app._render_home_quota_bar()
 
 
 if __name__ == "__main__":

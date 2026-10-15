@@ -55,6 +55,10 @@ LIGHT = {
     "danger_border": "#e6c3bd",
     "success": "#3a7a4c",
     "warning": "#a66a18",
+    # 剩余额度进度条：比状态色更柔和的绿/黄/红，避免大面积色块扎眼
+    "quota_ok": "#7ea98b",
+    "quota_low": "#cfae66",
+    "quota_danger": "#c78c82",
     # 墨色侧栏
     "sidebar": "#1e2728",
     "sidebar_hover": "#293536",
@@ -101,6 +105,10 @@ DARK = {
     "danger_border": "#6a3d36",
     "success": "#7dbb8e",
     "warning": "#d9a455",
+    # 剩余额度进度条：比状态色更柔和的绿/黄/红，避免大面积色块扎眼
+    "quota_ok": "#6f9c80",
+    "quota_low": "#bd9a55",
+    "quota_danger": "#b17d6f",
     "sidebar": "#121514",
     "sidebar_hover": "#1b201f",
     "sidebar_pressed": "#212726",

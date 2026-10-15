@@ -26,6 +26,7 @@ from zlib_dl.netutil import (
     clean_library_suffix,
     filename_from_url,
     human_size,
+    human_speed,
     parse_size_text,
     retry_delay,
     sanitize_filename,
@@ -83,6 +84,15 @@ class SizeTest(unittest.TestCase):
         self.assertEqual(parse_size_text("bogus"), 0)
         self.assertEqual(human_size(1024), "1.00 KB")
         self.assertEqual(human_size(0), "")
+
+    def test_human_speed_keeps_slow_speeds_visible(self):
+        # 真实反馈：20 KB/s 曾按 MB/s 显示成“0.0 MB/s”，看起来像卡死
+        self.assertEqual(human_speed(20 * 1024), "20 KB/s")
+        self.assertEqual(human_speed(512), "512 B/s")
+        self.assertEqual(human_speed(0.5), "0.5 B/s")
+        self.assertEqual(human_speed(2 * 1024 ** 2), "2.0 MB/s")
+        self.assertEqual(human_speed(0), "")
+        self.assertEqual(human_speed(-5), "")
 
     def test_retry_delay(self):
         self.assertEqual(retry_delay(1, base=1.0), 1.0)

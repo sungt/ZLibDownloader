@@ -89,6 +89,12 @@ def show_detail(host, book):
             command=lambda: host.reveal_file(path), state='normal' if path else 'disabled')
         local_menu.add_command(label='打开书目链接', command=lambda: host.open_book_page(selected_book))
         local_menu.add_command(label='打开豆瓣链接', command=lambda: host.open_douban_page(selected_book))
+        local_menu.add_command(label='按书名搜索', command=lambda: host.search_by_book_title(selected_book),
+                               state='normal' if (selected_book.title or '').strip() else 'disabled')
+        related = host.ctx.db.downloads_for_book(selected_book.id, selected_book.title, selected_book.author)
+        local_menu.add_command(label='查看已下载的文件（%d 个）…' % len(related),
+                               command=lambda: host.show_downloaded_files(selected_book, records=related),
+                               state='normal' if related else 'disabled')
         local_menu.add_command(label='复制书名', command=lambda: host._copy_book_titles([selected_book]))
         local_menu.add_command(label='复制简介（当前显示）', command=copy_description)
         try:

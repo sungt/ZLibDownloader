@@ -3,6 +3,7 @@ import ctypes
 import os
 import tempfile
 import threading
+import tkinter as tk
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +64,28 @@ class FeedbackGuiTest(unittest.TestCase):
         tree.event_generate('<B1-Motion>', x=x + delta, y=12, state=256)
         tree.event_generate('<ButtonRelease-1>', x=x + delta, y=12)
         self._pump(.04)
+
+    def heading_x(self, tree, column, y=12):
+        positions = [x for x in range(1, tree.winfo_width())
+                     if tree.identify_region(x, y) == 'heading'
+                     and tree.column(tree.identify_column(x), 'id') == column]
+        self.assertTrue(positions, '表头应在窗口内：' + column)
+        return positions[len(positions) // 2]
+
+    def drag_heading(self, table, column, onto):
+        """按住表头拖到另一列上：全程只发一次 B1-Motion，实时换位一次。"""
+        tree = table.tree
+        start, target = self.heading_x(tree, column), self.heading_x(tree, onto)
+        tree.event_generate('<ButtonPress-1>', x=start, y=12)
+        tree.event_generate('<B1-Motion>', x=target, y=12, state=256)
+        tree.event_generate('<ButtonRelease-1>', x=target, y=12)
+        self._pump(.05)
+
+    def visible(self, table):
+        columns = table.tree.cget('displaycolumns')
+        if columns in (('#all',), '#all') or not columns:
+            return [key for key, _, _ in table.columns]
+        return list(columns)
 
     def task(self, number, *, completed=False):
         book = Book(id=str(number), hash='a' + str(number), title='书目' + str(number), author='作者', extension='epub')
@@ -125,6 +148,97 @@ class FeedbackGuiTest(unittest.TestCase):
                 self.root.geometry('1480x820')
                 self._pump(.04)
                 self.assertEqual(table.tree.column('title', 'width'), after)
+
+    def test_heading_drag_reorders_columns_on_all_main_tables_and_saves(self):
+        """所有窗口的列表都能按住表头拖动调整列的位置，松手后按页面保存。"""
+        self._pump(.25)
+        pages = ['search', 'newbooks', 'home', 'home', 'history', 'queue', 'library']
+        keys = ['search', 'newbooks', 'home_new', 'home_recent', 'history', 'queue', 'library']
+        for page, key, (table, getter, source) in zip(pages, keys, self.app._book_tables):
+            with self.subTest(page=page, key=key):
+                self.show(page)
+                before = self.visible(table)
+                self.assertGreaterEqual(len(before), 4)
+                prefix, moved, onto = before[0], before[1], before[2]
+                self.drag_heading(table, moved, onto)
+                after = self.visible(table)
+                self.assertEqual(after[:3], [prefix, onto, moved], '拖动表头应交换这两列的位置')
+                self.assertEqual(after[3:], before[3:], '其余列顺序不应受影响')
+                saved = self.ctx.settings.table_layouts[key]
+                self.assertEqual(saved['columns'][:3], [prefix, onto, moved], '列序应按页面保存')
+
+    def test_heading_click_still_sorts_and_real_drag_does_not(self):
+        """按表头排序 / 全选的手感不变：没拖动时释放照常触发，换过位置就不再触发。"""
+        window = tk.Toplevel(self.root)
+        window.geometry('900x320')
+        window.deiconify()
+        self._pump(.08)
+        table = DataTable(window, columns=[('checked', '选择', 44), ('title', '书名', 200),
+                                           ('author', '作者', 120), ('size', '大小', 80)], height=5)
+        table.frame.pack(fill='both', expand=True)
+        self._pump(.04)
+        calls = []
+        table.tree.heading('title', command=lambda: calls.append('title'))
+        table.tree.heading('author', command=lambda: calls.append('author'))
+        table.tree.heading('checked', command=lambda: calls.append('checked'))
+        x = self.heading_x(table.tree, 'title')
+        table.tree.event_generate('<ButtonPress-1>', x=x, y=12)
+        table.tree.event_generate('<ButtonRelease-1>', x=x, y=12)
+        self._pump(.03)
+        self.assertEqual(calls, ['title'], '单击表头应照常排序')
+        # 手抖几像素仍算点击，不会误换列序
+        table.tree.event_generate('<ButtonPress-1>', x=x, y=12)
+        table.tree.event_generate('<B1-Motion>', x=x + 4, y=12, state=256)
+        table.tree.event_generate('<ButtonRelease-1>', x=x + 4, y=12)
+        self._pump(.03)
+        self.assertEqual(calls, ['title', 'title'])
+        self.assertEqual(self.visible(table)[:4], ['checked', 'title', 'author', 'size'])
+        # 真正拖动换位：这次释放不再排序
+        self.drag_heading(table, 'title', 'author')
+        self.assertEqual(calls, ['title', 'title'], '拖动换位后不应再触发排序')
+        self.assertEqual(self.visible(table)[:3], ['checked', 'author', 'title'])
+        # “选择”列不能换位；拖它不该被当成点击全选，单击仍可全选
+        self.drag_heading(table, 'checked', 'title')
+        self.assertEqual(calls, ['title', 'title'], '拖动“选择”列表头不应触发全选')
+        self.assertEqual(self.visible(table)[:4], ['checked', 'author', 'title', 'size'])
+        checked_x = self.heading_x(table.tree, 'checked')
+        table.tree.event_generate('<ButtonPress-1>', x=checked_x, y=12)
+        table.tree.event_generate('<ButtonRelease-1>', x=checked_x, y=12)
+        self._pump(.03)
+        self.assertEqual(calls, ['title', 'title', 'checked'], '单击“选择”列表头仍应全选')
+        window.destroy()
+
+    def test_checked_column_stays_first_and_order_survives_restart(self):
+        window = tk.Toplevel(self.root)
+        window.geometry('900x360')
+        window.deiconify()
+        self._pump(.08)
+        columns = [('checked', '选择', 44), ('title', '书名', 160), ('author', '作者', 120), ('size', '大小', 80)]
+        table = DataTable(window, columns=columns, height=5)
+        table.frame.pack(fill='both', expand=True)
+        self._pump(.04)
+        self.drag_heading(table, 'checked', 'title')   # “选择”列不能被拖走
+        self.assertEqual(self.visible(table), ['checked', 'title', 'author', 'size'])
+        self.drag_heading(table, 'size', 'checked')    # 别的列只能落在“选择”列右边
+        self.assertEqual(self.visible(table), ['checked', 'size', 'title', 'author'])
+        saved = table.layout()
+        again = DataTable(window, columns=columns, height=5)
+        again.configure_layout([key for key, _, _ in columns], saved=saved)
+        again.frame.pack(fill='both', expand=True)
+        self._pump(.04)
+        self.assertEqual(self.visible(again), ['checked', 'size', 'title', 'author'], '重启后应恢复自定义列序')
+        # 没有 #0 图片列的弹窗列表（已下载的文件、刷新记录等）同样支持
+        table.frame.pack_forget()
+        again.frame.pack_forget()
+        self._pump(.05)
+        plain = DataTable(window, columns=[('state', '状态', 84), ('title', '书名', 210),
+                                           ('size', '大小', 80), ('path', '文件路径', 240)],
+                          height=4, show_tree=False)
+        plain.frame.pack(fill='both', expand=True)
+        self._pump(.04)
+        self.drag_heading(plain, 'path', 'state')
+        self.assertEqual(self.visible(plain)[:2], ['path', 'state'])
+        window.destroy()
 
     def test_column_width_dialog_validates_and_restores_saved_width(self):
         self.show('search')

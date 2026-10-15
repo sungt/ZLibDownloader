@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from tests.zlib import test_gui_smoke as gui_fixture
 from zlib_dl.epub_reader import (
@@ -189,10 +190,14 @@ class LoadPreviewTest(unittest.TestCase):
 
 @unittest.skipUnless(gui_fixture.HAVE_TK, "需要 Tk 图形环境")
 class EpubPreviewDialogTest(unittest.TestCase):
-    setUp = gui_fixture.GuiSmokeTest.setUp
     tearDown = gui_fixture.GuiSmokeTest.tearDown
     _pump = gui_fixture.GuiSmokeTest._pump
     _wait_until = gui_fixture.GuiSmokeTest._wait_until
+
+    def setUp(self):
+        gui_fixture.GuiSmokeTest.setUp(self)
+        # “解析失败”按设计会弹错误框；测试里拦掉，否则模态窗会挂住整套回归（本地环境曾复现）。
+        self.enterContext(mock.patch("tkinter.messagebox.showerror"))
 
     def build_book(self):
         path = Path(self._tmp.name) / "preview.epub"

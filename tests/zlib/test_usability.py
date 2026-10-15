@@ -417,6 +417,19 @@ class UsabilityGuiTest(unittest.TestCase):
         self.app.search_year_filter.set("全部")
         self.assertEqual(len(self.app.filter_page_size(books, (0, 0))), 2)
 
+    def test_advanced_search_clear_button_empties_all_inputs(self):
+        """高级筛选“清空条件”一键清掉全部输入与年份筛选（真实反馈）。"""
+        self.show("search")
+        self.app.toggle_advanced_search()
+        for key, value in (("title", "三体"), ("author", "刘慈欣"), ("isbn", "9787"),
+                           ("year_from", "2000"), ("year_to", "2025"),
+                           ("extension", "EPUB"), ("min_size", "1"), ("max_size", "20")):
+            self.app._search_advanced[key].set(value)
+        self.app.search_year_filter.set("只看无年份")
+        self.app.search_advanced_clear.invoke()
+        self.assertEqual([var.get() for var in self.app._search_advanced.values()], [""] * 8)
+        self.assertEqual(self.app.search_year_filter.get(), "全部")
+
     def test_library_year_filter_updates_list(self):
         self.ctx.db.record_download(book_id="1", book_hash="a", extension="epub", title="有年", author="", year="2005")
         self.ctx.db.record_download(book_id="2", book_hash="b", extension="epub", title="无年", author="")

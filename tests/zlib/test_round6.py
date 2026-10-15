@@ -58,6 +58,52 @@ class JumpQueueTest(ManagerTestCase):
         self.assertEqual(self.manager.jump_queue(["run", "done", "missing"]), 0)
         self.assertEqual(self.manager.queue.get("run").status, TaskStatus.DOWNLOADING.value)
 
+    def test_jump_lands_right_after_running_and_stays_below_finished(self):
+        """插队紧跟正在下载的任务之后，不越过已完成记录跑到整个列表的最上面。"""
+        self.add("done", status=TaskStatus.COMPLETED.value)
+        self.add("old", status=TaskStatus.COMPLETED.value)
+        running = self.add("run", status=TaskStatus.DOWNLOADING.value)
+        self.manager.queue._running.add(running.id)
+        self.add("a")
+        self.add("b")
+        self.assertEqual(self.manager.jump_queue(["b"]), 1)
+        order = [t.id for t in sorted(self.manager.queue.all(), key=lambda item: item.priority)]
+        self.assertEqual(order, ["done", "old", "run", "b", "a"], "已完成记录仍在上面，插队任务紧跟下载任务之后")
+        # 正在下载的不受影响，插队任务仍是下一个被领取的
+        import threading
+        self.assertEqual(self.manager.queue.claim_waiting(threading.Event()).id, "b")
+
+    def test_jump_without_running_tasks_stays_below_finished(self):
+        """没有任务在下载时插到待下载队列最前，同样不越过已完成记录。"""
+        self.add("done", status=TaskStatus.COMPLETED.value)
+        self.add("a")
+        self.add("b")
+        self.manager.jump_queue(["b"])
+        order = [t.id for t in sorted(self.manager.queue.all(), key=lambda item: item.priority)]
+        self.assertEqual(order, ["done", "b", "a"])
+
+    def test_multiple_jump_keeps_order_and_lands_after_running(self):
+        self.add("done", status=TaskStatus.COMPLETED.value)
+        running = self.add("run", status=TaskStatus.DOWNLOADING.value)
+        self.manager.queue._running.add(running.id)
+        for name in "abcd":
+            self.add(name)
+        self.assertEqual(self.manager.jump_queue(["d", "b"]), 2)
+        order = [t.id for t in sorted(self.manager.queue.all(), key=lambda item: item.priority)]
+        self.assertEqual(order, ["done", "run", "d", "b", "a", "c"])
+
+    def test_jump_with_two_running_tasks_lands_after_the_last(self):
+        """多账户并发时插队任务跟在最后一本正在下载的任务之后。"""
+        self.add("done", status=TaskStatus.COMPLETED.value)
+        run1 = self.add("run1", status=TaskStatus.DOWNLOADING.value)
+        self.add("wait")
+        run2 = self.add("run2", status=TaskStatus.DOWNLOADING.value)
+        self.manager.queue._running.update({run1.id, run2.id})
+        self.add("b")
+        self.manager.jump_queue(["b"])
+        order = [t.id for t in sorted(self.manager.queue.all(), key=lambda item: item.priority)]
+        self.assertEqual(order, ["done", "run1", "wait", "run2", "b"])
+
 
 @unittest.skipUnless(gui_fixture.HAVE_TK, "需要 tkinter 与图形显示环境")
 class Round6GuiTest(unittest.TestCase):
@@ -131,6 +177,54 @@ class Round6GuiTest(unittest.TestCase):
             self.app.jump_queue_tasks([task.id])
         jump.assert_called_once_with([task.id])
         self.assertIn("已插队 1 本", self.app._toast.text())
+
+    def test_queue_jump_lands_below_finished_and_after_downloading(self):
+        """插队任务显示在已完成记录之下、正在下载的任务之后，而不是整个列表的最上面。"""
+        def task(number, status):
+            book = Book(id=str(number), hash="h%d" % number, title="书%d" % number, author="甲", extension="epub")
+            item = self.ctx.downloads.prepare_task(book)
+            self.ctx.downloads.queue.add(item)
+            self.ctx.downloads.queue.update(item.id, status=status)
+            return item
+
+        task(1, TaskStatus.COMPLETED.value)
+        running = task(2, TaskStatus.DOWNLOADING.value)
+        self.ctx.downloads.queue._running.add(running.id)
+        task(3, TaskStatus.WAITING.value)
+        waiting = task(4, TaskStatus.WAITING.value)
+        self.app.show_page("queue")
+        self.app._reload_queue_table()
+        table = self.app.queue_table
+        titles = lambda: [table.tree.set(row, "title") for row in table.tree.get_children()]
+        self.assertEqual(titles(), ["书1", "书2", "书3", "书4"])
+        self.assertEqual(self.ctx.downloads.jump_queue([waiting.id]), 1)
+        self.app._reload_queue_table()
+        self.assertEqual(titles(), ["书1", "书2", "书4", "书3"], "已完成的书仍在上面，插队书紧跟下载书之后")
+
+    def test_queue_keeps_finished_above_active_even_with_legacy_jump_priority(self):
+        """旧版插队留下的低优先级不能把正在下载 / 等待的任务顶到已完成记录上面，
+        未完成任务统一排在窗口底部，进入队列页自动滚动到底部就能看到。"""
+        def task(number, status):
+            book = Book(id=str(number), hash="h%d" % number, title="书%d" % number, author="甲", extension="epub")
+            item = self.ctx.downloads.prepare_task(book)
+            self.ctx.downloads.queue.add(item)
+            self.ctx.downloads.queue.update(item.id, status=status)
+            return item
+
+        task(1, TaskStatus.COMPLETED.value)
+        task(2, TaskStatus.COMPLETED.value)
+        waiting_a = task(3, TaskStatus.WAITING.value)
+        running = task(4, TaskStatus.DOWNLOADING.value)
+        waiting_b = task(5, TaskStatus.WAITING.value)
+        self.ctx.downloads.queue._running.add(running.id)
+        for item, priority in ((waiting_a, -1), (running, -2), (waiting_b, 0)):
+            self.ctx.downloads.queue.update(item.id, priority=priority)
+        self.app.show_page("queue")
+        self.app._reload_queue_table()
+        table = self.app.queue_table
+        self.assertEqual([table.tree.set(row, "title") for row in table.tree.get_children()],
+                         ["书1", "书2", "书4", "书3", "书5"],
+                         "已完成留在上面，未完成按优先级排在底部，下载中的仍在其前")
 
 
 class SimpleAccount:

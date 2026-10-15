@@ -135,6 +135,23 @@ def human_size(num_bytes: int) -> str:
     return "%d B" % num_bytes
 
 
+def human_speed(bytes_per_second: float) -> str:
+    """下载速度文本（队列“速度”列）：按单位自动切换，慢速不会显示成 0.0 MB/s。
+
+    小于 1 KB/s 用 B/s、小于 1 MB/s 用 KB/s，避免 20 KB/s 被四舍五入成
+    “0.0 MB/s”看起来像卡死；0 或负数返回空串，由调用方决定占位符。
+    """
+    if not bytes_per_second or bytes_per_second <= 0:
+        return ""
+    if bytes_per_second < 1024:
+        return "%.1f B/s" % bytes_per_second if bytes_per_second < 10 else "%d B/s" % int(bytes_per_second)
+    if bytes_per_second < 1024 ** 2:
+        return "%.0f KB/s" % (bytes_per_second / 1024)
+    if bytes_per_second < 1024 ** 3:
+        return "%.1f MB/s" % (bytes_per_second / 1024 ** 2)
+    return "%.2f GB/s" % (bytes_per_second / 1024 ** 3)
+
+
 def parse_size_text(text: str) -> int:
     """把 "1.29 MB" / "748 KB" / "1936779" 转成字节数（失败返回 0）。"""
     if not text:

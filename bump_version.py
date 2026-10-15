@@ -7,8 +7,8 @@
     python bump_version.py --check          # 只检查五处是否一致，不改动
 
 五处位置（tests/zlib/test_release.py 会逐一校验）：
-    zlib_dl/config.py 的 APP_VERSION
-    docs/version.json 的 version
+    zlib_dl/config.py 的 APP_VERSION 与 BUILD_DATE（构建日期唯一来源）
+    docs/version.json 的 version / build_date
     README_ZLIB.txt 第一行
     docs/使用说明.txt 第一行
     docs/更新记录.txt 第一行（最新一条在最上面）
@@ -79,8 +79,10 @@ def check(root: str = ROOT) -> int:
     spec.loader.exec_module(module)
     app_version = module.APP_VERSION
     places = {}
+    payload = None
     try:
-        places["docs/version.json"] = json.loads(read_bytes(root, "docs", "version.json"))["version"]
+        payload = json.loads(read_bytes(root, "docs", "version.json"))
+        places["docs/version.json"] = payload["version"]
     except Exception as exc:  # noqa: BLE001
         places["docs/version.json"] = "<读取失败：%s>" % exc
     for name in VERSION_FILES:
@@ -92,10 +94,19 @@ def check(root: str = ROOT) -> int:
     print("zlib_dl/config.py：%s" % app_version)
     for name, value in places.items():
         print("  %-24s %s%s" % (name, value, "" if value == app_version else "   ← 不一致"))
+    if payload is not None:
+        # 构建日期只以 config.py 的 BUILD_DATE 为准（关于页/诊断读它），version.json 必须一致
+        app_date = getattr(module, "BUILD_DATE", "")
+        build_date = str(payload.get("build_date") or "")
+        print("zlib_dl/config.py BUILD_DATE：%s" % app_date)
+        print("  %-24s %s%s" % ("docs/version.json build_date", build_date,
+                                  "" if build_date == app_date else "   ← 不一致"))
+        if build_date != app_date:
+            bad["docs/version.json build_date"] = build_date
     if bad:
-        print("\n版本号不一致：请运行 python bump_version.py %s" % app_version)
+        print("\n版本号/构建日期不一致：请运行 python bump_version.py %s" % app_version)
         return 1
-    print("\n五处版本号一致。")
+    print("\n五处版本号与构建日期一致。")
     return 0
 
 
@@ -103,13 +114,17 @@ def bump(version: str, build_date: str, root: str = ROOT) -> None:
     if not VERSION_RE.match(version):
         raise SystemExit("版本号格式应为 x.y.z，例如 1.9.9")
 
-    # 1) config.py：只替换第一个 APP_VERSION 的引号内容，其余保持原样
+    # 1) config.py：替换第一个 APP_VERSION 与 BUILD_DATE 的引号内容，其余保持原样
     text, bom, nl = decode(read_bytes(root, "zlib_dl", "config.py"))
     text = text.replace("\r\n", "\n")
     new_text, count = re.subn(r'(^APP_VERSION\s*=\s*")[^"]+(")', r"\g<1>%s\g<2>" % version, text,
                               count=1, flags=re.MULTILINE)
     if not count:
         raise SystemExit("zlib_dl/config.py 里找不到 APP_VERSION")
+    new_text, date_count = re.subn(r'(^BUILD_DATE\s*=\s*")[^"]+(")', r"\g<1>%s\g<2>" % build_date,
+                                   new_text, count=1, flags=re.MULTILINE)
+    if not date_count:
+        raise SystemExit("zlib_dl/config.py 里找不到 BUILD_DATE")
     write_bytes(os.path.join(root, "zlib_dl", "config.py"),
                 (bom + new_text.replace("\n", nl)).encode("utf-8"))
     print("已更新 zlib_dl/config.py")

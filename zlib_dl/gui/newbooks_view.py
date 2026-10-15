@@ -369,11 +369,19 @@ class NewBooksMixin:
         self.show_book_detail_dialog(book)
 
     def _newbooks_double_click(self, event) -> None:
-        if self.newbooks_table.tree.identify_column(event.x) == '#1':
+        tree = self.newbooks_table.tree
+        column = tree.identify_column(event.x)
+        if column == '#1':
             return 'break'
-        iid = self.newbooks_table.tree.identify_row(event.y)
+        iid = tree.identify_row(event.y)
         book = self._newbooks_books.get(iid)
         if book is not None:
+            # “下载状态”列双击 = 查看这本书到底下载了哪些文件；没有记录时仍打开图书详情。
+            if column and tree.column(column, 'id') == 'status':
+                records = self.ctx.db.downloads_for_book(book.id, book.title, book.author)
+                if records:
+                    self.show_downloaded_files(book, records=records)
+                    return 'break'
             self.show_book_detail_dialog(book)
         return 'break'
 

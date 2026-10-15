@@ -13,19 +13,38 @@ from ..models import normalize_year
 from ..netutil import human_size
 from ..services.douban import text_for
 from .widgets import action_button, DataTable, book_iid, card, language_label
+from .theme import PALETTE as P, on_theme_change
 from .newbooks_view import _first_seen_text
 from .table_tools import deletion_rows
 
 RECENT_COLUMNS = [
     ("time", "时间", 130), ("title", "书名", 220), ("author", "作者", 120), ("douban_rating", "豆瓣评分", 72),
     ("year", "年份", 56),
-    ("extension", "格式", 56), ("account", "账号", 100),
+    ("extension", "格式", 56), ("size", "大小", 80), ("account", "账号", 100),
 ]
 TODAY_COLUMNS = [
     ("title", "书名", 220), ("author", "作者", 120), ("douban_rating", "豆瓣评分", 72), ("year", "年份", 56),
     ("language", "语言", 90),
-    ("extension", "格式", 56), ("date", "首次发现", 118),
+    ("extension", "格式", 56), ("size", "大小", 80), ("date", "首次发现", 118),
 ]
+
+QUOTA_BAR_FALLBACK_SCALE = 100.0   # 额度还没刷新（上限未知）时，按百分制的刻度画
+
+
+def quota_bar_color(remaining: int) -> str:
+    """剩余额度配色：大于 50 绿、10–50 黄、小于 10 红（色板里的柔和色）。"""
+    if remaining > 50:
+        return "quota_ok"
+    if remaining >= 10:
+        return "quota_low"
+    return "quota_danger"
+
+
+def quota_bar_ratio(remaining: int, capacity: int) -> float:
+    """进度条填充比例：按账户今日额度上限算，上限未知时按 100 的刻度，最多画满。"""
+    if remaining <= 0:
+        return 0.0
+    return min(1.0, remaining / float(capacity if capacity > 0 else QUOTA_BAR_FALLBACK_SCALE))
 
 
 class HomeMixin:
@@ -44,7 +63,7 @@ class HomeMixin:
             ("accounts_total", "账户总数"), ("accounts_usable", "可用账户"),
             ("remaining", "账户剩余额度"), ("today_downloads", "本程序今日完成"),
         ]):
-            frame, value = card(cards, title)
+            frame, value = card(cards, title, bar=(key == "remaining"))
             frame.grid(row=0, column=index, sticky="nsew", padx=(0, 10))
             cards.columnconfigure(index, weight=1, uniform="card")
             self.home_cards[key] = value
@@ -52,6 +71,10 @@ class HomeMixin:
         for key in ("accounts_total", "accounts_usable", "remaining"):
             self._bind_card(self.home_card_frames[key], lambda event: self.show_page("accounts"))
         self._bind_card(self.home_card_frames["today_downloads"], self._home_show_today_done)
+        bar_canvas = getattr(self.home_card_frames["remaining"], "bar_canvas", None)
+        if bar_canvas is not None:
+            bar_canvas.bind("<Configure>", lambda event: self._render_home_quota_bar())
+            on_theme_change(self._render_home_quota_bar)
 
         cards2 = ttk.Frame(parent)
         cards2.pack(fill="x", pady=(0, 8))
@@ -137,6 +160,11 @@ class HomeMixin:
             }
             for key, value in values.items():
                 self.home_cards[key].configure(text='未知' if key == 'remaining' and value < 0 else str(value))
+            remaining = int(stats.get('remaining') or 0)
+            capacity = sum(account.record.downloads_limit for account in self.ctx.accounts.enabled_accounts()
+                           if account.record.downloads_limit > 0)
+            self._quota_bar_values = (remaining, capacity)
+            self._render_home_quota_bar()
             # 卡片可点但没有提示：鼠标悬停显示将要去哪里
             for key, hint in self.HOME_CARD_HINTS.items():
                 frame = self.home_card_frames.get(key)
@@ -144,6 +172,22 @@ class HomeMixin:
                     self._set_card_tooltip(frame, hint)
         except Exception as exc:  # noqa: BLE001
             log.debug("首页统计刷新失败：%s", exc)
+
+    def _render_home_quota_bar(self) -> None:
+        """重画“账户剩余额度”卡片底部的进度条：剩余越少颜色越警示，未知只留灰色轨道。"""
+        frame = self.home_card_frames.get("remaining")
+        canvas = getattr(frame, "bar_canvas", None)
+        if canvas is None:
+            return
+        remaining, capacity = getattr(self, "_quota_bar_values", (-1, 0))
+        canvas.configure(bg=P["surface"])
+        canvas.delete("all")
+        width = max(int(canvas.winfo_width()), 1)
+        height = max(int(canvas.cget("height")), 1)
+        canvas.create_rectangle(0, 0, width, height, fill=P["subtle"], outline="")
+        if remaining > 0:
+            filled = min(width, max(2, int(round(width * quota_bar_ratio(remaining, capacity)))))
+            canvas.create_rectangle(0, 0, filled, height, fill=P[quota_bar_color(remaining)], outline="")
 
     HOME_CARD_HINTS = {
         "accounts_total": "单击：打开账户管理",
@@ -211,7 +255,8 @@ class HomeMixin:
             tags = ("odd",) if index % 2 else ()
             self.home_recent_table.add((entry.downloaded_at, entry.title, entry.author,
                                         text_for(entry.title, entry.author), entry.year,
-                                        (entry.extension or "").upper(), entry.account_name),
+                                        (entry.extension or "").upper(), human_size(entry.filesize),
+                                        entry.account_name),
                                        iid=iid, tags=tags, text="书")
         self._schedule_douban_ratings()
 
@@ -234,7 +279,9 @@ class HomeMixin:
                 self.home_new_table.add((book.title, book.author, text_for(book.title, book.author),
                                          normalize_year(book.year),
                                          language_label(book),
-                                         book.display_extension, _first_seen_text(self.ctx.newbooks.arrival(book.id))),
+                                         book.display_extension,
+                                         book.filesize_string or human_size(book.filesize),
+                                         _first_seen_text(self.ctx.newbooks.arrival(book.id))),
                                         iid=iid, tags=tags, text="新")
                 cover_pairs.append((book.cover, iid))
             self.home_new_status.set("共 %s 本（%s，新出现的在前）" % (page.total_items or '未知', "缓存" if page.from_cache else "本次结果"))

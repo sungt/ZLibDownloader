@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 from urllib.parse import urlencode
 
+from ..logs import log
 from ..models import Book, TaskStatus
 from .icons import button_icon
 from .theme import PALETTE
@@ -99,6 +100,27 @@ class BookActionsMixin:
             return
         self.open_url('https://search.douban.com/book/subject_search?' +
                       urlencode({'search_text': query, 'cat': '1001'}))
+
+    def search_by_book_title(self, book) -> None:
+        """按书名到搜索页重新搜索。
+
+        书名只放进搜索框，并清掉会与关键词合并或过滤结果的高级条件（书名/作者/ISBN、
+        年份、格式、大小范围），保证搜的就是这本书；语言与服务器排序保持用户当前选择。
+        """
+        title = (book.title or '').strip()
+        if not title:
+            self.toast('这本书没有书名，无法按书名搜索。', 'warning')
+            return
+        self.search_var.set(title)
+        self.clear_advanced_search(notify=False)
+        self.show_page('search')
+        self.do_search(1)
+        log.info('按书名搜索：%s', title)
+
+    def show_downloaded_files(self, book, *, records=None):
+        """打开“已下载文件明细”：列出这本书相关的全部本地文件，可逐条定位。"""
+        from .downloaded_files import show_downloaded_files
+        return show_downloaded_files(self, book, records=records)
 
     @staticmethod
     def _book_from_record(record):
@@ -228,10 +250,16 @@ class BookActionsMixin:
         command('暂存到跨页清单', 'queue', lambda: self.stage_books(chosen))
         command("打开书目链接", "external", lambda: self.open_book_page(clicked))
         command('打开豆瓣链接', 'external', lambda: self.open_douban_page(clicked))
+        command('按书名搜索', 'search', lambda: self.search_by_book_title(clicked),
+                state='normal' if (clicked.title or '').strip() else 'disabled')
         command("复制书名", "copy", lambda: self._copy_book_titles(chosen))
         menu.add_separator()
         command("取消选择", "close", lambda: self._clear_book_selection(table))
         menu.add_separator()
+        related = self.ctx.db.downloads_for_book(clicked.id, clicked.title, clicked.author)
+        command('查看已下载的文件（%d 个）…' % len(related), 'file',
+                lambda: self.show_downloaded_files(clicked, records=related),
+                state='normal' if related else 'disabled')
         path = self._book_saved_path(table, iid, clicked)
         command('打开所在目录并选中文件', 'folder',
                 lambda: self.reveal_file(path), state='normal' if path else 'disabled')

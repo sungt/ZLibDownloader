@@ -83,18 +83,32 @@ class DownloadControlsMixin:
         return bool(task) and task.status in self.JUMPABLE and task.id not in self.queue._running
 
     def jump_queue(self, task_ids):
-        """插队优先下载：把所选任务排到所有未在下载的任务之前（保持所选顺序），
-        待开始、暂停或等待条件的任务同时改为等待，空出下载位时最先开始。
-        不打断正在下载的任务。返回实际插队的任务数。"""
+        """插队优先下载：把所选任务排到正在下载的任务后面、其他等待任务之前，
+        保持所选顺序；不跑到整个队列（含已完成记录）的最上面，也不打断正在下载的任务。
+        待开始、暂停或等待条件的任务同时改为等待，空出下载位时最先开始。返回实际插队的任务数。"""
         with self.queue._cond:
             chosen = [self.queue.get(i) for i in dict.fromkeys(task_ids)]
             chosen = [t for t in chosen if t is not None and t.status in self.JUMPABLE and t.id not in self.queue._running]
             if not chosen:
                 return 0
-            others = [t.priority for t in self.queue.all() if t.id not in {c.id for c in chosen}]
-            start = min(others, default=1) - len(chosen)
-            for offset, task in enumerate(chosen):
-                self.queue.update(task.id, priority=start + offset, retry_at=0.0)   # 用户明确要现在下载：不再等重试间隔
+            chosen_ids = {task.id for task in chosen}
+            order = [t for t in sorted(self.queue.all(), key=lambda item: item.priority) if t.id not in chosen_ids]
+            # 插到正在下载的任务后面、其他等待任务之前（并发下载时跟在最后一本之后）；
+            # 当前没有任务在下载时插到待下载队列的最前。已完成的历史记录留在上面，
+            # 插队任务不会跑到整个列表的最顶端。
+            downloading = (lambda task: task.status == TaskStatus.DOWNLOADING.value
+                           or task.id in self.queue._running)
+            running = [index for index, task in enumerate(order) if downloading(task)]
+            if running:
+                anchor = running[-1] + 1
+            else:
+                anchor = next((index for index, task in enumerate(order) if task.status in self.JUMPABLE), len(order))
+            order[anchor:anchor] = chosen
+            for position, task in enumerate(order, 1):
+                if task.priority != position:
+                    self.queue.update(task.id, priority=position)
+            for task in chosen:
+                self.queue.update(task.id, retry_at=0.0)   # 用户明确要现在下载：不再等重试间隔
                 if task.status != TaskStatus.WAITING.value:
                     self.resume(task.id)
             self.queue._cond.notify_all()

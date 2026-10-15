@@ -44,6 +44,19 @@ class ReleaseConsistencyTest(unittest.TestCase):
                 self.assertEqual(found.group(0), APP_VERSION,
                                  "%s 的版本号与 zlib_dl/config.py 的 APP_VERSION 不一致" % where)
 
+    def test_build_date_is_the_same_everywhere(self):
+        """构建日期只有 config.BUILD_DATE 一个来源（关于页/诊断读它），三处文档必须与它一致。"""
+        from zlib_dl.config import BUILD_DATE
+        self.assertRegex(BUILD_DATE, r"^\d{4}-\d{2}-\d{2}$")
+        payload = json.loads(_read("docs", "version.json"))
+        self.assertEqual(payload["build_date"], BUILD_DATE,
+                         "docs/version.json 的 build_date 与 config.BUILD_DATE 不一致")
+        for name in ("README_ZLIB.txt", "docs/使用说明.txt"):
+            lines = _read(*name.split("/")).splitlines()
+            with self.subTest(where=name):
+                self.assertIn("构建日期：" + BUILD_DATE, lines[1] if len(lines) > 1 else "",
+                              "%s 第二行的构建日期与 config.BUILD_DATE 不一致" % name)
+
     def test_spec_data_files_exist(self):
         """spec 里列出的数据文件和图标都必须存在，否则 PyInstaller 在最后一步才报错。"""
         spec = _read("ZLibraryDownloader.spec")

@@ -276,7 +276,15 @@ def show_refresh_log(host) -> tk.Toplevel:
         if iid not in books_table.tree.selection():
             books_table.tree.selection_set(iid)
         books_table.tree.focus(iid)
+        book = book_from_row(row)
+        related = db.downloads_for_book(book.id, book.title, book.author)
         books_menu.delete(0, "end")
+        books_menu.add_command(label="按书名搜索", command=lambda: host.search_by_book_title(book),
+                               state="normal" if book.title.strip() else "disabled")
+        books_menu.add_command(label="查看已下载的文件（%d 个）…" % len(related),
+                               command=lambda: host.show_downloaded_files(book, records=related),
+                               state="normal" if related else "disabled")
+        books_menu.add_separator()
         books_menu.add_command(label="复制书名", command=lambda: copy_title(row))
         try:
             books_menu.tk_popup(event.x_root, event.y_root)

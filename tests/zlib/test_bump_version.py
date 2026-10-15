@@ -53,7 +53,7 @@ class BumpVersionTest(unittest.TestCase):
         bump_version.bump("1.2.3", "2026-05-06", root=self.root)
         config, _ = self.read("zlib_dl/config.py")
         self.assertIn('APP_VERSION = "1.2.3"', config)
-        self.assertIn('BUILD_DATE = "2026-01-01"', config, "构建日期由 version.json 记录，config 不改")
+        self.assertIn('BUILD_DATE = "2026-05-06"', config, "config.py 的构建日期应与 version.json 同步更新")
         self.assertEqual(json.loads(self.read("docs/version.json")[0])["version"], "1.2.3")
         self.assertEqual(json.loads(self.read("docs/version.json")[0])["build_date"], "2026-05-06")
         for name in ("README_ZLIB.txt", "docs/使用说明.txt", "docs/更新记录.txt"):
@@ -85,6 +85,12 @@ class BumpVersionTest(unittest.TestCase):
         self.write("README_ZLIB.txt", "ZLibraryDownloader v9.9.9（Windows x64）\n构建日期：2026-01-01\n",
                    bom=True, nl="\r\n")
         self.assertEqual(bump_version.check(self.root), 1, "有一处不一致时 --check 应返回非零")
+
+    def test_check_reports_build_date_mismatch(self):
+        """config.py 的 BUILD_DATE 与 version.json 不一致时（关于页与打包记录会互相矛盾）也要报错。"""
+        self.write("zlib_dl/config.py", 'APP_VERSION = "1.0.0"\nBUILD_DATE = "2026-01-02"\n',
+                   bom=False, nl="\r\n")
+        self.assertEqual(bump_version.check(self.root), 1, "构建日期不一致时 --check 也应返回非零")
 
     def test_check_on_real_repository(self):
         """真实仓库当前必须五处一致（test_release 也从另一侧校验）。"""

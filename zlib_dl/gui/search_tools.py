@@ -32,6 +32,17 @@ class SearchToolsMixin:
         year_combo.bind('<<ComboboxSelected>>', lambda e: self._toggle_search_year_filter())
         ttk.Label(self.search_advanced_frame, text='书名 / 作者 / ISBN 合并为服务器关键词；大小仅筛选本页；只看无年份时不发送年份范围。',
                   style="Muted.TLabel").grid(row=2, column=2, columnspan=6, sticky='w', pady=(5, 0))
+        self.search_advanced_clear = action_button(self.search_advanced_frame, text='清空条件', icon='close',
+                                                   command=self.clear_advanced_search)
+        self.search_advanced_clear.grid(row=2, column=8, sticky='e', padx=(8, 0), pady=(5, 0))
+
+    def clear_advanced_search(self, *, notify=True):
+        """一键清空高级筛选的全部输入（含年份筛选），不自动发起搜索。"""
+        for var in self._search_advanced.values():
+            var.set('')
+        self.search_year_filter.set(YEAR_FILTER_LABELS[0])
+        if notify:
+            self.toast('已清空高级筛选条件')
 
     def toggle_advanced_search(self):
         frame = self.search_advanced_frame

@@ -143,7 +143,8 @@ class ButtonAuditTest(unittest.TestCase):
                 if button in (self.app.search_cancel_button, self.app.search_retry_button) and not button.winfo_manager():
                     self.assertFalse(button.winfo_ismapped(), label)  # 仅在搜索等待期间显示。
                     continue
-                contextual = (getattr(self.app, 'search_selected_actions', None), getattr(self.app, 'search_format_tools', None))
+                contextual = (getattr(self.app, 'search_selected_actions', None), getattr(self.app, 'search_format_tools', None),
+                              getattr(self.app, 'search_advanced_frame', None))
                 if button.master in contextual and not button.master.winfo_manager():
                     self.assertFalse(button.winfo_ismapped(), label)  # 操作条按勾选状态切换，下方另行验证。
                     continue

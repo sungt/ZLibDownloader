@@ -516,6 +516,31 @@ class DatabaseManager:
                 "ORDER BY id DESC LIMIT 1", (title.strip(), author.strip())).fetchone()
         return dict(row) if row else None
 
+    def downloads_for_book(self, book_id: str, title: str = "", author: str = "", *,
+                           limit: int = 100) -> List[Dict[str, Any]]:
+        """某本书对应的本机全部已下载文件：同一次上传的各个格式 + 同书名同作者的其它版本。
+
+        界面上的“✓ 已下载其他版本”只说明本地有相关文件，却看不到具体是哪几个；
+        这里按下载时间倒序返回全部匹配记录，供“已下载文件明细”窗口逐条定位。
+        只读，不改变任何记录。
+        """
+        book_id = str(book_id or "").strip()
+        title, author = str(title or "").strip(), str(author or "").strip()
+        clauses, params = [], []
+        if book_id:
+            clauses.append("book_id=?")
+            params.append(book_id)
+        if title and author:
+            clauses.append("(lower(trim(title))=lower(?) AND lower(trim(author))=lower(?))")
+            params.extend([title, author])
+        if not clauses:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM downloads WHERE " + " OR ".join(clauses) +
+                " ORDER BY downloaded_at DESC, id DESC LIMIT ?", (*params, max(1, int(limit)))).fetchall()
+        return [dict(row) for row in rows]
+
     def record_download(self, *, book_id: str, book_hash: str, extension: str, title: str, author: str,
                         language: str = "", filesize: int = 0, file_path: str = "",
                         account_id: str = "", account_name: str = "", event: str = "download", task_id: str = "", cover: str = "",

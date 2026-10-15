@@ -53,8 +53,11 @@ class BookFeaturesTest(unittest.TestCase):
                 self.app._newbooks_page = 4
                 self.app.newbooks_language_var.set(label)
                 combo.event_generate("<<ComboboxSelected>>")
+                # 事件是同步处理的，立刻取本次触发的任务：update() 里的周期回调也会调 run_async，
+                # 晚读 call_args 会拿到别的任务，整套测试繁忙时曾因此偶发失败。
+                job = run_async.call_args
                 self._pump(.02)
-                run_async.call_args.args[0]()
+                job.args[0]()
                 self.assertEqual(fetch.call_args.kwargs["language_filter"], code)
                 self.assertEqual(fetch.call_args.kwargs["page"], 1)
             book = Book(id="99", hash="zz", title="Example", language="Korean", language_classified=config.LANGUAGE_KO)
@@ -63,7 +66,8 @@ class BookFeaturesTest(unittest.TestCase):
             job.kwargs['on_done'](job.args[0]())
             self.assertEqual(self.app.newbooks_table.tree.set("n-99-zz", "language"), "韩文")
             self.app.newbooks_next.invoke()
-            run_async.call_args.args[0]()
+            job = run_async.call_args
+            job.args[0]()
             self.assertEqual(fetch.call_args.kwargs["language_filter"], config.LANGUAGE_KO)
             self.assertEqual(fetch.call_args.kwargs["page"], 2)
 

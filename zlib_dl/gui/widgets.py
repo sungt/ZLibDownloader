@@ -14,7 +14,7 @@ from tkinter import messagebox, ttk
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..models import Book, DownloadTask, TaskStatus, normalize_year
-from ..netutil import human_size
+from ..netutil import human_size, human_speed
 from ..services.douban import text_for
 from .icons import button_icon
 from .theme import (FONT, PALETTE as P, apply_palette, install_elements, install_toplevel_hook,
@@ -412,6 +412,7 @@ class DataTable:
         self._default_widths = {}
         self._manual_widths = False
         self._resize = None
+        self._reorder = None
         self._fit_job = None
         keys = [c[0] for c in self.columns]
         self.tree = _Tree(self.frame, columns=keys, show=("tree headings" if show_tree else "headings"),
@@ -482,6 +483,9 @@ class DataTable:
         self.tree.bind('<ButtonPress-1>', self._resize_begin, add='+')
         self.tree.bind('<B1-Motion>', self._resize_move, add='+')
         self.tree.bind('<ButtonRelease-1>', self._resize_end, add='+')
+        self.tree.bind('<ButtonPress-1>', self._reorder_begin, add='+')
+        self.tree.bind('<B1-Motion>', self._reorder_move, add='+')
+        self.tree.bind('<ButtonRelease-1>', self._reorder_end, add='+')
         self.tree.bind('<Configure>', self._schedule_fit_title, add='+')
         self.tree.bind('<Destroy>', self._cancel_fit_title, add='+')
         from .table_tools import CellTooltip
@@ -509,7 +513,7 @@ class DataTable:
                 visible.insert(0, key)
         if "checked" in visible:
             visible = ["checked"] + [key for key in visible if key != "checked"]
-        self.tree.configure(displaycolumns=visible)
+        self._apply_column_order(visible)
         saved_widths = saved.get("widths") if isinstance(saved.get("widths"), dict) else {}
         self._manual_widths = bool(saved.get('manual_widths', bool(saved_widths)))
         for key, _, _ in self.columns:
@@ -603,6 +607,89 @@ class DataTable:
         self._save_layout()
         return 'break'
 
+    # —— 拖动表头调整列的位置：所有窗口的列表共用 ——
+    # 拖动过程中实时换位（指针压到哪一列就换到哪一列）；没拖动够距离的按下仍算点击，
+    # 表头的排序 / 全选照常触发。“选择”列固定在最左，封面图片列（#0）不参与。
+
+    REORDER_THRESHOLD = 8   # 像素：小于它视为点击，不改列序
+
+    def _visible_columns(self):
+        """当前显示的列，按显示顺序返回；-displaycolumns 为 #all 时返回全部列。"""
+        visible = self.tree.cget('displaycolumns')
+        if visible in (('#all',), '#all') or not visible:
+            return [key for key, _, _ in self.columns]
+        keys = set(self.tree['columns'])
+        return [key for key in visible if key in keys]
+
+    def _reorder_begin(self, event):
+        self._reorder = None
+        if self.tree.identify_region(event.x, event.y) != 'heading':
+            return None
+        column = self.tree.identify_column(event.x)
+        if not column or column == '#0':
+            return None
+        key = self.tree.column(column, 'id')
+        if key not in self._visible_columns():
+            return None
+        # “选择”列固定最左：不能移动，但也要记录拖动，免得拖它时被当成点击全选
+        self._reorder = {'key': key, 'x': event.x, 'moved': False, 'locked': key == 'checked'}
+        return None
+
+    def _reorder_move(self, event):
+        drag = self._reorder
+        if drag is None:
+            return None
+        if not drag['moved']:
+            if abs(event.x - drag['x']) < self.REORDER_THRESHOLD:
+                return None
+            drag['moved'] = True
+            if not drag['locked']:
+                self.tree.configure(cursor='hand2')
+        if drag['locked']:
+            return 'break'      # 锁定的列只记录拖动，不换位
+        return self._move_column(drag['key'], event.x)
+
+    def _move_column(self, key, x):
+        visible = self._visible_columns()
+        if key not in visible or len(visible) < 2:
+            return 'break'
+        column = self.tree.identify_column(x)
+        if column and column != '#0':
+            hover = self.tree.column(column, 'id')
+            if hover == key or hover not in visible:
+                return 'break'
+            target = visible.index(hover)
+        elif x >= self.tree.winfo_width() - 2:
+            target = len(visible) - 1       # 拖到最右侧空白处＝放到最后
+        else:
+            return 'break'
+        if visible[0] == 'checked' and target == 0:
+            target = 1                      # “选择”列固定最左
+        source = visible.index(key)
+        if source == target:
+            return 'break'
+        visible.insert(target, visible.pop(source))
+        self._apply_column_order(visible)
+        return 'break'
+
+    def _apply_column_order(self, visible):
+        self.tree.configure(displaycolumns=visible)
+        # “显示列”菜单与保存都走 _column_order：可见列换成新顺序，隐藏列保持原来的相对位置
+        shown = set(visible)
+        pending = iter(visible)
+        self._column_order = [next(pending, key) if key in shown else key for key in self._column_order]
+
+    def _reorder_end(self, event):
+        drag = self._reorder
+        if drag is None:
+            return None
+        self._reorder = None
+        self.tree.configure(cursor='')
+        if not drag['moved']:
+            return None      # 没真拖动：让表头点击照常排序 / 全选
+        self._save_layout()
+        return 'break'       # 拖动换过列序：这次释放不再触发排序
+
     def _toggle_column(self, key):
         visible = set(self.tree.cget("displaycolumns"))
         if key in visible:
@@ -616,6 +703,8 @@ class DataTable:
 
     def reset_columns(self):
         self._manual_widths = False
+        self._column_order = self._default_display + [key for key in self._column_order
+                                                      if key not in self._default_display]
         self.tree.configure(displaycolumns=self._default_display)
         for key, width in self._default_widths.items():
             self.tree.column(key, width=width)
@@ -627,7 +716,7 @@ class DataTable:
         dialog.title('调整列宽')
         dialog.transient(self.tree.winfo_toplevel())
         dialog.geometry('460x480')
-        ttk.Label(dialog, text='单位：像素。也可拖动表头分隔线调整；手动列宽不会自动撑回。',
+        ttk.Label(dialog, text='单位：像素。也可拖动表头分隔线调整宽度；拖动表头本身可调整列的位置。',
                   wraplength=420, padding=12).pack(fill='x')
         panel = ScrollablePanel(dialog)
         panel.pack(fill='both', expand=True)
@@ -839,10 +928,12 @@ class Toast:
         return ""
 
 
-def card(parent: tk.Misc, title: str) -> Tuple[ttk.Frame, ttk.Label]:
+def card(parent: tk.Misc, title: str, *, bar: bool = False) -> Tuple[ttk.Frame, ttk.Label]:
     """首页统计卡片：返回 (frame, value_label)。左侧一道黛青色条作强调。
 
     内边距保持紧凑：1024×640 下两行卡片加其它区块要能留出表格空间。
+    bar=True 时在卡片底边铺一条进度条画布（frame.bar_canvas）：用 place 放置，
+    不占布局高度，由调用方按数据重画。
     """
     frame = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
     inner = ttk.Frame(frame, style="Card.TFrame")
@@ -853,6 +944,12 @@ def card(parent: tk.Misc, title: str) -> Tuple[ttk.Frame, ttk.Label]:
     ttk.Label(body, text=title, style="CardTitle.TLabel").pack(anchor="w")
     value = ttk.Label(body, text="-", style="CardValue.TLabel")
     value.pack(anchor="w", pady=(1, 0))
+    if bar:
+        unit = float(parent.winfo_toplevel().tk.call("tk", "scaling")) / (96 / 72)
+        canvas = tk.Canvas(body, height=max(4, round(5 * unit)), highlightthickness=0, bd=0, bg=P["surface"])
+        canvas._zlib_keep_colors = True  # 背景由额度条自己按主题重画
+        canvas.place(relx=0.0, rely=1.0, relwidth=1.0, anchor="sw")
+        frame.bar_canvas = canvas
     return frame, value
 
 
@@ -951,7 +1048,7 @@ def format_task_row(task: DownloadTask) -> Tuple:
     size = task.filesize or task.total
     size_text = human_size(size) or (task.extension or "").upper()
     progress_text = "%.0f%%" % (task.progress * 100) if task.total else ("%.1f MB" % (task.downloaded / 1048576) if task.downloaded else "-")
-    speed_text = ("%.1f MB/s" % (task.speed / 1048576)) if task.speed > 0 else ("%.0f KB/s" % (task.speed / 1024) if task.speed > 0 else "")
+    speed_text = human_speed(task.speed)
     downloaded = human_size(task.downloaded) if task.downloaded else ""
     return (
         task.status and TaskStatus(task.status).label or task.status,

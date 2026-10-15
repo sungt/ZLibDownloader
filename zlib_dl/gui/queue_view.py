@@ -9,6 +9,7 @@ from tkinter import messagebox, ttk
 from ..logs import log
 from ..models import TaskStatus, normalize_year
 from ..netutil import human_size
+from ..services.queue_controls import LIVE_STATUSES
 from .widgets import action_button, apply_task_row, DataTable, progress_column_width, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import deletion_rows
 
@@ -157,7 +158,11 @@ class QueueMixin:
         scroll = table.tree.yview()
         table.clear()
         self._task_rows.clear()
-        tasks = sorted(self.ctx.downloads.queue.all(), key=lambda item: item.priority)
+        # 显示顺序：已完成 / 失败等收尾任务留在上面（历史），未完成的任务放在窗口底部；
+        # 进入页面自动滚到底部就能看到等待和正在下载的任务。旧版插队可能留下很小的优先级数值，
+        # 这里先按“是否未完成”再按优先级排，正在下载的不会被顶到整个列表的最上面。
+        tasks = sorted(self.ctx.downloads.queue.all(),
+                       key=lambda item: (item.status in LIVE_STATUSES, item.priority))
         for task in tasks:
             if not self.queue_accepts_task(task):
                 continue
@@ -360,7 +365,7 @@ class QueueMixin:
         self.queue_summary.set(text)
 
     def jump_queue_tasks(self, task_ids=None):
-        """插队优先下载：右键所指 / 勾选的等待中任务排到最前；不打断正在下载的任务。"""
+        """插队优先下载：右键所指 / 勾选的等待中任务排到正在下载的任务后面、其他等待任务之前；不打断正在下载的任务。"""
         ids = list(task_ids) if task_ids is not None else self._selected_task_ids()
         ids = [i for i in ids if self.ctx.downloads.can_jump(i)]
         if not ids:

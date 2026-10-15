@@ -422,3 +422,27 @@ class FailureBreakdownTest(unittest.TestCase):
             self.assertEqual(summary["failures"][0]["kind"], "auth")
         finally:
             manager.stop(timeout=3)
+
+
+class QueueRowSpeedTest(unittest.TestCase):
+    """队列行的“速度”列：慢速也要显示具体数值（真实反馈：曾显示 0.0 MB/s）。"""
+
+    def test_slow_speed_shows_kb_not_zero_mb(self):
+        from zlib_dl.gui.widgets import format_task_row
+        task = DownloadTask(id="1", book_id="1", title="书", extension="epub",
+                            status=TaskStatus.DOWNLOADING.value, total=1024 * 1024,
+                            downloaded=256 * 1024, speed=20.62 * 1024)
+        self.assertEqual(format_task_row(task)[9], "21 KB/s")
+
+    def test_fast_speed_still_uses_mb(self):
+        from zlib_dl.gui.widgets import format_task_row
+        task = DownloadTask(id="2", book_id="2", title="书", extension="pdf",
+                            status=TaskStatus.DOWNLOADING.value, total=10 * 1024 ** 2,
+                            downloaded=1024 ** 2, speed=1.5 * 1024 ** 2)
+        self.assertEqual(format_task_row(task)[9], "1.5 MB/s")
+
+    def test_idle_task_has_empty_speed(self):
+        from zlib_dl.gui.widgets import format_task_row
+        task = DownloadTask(id="3", book_id="3", title="书", extension="epub",
+                            status=TaskStatus.WAITING.value, speed=0.0)
+        self.assertEqual(format_task_row(task)[9], "")
