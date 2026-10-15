@@ -47,9 +47,13 @@ class ThemeToggleTest(unittest.TestCase):
         self.assertEqual(str(self.app.setting_font_size.get()), "12")
         self.assertTrue(self.app._settings_dirty)
         self.assertEqual(self.app.style.lookup("TFrame", "background"), theme.DARK["bg"])
+        self.assertEqual(self.app.nav_panel.canvas.cget("background"), theme.DARK["sidebar"],
+                         "切到深色后侧栏空白区也要是 sidebar 色")
         self.app.toggle_theme()
         self.assertEqual(theme.current_mode(), "light")
         self.assertEqual(self.app.style.lookup("TFrame", "background"), theme.LIGHT["bg"])
+        self.assertEqual(self.app.nav_panel.canvas.cget("background"), theme.LIGHT["sidebar"],
+                         "切回浅色后侧栏空白区不能变成窗口底色（回归：白色空白）")
 
 
 if __name__ == "__main__":

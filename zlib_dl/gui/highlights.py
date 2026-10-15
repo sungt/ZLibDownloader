@@ -13,6 +13,9 @@ from .. import config
 from .widgets import action_button
 
 RELEASE_HIGHLIGHTS = {
+    "1.18.1": [
+        "修复：深色切回浅色后，侧栏空白区被刷成白色。",
+    ],
     "1.18.0": [
         "首次启动向导：三步选好下载目录、添加账户、试搜一本书。",
         "下载完成通知可点击：直接打开文件所在目录并选中它。",

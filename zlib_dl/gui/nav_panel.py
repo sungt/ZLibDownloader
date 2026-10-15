@@ -29,6 +29,8 @@ class NavPanel(ttk.Frame):
         self.footer = ttk.Frame(self, style="Sidebar.TFrame")
         self.footer.pack(side="bottom", fill="x")
         self.canvas = tk.Canvas(self, background=P["sidebar"], highlightthickness=0, borderwidth=0)
+        # 侧栏底色不是窗口 bg，切主题时要按 sidebar 重刷（见 theme.refresh_widgets）
+        self.canvas._zlib_sidebar_canvas = True
         self.bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview,
                                  style="Sidebar.Vertical.TScrollbar")
         self.canvas.configure(yscrollcommand=self._on_scroll)

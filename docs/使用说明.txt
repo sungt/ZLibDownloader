@@ -1,4 +1,4 @@
-﻿ZLibraryDownloader v1.18.0 分享版使用说明
+﻿ZLibraryDownloader v1.18.1 分享版使用说明
 构建日期：2026-10-15
 
 一、解压后启动
