@@ -510,6 +510,7 @@ class Settings:
     downloaded_files_geometry: str = ""  # “已下载的文件”弹窗尺寸与位置，WxH+X+Y
     filename_template: str = ""     # 文件命名模板，空 = 网站原文件名；见 naming.py
     search_group_versions: bool = False  # 搜索结果合并同书不同文件
+    search_only_undownloaded: bool = False  # 搜索结果只看未下载（隐藏已有下载记录的书）
     after_download_action: str = "none"  # none / calibre / command；见 post_actions.py
     calibre_library: str = ""            # 空 = Calibre 当前默认书库
     after_download_command: str = ""
@@ -594,6 +595,7 @@ class Settings:
             data["downloaded_files_geometry"] = ""
         data["window_zoomed"] = bool(data.get("window_zoomed", False))
         data["search_group_versions"] = bool(data.get("search_group_versions", False))
+        data["search_only_undownloaded"] = bool(data.get("search_only_undownloaded", False))
         if data.get("after_download_action") not in ("none", "calibre", "command"):
             data["after_download_action"] = "none"
         try:

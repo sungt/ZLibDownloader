@@ -269,6 +269,28 @@ class QueueMixin:
                 result.append(iid[len("task-"):])
         return result
 
+    def same_failure_ids(self, task) -> list:
+        """与给定任务失败原因（error_kind，缺省归入 other）相同的任务 id 列表。"""
+        if task is None:
+            return []
+        kind = str(getattr(task, 'error_kind', '') or 'other')
+        return [t.id for t in self.ctx.downloads.queue.all()
+                if t.status == TaskStatus.FAILED.value and str(t.error_kind or 'other') == kind]
+
+    def select_same_failures(self, task) -> None:
+        """一键全选同类失败：选中当前可见、与右键任务同 error_kind 的失败行，便于批量重试/移出。"""
+        ids = self.same_failure_ids(task)
+        tree = self.queue_table.tree
+        rows = [iid for iid in tree.get_children()
+                if iid.startswith('task-') and iid[len('task-'):] in ids]
+        if not rows:
+            self.toast('没有可见的同类失败任务', 'warning')
+            return
+        tree.selection_set(rows)
+        tree.focus(rows[0])
+        self.queue_checks.sync()
+        self.toast('已选中同类失败 %d 项，可右键批量重试或按 Del 移出' % len(rows), 'success')
+
     def cancel_selected_tasks(self) -> None:
         ids = self._selected_task_ids()
         if not ids:

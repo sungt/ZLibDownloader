@@ -10,7 +10,7 @@ from typing import List
 from .. import config
 from ..logs import log
 from ..models import Book, SearchPage, normalize_year
-from .widgets import action_button, BOOK_COLUMNS, DataTable, book_iid, book_row, year_filter_state
+from .widgets import action_button, BOOK_COLUMNS, DataTable, book_download_status, book_iid, book_row, year_filter_state
 
 _LANGUAGE_LABEL_TO_CODE = {label: code for code, label in config.LANGUAGE_LABELS.items()}
 _SORT_COLUMNS = {"title": "书名", "author": "作者", "publisher": "出版社", "year": "年份",
@@ -42,6 +42,10 @@ class SearchMixin:
         self.search_group_var = tk.BooleanVar(master=self.root, value=self.ctx.settings.search_group_versions)
         ttk.Checkbutton(toolbar, text="合并同书版本", variable=self.search_group_var,
                         command=self._toggle_search_grouping).pack(side="left", padx=4)
+        self.search_only_undownloaded = tk.BooleanVar(master=self.root,
+                                                      value=bool(self.ctx.settings.search_only_undownloaded))
+        ttk.Checkbutton(toolbar, text='只看未下载', variable=self.search_only_undownloaded,
+                        command=self._toggle_search_only_undownloaded).pack(side='left', padx=4)
         self._search_groups = {}
         self._last_search_page = None
         self.build_advanced_search(parent)
@@ -96,6 +100,9 @@ class SearchMixin:
         self.search_plan_button = action_button(self.search_selected_actions, text="加入待开始队列", icon='queue', role='accent',
                                                 command=lambda: self.download_selected_books(start_only=False))
         self.search_plan_button.pack(side="left", padx=4)
+        self.search_copy_button = action_button(self.search_selected_actions, text="复制", icon='copy',
+                                                command=self.copy_search_selection)
+        self.search_copy_button.pack(side="left", padx=4)
         self.search_clear_button = action_button(self.search_selected_actions, text="取消选择", command=self.clear_search_selection)
         self.search_clear_button.pack(side="left", padx=4)
         self.search_format_tools = ttk.Frame(bar, style="BarInner.TFrame")
@@ -215,6 +222,9 @@ class SearchMixin:
     def _show_search_results(self, page: SearchPage) -> None:
         self._last_search_page = page
         filtered = self.filter_page_size(list(page.books), self._search_size_bounds)
+        hidden_downloaded = 0
+        if self.search_only_undownloaded.get():
+            filtered, hidden_downloaded = self._drop_downloaded_books(filtered)
         if self.search_group_var.get():
             preference = ["EPUB"] + list(self.ctx.settings.format_preference or [])
             groups = self.ctx.search.group_versions(filtered, preference)
@@ -250,6 +260,8 @@ class SearchMixin:
         self.search_status_var.set("找到 %d 本 %s%s，当前第 %d 页" % (len(books), total_hint, cache_hint, page.page))
         if len(filtered) != len(page.books):
             self.search_status_var.set(self.search_status_var.get() + '（本页大小筛选：%d / %d）' % (len(filtered), len(page.books)))
+        if self.search_only_undownloaded.get():
+            self.search_status_var.set(self.search_status_var.get() + '（只看未下载：已隐藏 %d 本已下载）' % hidden_downloaded)
         if len(books) != len(filtered):
             self.search_status_var.set(self.search_status_var.get() + '（%d 个文件合并为 %d 本）' % (len(filtered), len(books)))
         if year_filter_state(self.search_year_filter.get()):
@@ -279,6 +291,26 @@ class SearchMixin:
             log.warning("保存“合并同书版本”失败：%s", exc)
         if self._last_search_page is not None:
             self._show_search_results(self._last_search_page)
+
+    def _toggle_search_only_undownloaded(self) -> None:
+        try:
+            self.ctx.settings = self.ctx.config_manager.update(
+                search_only_undownloaded=bool(self.search_only_undownloaded.get()))
+        except OSError as exc:
+            log.warning("保存“只看未下载”失败：%s", exc)
+        if self._last_search_page is not None:
+            self._show_search_results(self._last_search_page)
+
+    def _drop_downloaded_books(self, books: List[Book]):
+        """只看未下载：跳过已有下载记录（含文件缺失）与待修复记录的书，返回（保留的书, 隐藏数量）。"""
+        kept, hidden = [], 0
+        for book in books:
+            marker = book_download_status(book, self.ctx.db, self.ctx.downloads.queue)
+            if marker.startswith('✓') or '文件缺失' in marker or '记录待修复' in marker:
+                hidden += 1
+            else:
+                kept.append(book)
+        return kept, hidden
 
     def _toggle_search_year_filter(self):
         """年份筛选改变后重筛当前页；“只看无年份”会忽略已填年份范围并重新请求。"""
@@ -404,6 +436,15 @@ class SearchMixin:
         tree.selection_remove(*tree.selection())
         self._sync_search_selection()
 
+    def copy_search_selection(self) -> None:
+        """浮动操作条上的“复制”：把勾选行按当前可见列复制为制表符文本。"""
+        rows = self.search_table.tree.selection()
+        if not rows:
+            self.toast('请先勾选要复制的书目', 'warning')
+            return
+        self.search_table.copy_selection()
+        self.toast('已复制 %d 行制表符文本，可直接粘贴到 Excel' % len(rows), 'success')
+
     def select_search_format(self, extension: str) -> None:
         tree = self.search_table.tree
         rows = [iid for iid in tree.get_children() if
@@ -428,6 +469,7 @@ class SearchMixin:
         if hasattr(self, 'search_download_button'):
             self.search_download_button.configure(text='立即下载 %d 本' % count, state='normal' if count else 'disabled')
             self.search_plan_button.configure(state='normal' if count else 'disabled')
+            self.search_copy_button.configure(state='normal' if count else 'disabled')
             self.search_clear_button.configure(text='取消选择 %d 本' % count, state='normal' if count else 'disabled')
             self._show_search_action_bar(count)
 

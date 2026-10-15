@@ -403,5 +403,14 @@ class NewBookServiceTest(unittest.TestCase):
         self.assertLessEqual(remaining, 120)
 
 
+class SettingsToggleTest(unittest.TestCase):
+    def test_search_only_undownloaded_default_and_normalization(self):
+        self.assertFalse(Settings().search_only_undownloaded, "默认关闭，不改变现有用户行为")
+        self.assertIn("search_only_undownloaded", Settings().to_dict())
+        self.assertTrue(Settings.from_dict({"search_only_undownloaded": True}).search_only_undownloaded)
+        self.assertFalse(Settings.from_dict({"search_only_undownloaded": 0}).search_only_undownloaded)
+        self.assertFalse(Settings.from_dict({}).search_only_undownloaded)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -281,6 +281,10 @@ class BookActionsMixin:
             account_id = getattr(clicked_task, 'account_id', '') or ''
             account = self.ctx.accounts.get(account_id) if account_id else None
             if failed:
+                same = self.same_failure_ids(clicked_task)
+                command('全选同类失败（%d 项）…' % len(same), 'check',
+                        lambda: self.select_same_failures(clicked_task),
+                        state='normal' if len(same) > 1 else 'disabled')
                 command('重新登录所选任务账户…', 'user', lambda: self.relogin_account(account_id),
                         state='normal' if account is not None else 'disabled')
                 command('检测域名', 'globe', lambda: self.check_domains_dialog())
