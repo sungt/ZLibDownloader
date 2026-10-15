@@ -26,6 +26,31 @@ SCHEMA_VERSION = 3
 REFRESH_SUMMARY_KEEP_DAYS = 400   # “最近收录”刷新摘要保留天数（约一年）
 REFRESH_BOOKS_KEEP_DAYS = 180     # 每次刷新的书目明细保留天数（相同内容复用，不会因自动刷新膨胀）
 
+# 出现这些错误说明数据库文件本身已损坏（而不是权限/路径问题）：
+# 自动改名保留原文件并重建空库，避免“损坏一次就再也打不开”。
+CORRUPTION_MARKERS = ("file is not a database", "database disk image is malformed",
+                      "database corruption", "file is encrypted", "malformed database schema")
+
+# 列表排序白名单：界面只传列名，SQL 片段只从这里取，避免把任意列名拼进 SQL。
+# 年份列先按“有/无年份”分组，空年份在升序和降序里都排在最后。
+_YEAR_ORDER = "(CASE WHEN TRIM(COALESCE(year,''))='' THEN 1 ELSE 0 END), CAST(TRIM(year) AS INTEGER)"
+LIBRARY_SORT_COLUMNS = {
+    "title": "title", "author": "author", "year": _YEAR_ORDER, "extension": "extension",
+    "size": "filesize", "read": "read_state",
+}
+HISTORY_SORT_COLUMNS = {
+    "time": "downloaded_at", "title": "title", "author": "author", "year": _YEAR_ORDER,
+    "extension": "extension", "size": "filesize", "account": "account_name",
+}
+
+
+def _order_clause(sort: str, descending: bool, columns: Dict[str, str]) -> str:
+    """把界面传来的排序键转成 ORDER BY；键不在白名单或为空时保持默认（最新在前）。"""
+    expression = columns.get(str(sort or ""))
+    if not expression:
+        return " ORDER BY id DESC"
+    return " ORDER BY %s %s, id DESC" % (expression, "DESC" if descending else "ASC")
+
 
 def _like(text: str) -> str:
     """把用户输入当作字面文字参与 LIKE：转义 % _ 和转义符本身。"""
@@ -40,26 +65,61 @@ def _now() -> str:
 class DatabaseManager:
     def __init__(self, path: str) -> None:
         self.path = path
+        # 损坏库被保留到的路径；正常启动为空。GUI 据此在启动后提示用户并可去恢复备份。
+        self.recovered_corruption = ""
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
-        self._conn.row_factory = sqlite3.Row
+        self._revision = 0
+        try:
+            self._open_and_migrate()
+        except sqlite3.DatabaseError as exc:
+            if not self._looks_corrupt(exc):
+                raise
+            self.recovered_corruption = self._quarantine_corrupt(exc)
+            log.error("数据库损坏（%s），已保留原文件并重建空库：%s", exc, self.recovered_corruption)
+            self._open_and_migrate()
+
+    def _open_and_migrate(self) -> None:
+        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
+        conn.row_factory = sqlite3.Row
+        self._conn = conn
         # 数据版本号：每次写入自增。界面用它判断“统计缓存还能不能用”，
         # 避免每秒轮询都去查一遍 SQLite（history_stats 是全表 COUNT，随历史增长变慢）。
         self._revision = 0
         try:
             with self._lock:
-                exists = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
-                version = self._conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() if exists else None
+                exists = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+                version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() if exists else None
                 if version and int(version[0]) > SCHEMA_VERSION:
                     raise ValueError('数据库由较新版本创建，请使用新版程序；原数据未修改')
-                self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute("PRAGMA synchronous=NORMAL")
-                self._conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
             self._migrate()
-        except Exception:
-            self._conn.close()
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:
+                pass
             raise
+
+    @staticmethod
+    def _looks_corrupt(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return any(marker in message for marker in CORRUPTION_MARKERS)
+
+    def _quarantine_corrupt(self, exc: Exception) -> str:
+        """把损坏的主库与 -wal/-shm 一起改名保留（不删除），用户仍可手动抢救或从备份恢复。"""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        preserved = "%s.corrupt-%s" % (self.path, stamp)
+        for suffix in ("", "-wal", "-shm"):
+            source = self.path + suffix
+            if os.path.exists(source):
+                try:
+                    os.replace(source, preserved + suffix)
+                except OSError as rename_error:
+                    log.warning("保留损坏数据库失败：%s（%s）", source, rename_error)
+        return preserved
 
     def _migrate(self) -> None:
         with self._lock:
@@ -718,9 +778,9 @@ class DatabaseManager:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 
-    def history(self, *, limit=200, offset=0, **filters) -> List[HistoryEntry]:
+    def history(self, *, limit=200, offset=0, sort="", descending=False, **filters) -> List[HistoryEntry]:
         where, params = self._history_where(**filters)
-        sql = "SELECT * FROM history%s ORDER BY id DESC LIMIT ? OFFSET ?" % where
+        sql = "SELECT * FROM history%s%s LIMIT ? OFFSET ?" % (where, _order_clause(sort, descending, HISTORY_SORT_COLUMNS))
         with self._lock:
             rows = self._conn.execute(sql, (*params, max(1, int(limit)), max(0, int(offset)))).fetchall()
         return [HistoryEntry.from_dict(dict(row)) for row in rows]
@@ -737,8 +797,10 @@ class DatabaseManager:
             return int(self._conn.execute("SELECT COUNT(*) FROM history" + where, params).fetchone()[0])
 
     def library(self, *, query="", extension="", favorite=False, read_state="", year_state="",
-                isbn="", year_from="", year_to="", min_size=0, max_size=0, limit=100, offset=0):
-        """书库查询。除关键词/格式/阅读状态/年份三态外，还支持 ISBN、出版年区间与文件大小区间。"""
+                isbn="", year_from="", year_to="", min_size=0, max_size=0, limit=100, offset=0,
+                sort="", descending=False):
+        """书库查询。除关键词/格式/阅读状态/年份三态外，还支持 ISBN、出版年区间与文件大小区间；
+        点表头排序由 sort（列名白名单）/ descending 决定，默认仍按最新入库在前。"""
         clauses, params = [], []
         if query:
             clauses.append("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'"
@@ -775,7 +837,8 @@ class DatabaseManager:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._lock:
             count = int(self._conn.execute("SELECT COUNT(*) FROM downloads" + where, params).fetchone()[0])
-            rows = self._conn.execute("SELECT * FROM downloads" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            rows = self._conn.execute("SELECT * FROM downloads" + where
+                + _order_clause(sort, descending, LIBRARY_SORT_COLUMNS) + " LIMIT ? OFFSET ?",
                 (*params, max(1, int(limit)), max(0, int(offset)))).fetchall()
         return [dict(row) for row in rows], count
 
@@ -881,16 +944,28 @@ class DatabaseManager:
             self._conn.execute("DELETE FROM tasks WHERE task_id=?", (task_id,))
             self._conn.commit()
 
-    def prune_tasks(self, keep_completed: int = 200) -> None:
-        """限制已结束任务的数量，避免 tasks 表无限增长。"""
+    def prune_tasks(self, keep_completed: int = 200, keep_failed: int = 200) -> int:
+        """限制已结束任务的数量，避免 tasks 表无限增长。返回删除条数。
+
+        completed/cancelled/skipped：只留最近 keep_completed 条；
+        failed：保留最近 keep_failed 条（失败任务可重试、要看原因，但也不能无限堆）；
+        record_pending 必须保留：它代表“文件已保存、记录待修复”，删了会丢失修复入口。
+        """
         with self._lock:
-            self._conn.execute(
+            finished = self._conn.execute(
                 """DELETE FROM tasks WHERE task_id IN (
                        SELECT task_id FROM tasks
-                       WHERE status IN ('completed','cancelled')
+                       WHERE status IN ('completed','cancelled','skipped')
                        ORDER BY updated_at DESC LIMIT -1 OFFSET ?)""",
                 (max(0, int(keep_completed)),))
+            failed = self._conn.execute(
+                """DELETE FROM tasks WHERE task_id IN (
+                       SELECT task_id FROM tasks
+                       WHERE status='failed'
+                       ORDER BY updated_at DESC LIMIT -1 OFFSET ?)""",
+                (max(0, int(keep_failed)),))
             self._conn.commit()
+            return max(0, finished.rowcount) + max(0, failed.rowcount)
 
     # —— 元数据 ——
 

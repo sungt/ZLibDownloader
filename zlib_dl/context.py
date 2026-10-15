@@ -28,6 +28,21 @@ from .storage import AppPaths, ConfigManager
 from .network import NetworkState
 
 
+def _verify_database_file(path: str) -> None:
+    """恢复前验证备份里的数据库能打开、能查询。
+
+    损坏的备份不能直接装进数据目录（由 restore_data 的回滚逻辑兜底）；
+    注意不能依赖 DatabaseManager 的损坏自动重建——那会把“恢复失败”变成“恢复成一个空库”。
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+    finally:
+        connection.close()
+
+
 class AppContext:
     def __init__(self, paths: Optional[AppPaths] = None, *, settings: Optional[Settings] = None,
                  enable_logging: bool = True) -> None:
@@ -60,6 +75,13 @@ class AppContext:
                                        settings_provider=self.get_settings, search_service=self.search, db=self.db)
         self.downloads = DownloadManager(accounts=self.accounts, db=self.db,
                                          settings_provider=self.get_settings)
+        # 启动先按上限清理旧的已结束/失败任务，避免重启时把上千条历史失败记录重新装进队列
+        try:
+            pruned = self.db.prune_tasks()
+            if pruned:
+                log.info("启动清理了 %d 条已结束/失败的任务记录", pruned)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
+            log.warning("启动清理旧任务记录失败：%s", exc)
         restored = self.downloads.queue.load(self.db.load_tasks())
         self.downloads.recover_records()
         if restored:
@@ -281,6 +303,7 @@ class AppContext:
                     handle.write(data['database'])
                     handle.flush()
                     os.fsync(handle.fileno())
+                _verify_database_file(tmp)
                 os.replace(tmp, self.paths.db_path)
             finally:
                 if os.path.isfile(tmp):

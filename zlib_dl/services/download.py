@@ -265,6 +265,18 @@ class DownloadQueue:
                 self.db.delete_task(task_id)
         return len(ids)
 
+    def clear_failed(self) -> int:
+        """清空失败记录（不影响已完成/取消的任务与已下载文件、历史记录）。"""
+        with self._cond:
+            ids = [t.id for t in self._tasks.values() if t.status == TaskStatus.FAILED.value]
+            for task_id in ids:
+                self._tasks.pop(task_id, None)
+            self._cond.notify_all()
+        for task_id in ids:
+            if self.db is not None:
+                self.db.delete_task(task_id)
+        return len(ids)
+
 
 class DownloadManager(DownloadControlsMixin):
     """下载编排：worker 池 + 账户调度 + 记账。"""
@@ -479,6 +491,13 @@ class DownloadManager(DownloadControlsMixin):
 
     def clear_finished(self) -> int:
         return self.queue.clear_finished()
+
+    def clear_failed(self) -> int:
+        """清空失败记录：失败原因分类统计随之清零，已下载文件与历史记录不受影响。"""
+        count = self.queue.clear_failed()
+        if count:
+            log.info("清空 %d 条失败任务记录", count)
+        return count
 
     def find_saved_task(self, book: Book):
         key = self.queue._book_key(book.id, book.hash, book.extension)

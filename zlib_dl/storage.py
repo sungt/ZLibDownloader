@@ -12,17 +12,23 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 from . import config
 from .logs import log
 from .models import Settings
+from .secrets import protect, unprotect
+
+PROXY_SECRET_FIELD = "proxy_protected"   # settings.json 里保存 DPAPI 密文的字段
+PROXY_SECRET_SENTINEL = "***"           # 磁盘/界面里代替密码的占位符
 
 
 @dataclass
@@ -106,12 +112,103 @@ def read_json(path: str, default: Any = None) -> Any:
         return default
 
 
+# —— 代理地址解析与凭据保护 —— #
+
+def proxy_parts(url: str) -> Optional[Tuple[str, Optional[str], Optional[str], str, str, str, str]]:
+    """拆分代理地址为 (scheme, 用户名, 密码, host:port, path, query, fragment)。
+
+    用户名/密码为 None 表示地址里没有用户信息；空串/无法解析时返回 None。
+    不用 urlsplit 的 .username/.password 是为了原样保留百分号编码；
+    也不使用 urlunsplit（socks5h 不在 urllib 的 uses_netloc 里，会丢掉 //）。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if not parts.netloc:
+        return None
+    netloc = parts.netloc
+    user: Optional[str] = None
+    password: Optional[str] = None
+    if "@" in netloc:
+        userinfo, netloc = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, password = userinfo.split(":", 1)
+        else:
+            user = userinfo
+    return parts.scheme, user, password, netloc, parts.path, parts.query, parts.fragment
+
+
+def _build_proxy(scheme: str, userinfo: Optional[str], host: str, path: str = "",
+                 query: str = "", fragment: str = "") -> str:
+    text = "%s://%s%s" % (scheme, (userinfo + "@") if userinfo else "", host)
+    if path:
+        text += path
+    if query:
+        text += "?" + query
+    if fragment:
+        text += "#" + fragment
+    return text
+
+
+def sanitize_proxy(url: str) -> str:
+    """把代理地址里的认证信息替换为占位符（写入 settings.json / 备份 / 提示文本时使用）。"""
+    parsed = proxy_parts(url)
+    if not parsed or parsed[1] is None:
+        return str(url or "").strip()
+    scheme, user, password, host, path, query, fragment = parsed
+    userinfo = "%s:%s" % (user, PROXY_SECRET_SENTINEL) if password is not None else PROXY_SECRET_SENTINEL
+    return _build_proxy(scheme, userinfo, host, path, query, fragment)
+
+
+def proxy_host(url: str) -> str:
+    parsed = proxy_parts(url)
+    return parsed[3] if parsed else ""
+
+
+def strip_proxy_credentials(url: str) -> str:
+    """去掉认证信息，只留 scheme://host:port（解密失败时避免把 *** 当成密码发出去）。"""
+    parsed = proxy_parts(url)
+    if not parsed or parsed[1] is None:
+        return str(url or "").strip()
+    scheme, _user, _password, host, path, query, fragment = parsed
+    return _build_proxy(scheme, None, host, path, query, fragment)
+
+
+def _has_sentinel(parsed) -> bool:
+    return parsed[1] == PROXY_SECRET_SENTINEL or parsed[2] == PROXY_SECRET_SENTINEL
+
+
+def encode_proxy_secret(url: str) -> str:
+    payload = json.dumps({"proxy": str(url)}, ensure_ascii=False).encode("utf-8")
+    return base64.b64encode(protect(payload)).decode("ascii")
+
+
+def decode_proxy_secret(blob: str) -> str:
+    raw = unprotect(base64.b64decode(str(blob), validate=True)).decode("utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("proxy") or "")
+
+
 class ConfigManager:
-    """settings.json 的读写；字段缺失/多余都安全。"""
+    """settings.json 的读写；字段缺失/多余都安全。
+
+    代理认证信息不落盘：磁盘上 proxy 是 http://user:***@host:port，
+    真密码单独用当前 Windows 用户的 DPAPI 加密保存在 proxy_protected 字段；
+    load() 时还原成完整地址注入内存中的 Settings.proxy（网络层无需感知）。
+    """
 
     def __init__(self, paths: Optional[AppPaths] = None) -> None:
         self.paths = paths or AppPaths()
         self._settings: Optional[Settings] = None
+        self._protected_proxy_blob = ""   # 磁盘上现有的密文
+        self._secret_proxy_url = ""        # 解密得到的完整代理地址
+        self._loaded_proxy = ""            # 磁盘上的脱敏地址（用于判断主机是否被改过）
 
     def load(self, *, force: bool = False) -> Settings:
         if self._settings is not None and not force:
@@ -119,12 +216,75 @@ class ConfigManager:
         raw = read_json(self.paths.settings_path, {})
         if not isinstance(raw, dict):
             raw = {}
-        self._settings = Settings.from_dict(raw)
-        return self._settings
+        protected = str(raw.pop(PROXY_SECRET_FIELD, "") or "")
+        settings = Settings.from_dict(raw)
+        self._loaded_proxy = settings.proxy
+        self._protected_proxy_blob = protected
+        self._secret_proxy_url = ""
+        if protected:
+            try:
+                secret = decode_proxy_secret(protected)
+            except Exception as exc:  # 换用户/换电脑或密文损坏：保留原密文，不猜密码
+                log.warning("无法解密已保存的代理凭据（%s）；代理认证信息需重新填写", exc)
+                settings.proxy = strip_proxy_credentials(settings.proxy)
+            else:
+                parsed = proxy_parts(settings.proxy)
+                if parsed and parsed[1] is not None and not _has_sentinel(parsed):
+                    # 磁盘上出现明文凭据（手动编辑或旧版遗留）：以磁盘为准，下次保存重新加密
+                    self._secret_proxy_url = settings.proxy
+                    self._protected_proxy_blob = ""
+                else:
+                    self._secret_proxy_url = secret
+                    settings.proxy = secret
+        self._settings = settings
+        return settings
 
     def save(self, settings: Settings) -> None:
         self._settings = settings
-        atomic_write_json(self.paths.settings_path, settings.to_dict())
+        data = settings.to_dict()
+        full = self._resolve_proxy_for_save(str(data.get("proxy") or ""))
+        if proxy_parts(full) and proxy_parts(full)[1] is not None:
+            try:
+                blob = encode_proxy_secret(full)
+            except Exception as exc:  # 非 Windows / DPAPI 不可用：退回明文并明确记录
+                log.warning("代理凭据加密失败（%s），本机代理密码将明文保存；请改用可用的 Windows 用户环境", exc)
+                data["proxy"] = full
+                data.pop(PROXY_SECRET_FIELD, None)
+                self._secret_proxy_url = full
+                self._protected_proxy_blob = ""
+            else:
+                data["proxy"] = sanitize_proxy(full)
+                data[PROXY_SECRET_FIELD] = blob
+                self._secret_proxy_url = full
+                self._protected_proxy_blob = blob
+        else:
+            data["proxy"] = full
+            known_host = proxy_host(self._secret_proxy_url) or proxy_host(self._loaded_proxy)
+            if self._protected_proxy_blob and known_host and proxy_host(full) == known_host:
+                # 同一代理只是没重新填认证（含解密失败的场景）：保留原密文，不要抹掉凭据
+                data[PROXY_SECRET_FIELD] = self._protected_proxy_blob
+            else:
+                data.pop(PROXY_SECRET_FIELD, None)
+                self._secret_proxy_url = ""
+                self._protected_proxy_blob = ""
+        self._loaded_proxy = str(data.get("proxy") or "")
+        atomic_write_json(self.paths.settings_path, data)
+
+    def _resolve_proxy_for_save(self, proxy: str) -> str:
+        """把界面回传的占位符（user:***@host）换成已保存的真实凭据；没有已存凭据时去掉占位符。"""
+        parsed = proxy_parts(proxy)
+        if not parsed or parsed[1] is None:
+            return str(proxy or "").strip()
+        scheme, user, password, host, path, query, fragment = parsed
+        known = proxy_parts(self._secret_proxy_url) if self._secret_proxy_url else None
+        if user == PROXY_SECRET_SENTINEL:
+            user = known[1] if known else None
+        if password == PROXY_SECRET_SENTINEL and known:
+            password = known[2]   # 可能是 None（用户名即令牌，没有密码部分）
+        if user is None or user == PROXY_SECRET_SENTINEL:
+            return _build_proxy(scheme, None, host, path, query, fragment)
+        userinfo = "%s:%s" % (user, password) if password is not None else user
+        return _build_proxy(scheme, userinfo, host, path, query, fragment)
 
     def update(self, **changes) -> Settings:
         settings = self.load()

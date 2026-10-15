@@ -69,6 +69,11 @@ class LibraryMixin:
         self.library_table.set_empty_state('书库里没有符合条件的书。\n下载完成的书会自动收入书库。',
                                            action_text='去搜索', command=lambda: self.show_page('search'), icon='search')
         self.library_table.configure_layout(['checked', 'status', 'title', 'year', 'extension', 'read', 'tags'])
+        # 点表头按列排序（服务端排序 + 按页保存）；豆瓣评分是联网补的临时值，不参与排序
+        self.library_table.enable_sort(self._sort_library_column,
+                                       sortable=('title', 'author', 'year', 'extension', 'size', 'read'))
+        self._library_sort = self.table_sort_state('library')
+        self.library_table.set_sort_indicator(*self._library_sort)
         self._library_records = {}
         self.library_checks = CheckSelection(self.library_table, changed=self.sync_library_actions)
         self._library_page = 1
@@ -87,6 +92,18 @@ class LibraryMixin:
     def _on_show_library(self):
         self.refresh_library()
 
+    def _sort_library_column(self, key):
+        """点表头：同列再点一下换方向；新列默认升序，文件大小与年份先看大的。"""
+        current, descending = getattr(self, '_library_sort', ('', False))
+        if key == current:
+            descending = not descending
+        else:
+            descending = key in ('size', 'year')
+        self._library_sort = (key, descending)
+        self._save_table_sort('library', key, descending)
+        self.library_table.set_sort_indicator(key, descending)
+        self.refresh_library(1)
+
     def refresh_library(self, page=None):
         fmt, state = self.library_format.get(), self.library_read.get()
         filters = dict(query=self.library_query.get().strip(), extension='' if fmt == '全部格式' else fmt,
@@ -99,8 +116,10 @@ class LibraryMixin:
         self._library_request += 1
         request = self._library_request
         selected = self.library_table.selected()
+        sort, descending = getattr(self, '_library_sort', ('', False))
         def work():
-            records, count = self.ctx.db.library(**filters, limit=100, offset=(page - 1) * 100)
+            records, count = self.ctx.db.library(**filters, limit=100, offset=(page - 1) * 100,
+                                                  sort=sort, descending=descending)
             for record in records:
                 record['exists'] = os.path.isfile(record['file_path'])
             return records, count

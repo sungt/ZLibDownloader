@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -136,6 +137,41 @@ class DatabaseFixesTest(unittest.TestCase):
         first = self.db.history(limit=10)[-1]
         self.assertEqual(self.db.history_entry(first.id).title, first.title)
         self.assertIsNone(self.db.history_entry(999999))
+
+    def test_healthy_database_reports_no_recovery(self):
+        self.assertEqual(self.db.recovered_corruption, "")
+
+    def test_corrupt_database_is_quarantined_and_rebuilt(self):
+        """损坏的数据库文件不能把程序卡死在“启动失败”：改名保留原文件 + 重建空库，并暴露原路径供界面提示。"""
+        path = os.path.join(self._tmp.name, "corrupt.db")
+        junk = b"\x00 not a sqlite database " * 64
+        with open(path, "wb") as handle:
+            handle.write(junk)
+        db = DatabaseManager(path)
+        try:
+            self.assertTrue(db.recovered_corruption, "应记录被保留的损坏文件路径")
+            self.assertEqual(os.path.dirname(db.recovered_corruption), self._tmp.name)
+            self.assertTrue(os.path.basename(db.recovered_corruption).startswith("corrupt.db.corrupt-"))
+            with open(db.recovered_corruption, "rb") as handle:
+                self.assertEqual(handle.read(), junk, "原文件应原样保留，方便手动抢救")
+            db.record_download(book_id="1", book_hash="a", extension="epub", title="书", author="")
+            self.assertEqual(db.history_count(), 1)
+        finally:
+            db.close()
+
+    def test_newer_schema_error_is_not_treated_as_corruption(self):
+        path = os.path.join(self._tmp.name, "newer.db")
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version','999')")
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaises(ValueError):
+            DatabaseManager(path)
+        self.assertTrue(os.path.isfile(path), "较新版本的数据库应原样保留，不能当作损坏改名")
+        self.assertFalse(any(name.startswith("newer.db.corrupt-") for name in os.listdir(self._tmp.name)))
 
 
 class LoggingConfigTest(unittest.TestCase):

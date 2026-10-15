@@ -115,6 +115,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self._after_startup.append(self.root.after(1800, lambda: self.run_async(
             self.ctx.db.backfill_language_classified, on_done=self._after_language_backfill,
             name="回补简繁归类", silent_error=True)))
+        # 数据库损坏被自动重建时，起步后明确告知原文件位置，并引导从备份恢复
+        if getattr(self.ctx.db, "recovered_corruption", ""):
+            self._after_startup.append(self.root.after(600, self._notify_db_recovery))
 
     # —— 窗口 ——
 
@@ -739,6 +742,21 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                                    column_widths=column_widths.get(key),
                                    on_change=lambda layout, name=key: self._save_table_layout(name, layout))
 
+    def table_sort_state(self, key):
+        """读取某页上次保存的排序：返回 (列名, 是否降序)；没保存过或数据异常时给 ('', False)。"""
+        sorts = self.ctx.settings.table_sorts
+        saved = sorts.get(key) if isinstance(sorts, dict) else None
+        if not isinstance(saved, dict):
+            return "", False
+        return str(saved.get("key") or ""), bool(saved.get("desc"))
+
+    def _save_table_sort(self, key, column, descending):
+        self.ctx.settings.table_sorts[key] = {"key": str(column), "desc": bool(descending)}
+        try:
+            self.ctx.config_manager.save(self.ctx.settings)
+        except OSError as exc:
+            log.warning("保存排序状态失败：%s", exc)
+
     def _save_table_layout(self, key, layout):
         self.ctx.settings.table_layouts[key] = layout
         try:
@@ -992,6 +1010,21 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
                 log.warning("域名检测：没有发现可用域名")
 
         self.ctx.detect_domains_async(done)
+
+    def _notify_db_recovery(self) -> None:
+        """数据库损坏被自动重建（数据已换成空库）：告诉用户原文件保留在哪、怎么找回数据。"""
+        preserved = getattr(self.ctx.db, "recovered_corruption", "")
+        if not preserved or self._closing:
+            return
+        detail = chr(10).join([
+            "检测到本地数据库损坏，程序已新建空数据库继续运行。",
+            "",
+            "损坏文件已保留：",
+            preserved,
+            "",
+            "如需找回下载记录，可在“设置 → 数据”中从最近备份恢复。",
+        ])
+        messagebox.showinfo("数据库已重建", detail, parent=self.root)
 
     # —— 关闭 ——
 

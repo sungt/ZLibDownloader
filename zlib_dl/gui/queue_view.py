@@ -307,6 +307,20 @@ class QueueMixin:
         if count == 0:
             self.toast("没有已完成或已取消的任务", 'info')
 
+    def clear_failed_tasks(self) -> None:
+        """清空失败记录：只动队列/任务表，已下载文件与下载历史不受影响。"""
+        failed = [t for t in self.ctx.downloads.queue.all() if t.status == TaskStatus.FAILED.value]
+        if not failed:
+            self.toast("没有失败的任务", 'info')
+            return
+        if not messagebox.askyesno("清空失败记录",
+                                   "确定移除 %d 条失败记录吗？\n已下载文件与下载历史保留；失败原因统计会随之清零。" % len(failed),
+                                   parent=self.root):
+            return
+        count = self.ctx.downloads.clear_failed()
+        self._reload_queue_table()
+        self.toast("已清空 %d 条失败记录" % count, 'success')
+
     def _queue_double_click(self, event) -> None:
         table = getattr(self, "queue_table", None)
         if table is None:
@@ -382,7 +396,8 @@ class QueueMixin:
         menu = tk.Menu(self.root, tearoff=False)
         for text, callback in [('插队优先下载', self.jump_queue_tasks), ('从队列移出', self.remove_selected_tasks),
             ('重试选中失败项（未选时全部）', self.retry_failed_tasks),
-            ('清空已完成', self.clear_finished_tasks), ('修复记录', self.repair_download_records)]:
+            ('清空已完成', self.clear_finished_tasks), ('清空失败记录', self.clear_failed_tasks),
+            ('修复记录', self.repair_download_records)]:
             menu.add_command(label=text, command=callback)
         x, y = self.root.winfo_pointerxy()
         menu.post(x, y)

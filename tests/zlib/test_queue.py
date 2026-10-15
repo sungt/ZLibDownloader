@@ -92,6 +92,26 @@ class FakeDatabaseTest(unittest.TestCase):
         self.assertEqual(len(remaining), 2)
         self.assertEqual({t["id"] for t in remaining}, {"c3", "c4"})
 
+    def test_prune_tasks_caps_failed_but_keeps_record_pending(self):
+        for index in range(5):
+            self.db.save_task(DownloadTask(id="f%d" % index, title="x", status=TaskStatus.FAILED.value,
+                                           updated_at="2026-02-%02d 00:00:00" % (index + 1)).to_dict())
+        self.db.save_task(DownloadTask(id="rp", title="x", status=TaskStatus.RECORD_PENDING.value,
+                                       updated_at="2026-01-01 00:00:00").to_dict())
+        removed = self.db.prune_tasks(keep_completed=2, keep_failed=2)
+        self.assertEqual(removed, 3)
+        self.assertEqual({t["id"] for t in self.db.load_tasks()}, {"f3", "f4", "rp"})
+
+    def test_queue_clear_failed_keeps_other_states_and_db_in_sync(self):
+        queue = DownloadQueue(db=self.db)
+        queue.add(DownloadTask(id="f1", title="a", status=TaskStatus.FAILED.value))
+        queue.add(DownloadTask(id="w1", title="b", status=TaskStatus.WAITING.value))
+        queue.add(DownloadTask(id="c1", title="c", status=TaskStatus.COMPLETED.value))
+        self.assertEqual(queue.clear_failed(), 1)
+        self.assertEqual({t.id for t in queue.all()}, {"w1", "c1"})
+        self.assertEqual({t["id"] for t in self.db.load_tasks()}, {"w1", "c1"})
+        self.assertEqual(queue.clear_failed(), 0)
+
 
 class QueueStateTest(unittest.TestCase):
     def test_add_update_remove_and_events(self):

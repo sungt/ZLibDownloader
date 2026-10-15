@@ -268,6 +268,34 @@ class FeedbackGuiTest(unittest.TestCase):
         self.assertEqual(other.tree.column('title', 'width'), 180)
         other.frame.destroy()
 
+    def test_queue_more_menu_clears_only_failed_records(self):
+        failed = self.task(1)
+        done = self.task(2, completed=True)
+        self.ctx.downloads.queue.update(failed.id, status=TaskStatus.FAILED.value, error='模拟失败')
+        self.show('queue')
+        with mock.patch('tkinter.Menu.post'):
+            self.app.queue_more_menu()
+        labels = self.labels(self.app.queue_more)
+        self.assertIn('清空失败记录', labels)
+        with mock.patch('tkinter.messagebox.askyesno', return_value=False):
+            self.app.clear_failed_tasks()
+        self.assertIsNotNone(self.ctx.downloads.queue.get(failed.id), '取消确认时不能删除')
+        with mock.patch('tkinter.messagebox.askyesno', return_value=True):
+            self.app.clear_failed_tasks()
+        self.assertIsNone(self.ctx.downloads.queue.get(failed.id))
+        self.assertIsNotNone(self.ctx.downloads.queue.get(done.id), '已完成记录不受影响')
+        self.assertEqual({t['id'] for t in self.ctx.db.load_tasks()}, {done.id})
+
+    def test_db_recovery_notice_points_to_preserved_file(self):
+        self.ctx.db.recovered_corruption = os.path.join(self._tmp.name, 'zlibrary.db.corrupt-20261015-120000')
+        try:
+            with mock.patch('tkinter.messagebox.showinfo') as show:
+                self.app._notify_db_recovery()
+            show.assert_called_once()
+            self.assertIn('zlibrary.db.corrupt', show.call_args[0][1])
+        finally:
+            self.ctx.db.recovered_corruption = ''
+
     def test_queue_menu_removes_clicked_item_without_touching_other_checks(self):
         tasks = [self.task(number) for number in (1, 2, 3)]
         self.show('queue')

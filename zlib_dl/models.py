@@ -489,6 +489,7 @@ class Settings:
     resume_enabled: bool = True
     auto_resume: bool = True
     table_layouts: Dict[str, Any] = field(default_factory=dict)
+    table_sorts: Dict[str, Any] = field(default_factory=dict)   # 本地列表（书库/历史）按页保存的排序：{页: {key, desc}}
     font_size: int = 10
     density: str = "comfortable"
     compact_nav: bool = False
@@ -562,6 +563,8 @@ class Settings:
             data["newbooks_auto_refresh"] = 0
         if not isinstance(data.get("table_layouts"), dict):
             data["table_layouts"] = {}
+        if not isinstance(data.get("table_sorts"), dict):
+            data["table_sorts"] = {}
         data.setdefault("download_dir", defaults.download_dir)
         for key, low, high in (("font_size", 9, 16), ("cover_cache_mb", 20, 500), ("cover_cache_days", 1, 365)):
             try:

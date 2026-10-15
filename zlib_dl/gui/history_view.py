@@ -79,6 +79,11 @@ class HistoryMixin:
         self.history_status_var = tk.StringVar(master=self.root, value="")
         ttk.Label(parent, textvariable=self.history_status_var, style="Muted.TLabel").pack(
             side="bottom", before=self.history_table.frame, fill="x", pady=(6, 0))
+        # 点表头按列排序（服务端排序 + 按页保存）；不参与排序的列保持默认的“最新在前”
+        self.history_table.enable_sort(self._sort_history_column,
+                                       sortable=('time', 'title', 'author', 'year', 'extension', 'size', 'account'))
+        self._history_sort = self.table_sort_state('history')
+        self.history_table.set_sort_indicator(*self._history_sort)
         self._history_entries: Dict[str, HistoryEntry] = {}
         from .table_tools import CheckSelection
         self.history_checks = CheckSelection(self.history_table, changed=self.sync_history_actions)
@@ -99,6 +104,18 @@ class HistoryMixin:
     def _on_show_history(self) -> None:
         self.history_account_combo.configure(values=['', *[a.display_name for a in self.ctx.accounts.accounts()]])
         self.refresh_history()
+
+    def _sort_history_column(self, key) -> None:
+        """点表头：同列再点一下换方向；新列默认升序，时间/大小/年份先看大的。"""
+        current, descending = getattr(self, '_history_sort', ('', False))
+        if key == current:
+            descending = not descending
+        else:
+            descending = key in ('time', 'size', 'year')
+        self._history_sort = (key, descending)
+        self._save_table_sort('history', key, descending)
+        self.history_table.set_sort_indicator(key, descending)
+        self.refresh_history(1)
 
     def _reset_history_filters(self) -> None:
         for var in (self.history_query_var, self.history_author_var, self.history_account_var,
@@ -133,12 +150,14 @@ class HistoryMixin:
         request_id = self._history_request
         requested_page = int(page if page is not None else self._history_page)
         selected, scroll = self.history_table.selected(), self.history_table.tree.yview()
+        sort, descending = getattr(self, '_history_sort', ('', False))
 
         def work():
             count = self.ctx.db.history_count(**filters)
             pages = max(1, (count + 99) // 100)
             current = max(1, min(pages, requested_page))
-            entries = self.ctx.db.history(**filters, limit=100, offset=(current - 1) * 100)
+            entries = self.ctx.db.history(**filters, limit=100, offset=(current - 1) * 100,
+                                           sort=sort, descending=descending)
             return count, pages, current, entries
 
         def done(result):

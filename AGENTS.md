@@ -25,8 +25,9 @@ python -m unittest discover -s tests/zlib -t .
 ```
 
 - 必须全部通过（GUI 用例在无图形环境用 `xvfb-run -a` 运行）；改过多线程或定时器相关代码时连跑两遍。
-- 版本号改动要五处同步，`tests/zlib/test_release.py` 会校验：
-  `zlib_dl/config.py` 的 `APP_VERSION`、`docs/version.json`、`README_ZLIB.txt` 第一行、
+- 日常提交前可以先跑 `python run_tests.py --fast`（无 Tk 的核心/发布一致性子集，约半分钟）；打包/交付前仍必须跑全量。CI（`.github/workflows/tests.yml`）会在 push/PR 时自动跑快速子集与 Linux/Windows 全量。
+- 版本号改动要五处同步（`python bump_version.py 1.12.0`，构建日期一并写进 config 的 `BUILD_DATE`），`tests/zlib/test_release.py` 会校验：
+  `zlib_dl/config.py` 的 `APP_VERSION` 与 `BUILD_DATE`、`docs/version.json`、`README_ZLIB.txt` 第一行、
   `docs/使用说明.txt` 第一行、`docs/更新记录.txt` 第一行（最新一条写在最上面）。
 - 新增打包数据文件要写进 `ZLibraryDownloader.spec` 的 `datas`；`test_release` 会检查文件都存在。
 

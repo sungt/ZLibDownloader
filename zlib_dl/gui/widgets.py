@@ -408,6 +408,10 @@ class DataTable:
         self._tree_width = tree_width
         self.columns = list(columns)
         self._layout_callback = None
+        self._sort_callback = None
+        self._sort_key = ""
+        self._sort_descending = False
+        self._sort_titles = {}
         self._default_display = []
         self._default_widths = {}
         self._manual_widths = False
@@ -548,6 +552,34 @@ class DataTable:
                 "known": [key for key, _, _ in self.columns],
                 'manual_widths': self._manual_widths,
                 "widths": {key: int(self.tree.column(key, "width")) for key, _, _ in self.columns}}
+
+    def enable_sort(self, callback: Callable[[str], None], *, sortable=None) -> None:
+        """点表头触发排序：callback(列名) 由页面负责改查询条件并刷新列表。
+
+        默认除“选择”列外都可排序；列名到标题的映射在这里留一份，用于显示 ↓/↑。
+        """
+        keys = [key for key, _, _ in self.columns if key != 'checked']
+        if sortable is not None:
+            allowed = set(sortable)
+            keys = [key for key in keys if key in allowed]
+        self._sort_callback = callback
+        self._sort_titles = {key: title for key, title, _ in self.columns}
+        for key in keys:
+            self.tree.heading(key, command=lambda column=key: self._heading_sort(column))
+
+    def _heading_sort(self, key: str) -> None:
+        if self._sort_callback is not None:
+            self._sort_callback(key)
+
+    def set_sort_indicator(self, key: str = "", descending: bool = False) -> None:
+        """排序列表头显示 ↓/↑（与搜索页、收录页一致），其余列恢复原标题。"""
+        self._sort_key, self._sort_descending = str(key or ""), bool(descending)
+        for column_key, title in (self._sort_titles or {}).items():
+            text = "%s %s" % (title, "↓" if self._sort_descending else "↑") if column_key == self._sort_key else title
+            try:
+                self.tree.heading(column_key, text=text)
+            except tk.TclError:
+                pass
 
     def _save_layout(self):
         if self._layout_callback:
