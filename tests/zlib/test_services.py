@@ -135,6 +135,36 @@ class CoverCacheTest(unittest.TestCase):
         self.assertEqual(path, again)
         self.assertEqual(len(self.session.calls), 1, "第二次应命中缓存")
 
+    def test_proxy_refused_falls_back_to_direct_for_a_while(self):
+        """代理端口连不上时封面改为直连，并在一段时间内直接直连（接口能用、封面却全是占位图的回归）。"""
+        import requests
+        from unittest import mock
+
+        class RefusingSession:
+            calls = 0
+
+            def get(self, url, **kwargs):
+                RefusingSession.calls += 1
+                raise requests.exceptions.ProxyError("Unable to connect to proxy 127.0.0.1:10815")
+        direct = FakeSession()
+        for name in ("d", "e"):
+            direct.add("GET", "https://covers.example/%s.jpg" % name,
+                       FakeResponse(200, self._png(), {"Content-Type": "image/jpeg"}))
+        cache = CoverCache(self._tmp.name, session=RefusingSession())
+        cache.proxy = "http://127.0.0.1:10815"
+        with mock.patch.object(cache, "_direct", return_value=direct):
+            self.assertIsNotNone(cache.get("https://covers.example/d.jpg"))
+            self.assertIsNotNone(cache.get("https://covers.example/e.jpg"))
+        self.assertEqual(RefusingSession.calls, 1, "确认代理不可用后不再每张都先试代理")
+        self.assertEqual(len(direct.calls), 2)
+        self.assertFalse(any("proxies" in (getattr(call, "kwargs", None) or {}) for call in direct.calls),
+                         "直连请求不带代理参数")
+
+    def test_direct_session_ignores_environment_proxy(self):
+        cache = CoverCache(self._tmp.name)
+        self.assertFalse(cache._direct().trust_env)
+        self.assertIs(cache._direct(), cache._direct())
+
     def test_rejects_non_image_and_tiny(self):
         cache = CoverCache(self._tmp.name, session=self.session)
         self.session.add("GET", "https://covers.example/b.jpg",

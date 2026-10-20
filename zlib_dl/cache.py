@@ -136,6 +136,40 @@ class CoverCache:
         self.proxy = ''
         self.douban_fetcher = None
         self._last_trim = 0.0
+        self._direct_until = 0.0      # 代理连不上时，在此时刻前封面直接直连，不再每张都先试一次代理
+        self._direct_session = None
+
+    # 代理本身连不上（端口没人监听、代理软件换了端口等）后，改为直连的持续时间
+    DIRECT_FALLBACK_SECONDS = 600.0
+
+    def _direct(self):
+        """不走任何代理（含环境变量与 Windows 系统代理）的独立会话，按需创建并复用连接。"""
+        if self._direct_session is None:
+            session = requests.Session()
+            session.trust_env = False
+            self._direct_session = session
+        return self._direct_session
+
+    def _fetch(self, url, kwargs):
+        """下载封面：优先按设置走代理；代理本身连不上时改为直连重试。
+
+        以前封面与网站接口各自建连：接口能用，封面却因为过期的代理端口（如系统代理残留的
+        127.0.0.1:10815）每张都报“无法连接代理”，列表里只剩占位图。
+        """
+        if time.time() < self._direct_until:
+            return self._direct().get(url, **kwargs)
+        session = self._session or requests
+        request = dict(kwargs)
+        if self.proxy:
+            request['proxies'] = {'http': self.proxy, 'https': self.proxy}
+        try:
+            return session.get(url, **request)
+        except requests.exceptions.ProxyError as exc:
+            if time.time() >= self._direct_until:
+                log.info("封面下载：代理连不上（%s），%d 分钟内改为直连", str(exc)[:160],
+                         int(self.DIRECT_FALLBACK_SECONDS // 60))
+            self._direct_until = time.time() + self.DIRECT_FALLBACK_SECONDS
+            return self._direct().get(url, **kwargs)
 
     # 未完成下载的 .part 最长保留时间；封面下载失败后不应永久占位。
     PART_TTL = 3600.0
@@ -233,17 +267,14 @@ class CoverCache:
     def _download(self, url: str, path: str) -> bool:
         from .services.douban import DoubanError
         from .services.douban_browser import is_douban_image
-        session = self._session or requests
         headers = {"User-Agent": self.user_agent} if self.user_agent else None
         tmp = path + ".part"
         response = None
         try:
             try:
                 kwargs = dict(headers=headers, timeout=(5, 20), stream=True)
-                if self.proxy:
-                    kwargs['proxies'] = {'http': self.proxy, 'https': self.proxy}
                 response = (self.douban_fetcher(url) if self.douban_fetcher is not None and is_douban_image(url)
-                            else session.get(url, **kwargs))
+                            else self._fetch(url, kwargs))
             except (requests.RequestException, DoubanError) as exc:
                 log.debug("封面下载失败（%s）：%s", url, exc)
                 return False
