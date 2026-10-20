@@ -231,16 +231,20 @@ class ProxyTestReport:
     def lines(self) -> List[Tuple[str, LayerResult]]:
         return list(zip(self.LINE_LABELS, self.layers))
 
+    @staticmethod
+    def state_text(layer: LayerResult) -> str:
+        """每层的结果文字：挑战页单独显示为“需验证”，算通过但与“正常”区分。"""
+        if layer.ok:
+            return "需验证" if layer.status == "challenge" else "正常"
+        return "异常" if layer.status else "未检测"
+
     def summary_text(self) -> str:
-        parts = []
-        for name, layer in self.lines():
-            parts.append("%s：%s" % (name, "正常" if layer.ok else ("异常" if layer.status else "未检测")))
-        return "；".join(parts)
+        return "；".join("%s：%s" % (name, self.state_text(layer)) for name, layer in self.lines())
 
     def detail_text(self) -> str:
         rows = []
         for name, layer in self.lines():
-            rows.append("%s：%s%s" % (name, "正常" if layer.ok else "异常",
+            rows.append("%s：%s%s" % (name, self.state_text(layer),
                                       ("（%s）" % layer.detail) if layer.detail else ""))
         return "\n".join(rows)
 
@@ -261,8 +265,14 @@ def test_proxy(proxy: str = "", *, domain: str = "", timeout: float = 8.0,
     if layers and not proxy:
         layers[0].name = "网络连接（未使用显式代理）"
         layers[0].detail = layers[0].detail or "未配置显式代理：按直连或 TUN 处理"
-    report.layers = layers[:3] + [LayerResult(layer="L4", name="搜索 API", ok=probe.search.ok,
-                                              status=probe.search.kind, detail=probe.search.detail,
-                                              latency_ms=probe.search.latency_ms,
-                                              http_status=probe.search.status)]
+    search = LayerResult(layer="L4", name="搜索 API", ok=probe.search.ok,
+                         status=probe.search.kind, detail=probe.search.detail,
+                         latency_ms=probe.search.latency_ms, http_status=probe.search.status)
+    # 搜索接口被 JS 挑战拦下（或首页已是挑战页、接口因缺少挑战凭据返回 400/403/503）：
+    # 代理本身是通的，真实客户端会自动求解后重试，因此不算失败。
+    if not search.ok and (search.status == "challenge" or (
+            probe.challenged and search.status == "http_error" and search.http_status in (400, 403, 503))):
+        from .domains import CHALLENGE_NOTE
+        search.ok, search.status, search.detail = True, "challenge", CHALLENGE_NOTE
+    report.layers = layers[:3] + [search]
     return report

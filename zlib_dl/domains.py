@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from . import config
-from .challenge import is_bot_protection_response, is_challenge_page, is_login_page
+from .challenge import is_bot_protection_response, is_challenge_page, is_login_page, solve_challenge
 from .errors import (
     DomainError,
     ProxyConnectionError,
@@ -105,7 +105,9 @@ class LayerResult:
 
     @property
     def label(self) -> str:
-        return "正常" if self.ok else ("异常" if self.status else "未检测")
+        if self.ok:
+            return "需验证" if self.status == "challenge" else "正常"
+        return "异常" if self.status else "未检测"
 
     def to_dict(self) -> Dict[str, Any]:
         return {"layer": self.layer, "name": self.name, "ok": self.ok, "status": self.status,
@@ -139,6 +141,7 @@ class DomainProbe:
     layers: List[LayerResult] = field(default_factory=list)
     search: SearchProbe = field(default_factory=SearchProbe)
     checked_at: float = 0.0
+    challenged: bool = False     # 首页返回 JS 挑战页（真实客户端会自动求解，不算网站不可达）
 
     def layer(self, name: str) -> Optional[LayerResult]:
         return next((item for item in self.layers if item.layer == name), None)
@@ -485,6 +488,9 @@ def probe_search_api(domain: str, *, proxy: str = "", timeout: float = PROBE_TIM
                 pass
 
 
+CHALLENGE_NOTE = "需挑战验证（客户端可自动处理）"
+
+
 def probe_layers(domain: str, *, proxy: str = "", timeout: float = PROBE_TIMEOUT, session=None,
                  tcp_probe_fn: Optional[Callable[..., Tuple[bool, str, int, str]]] = None,
                  skip_search: bool = False, cancel_event: Optional[threading.Event] = None) -> DomainProbe:
@@ -543,6 +549,18 @@ def probe_layers(domain: str, *, proxy: str = "", timeout: float = PROBE_TIMEOUT
                 http_layer.ok = 200 <= status_code < 400
                 http_layer.status = "ok" if http_layer.ok else ("http_%d" % status_code)
                 http_layer.detail = "HTTP %d" % status_code
+                text = _response_body(response).decode("utf-8", errors="replace")
+                if is_challenge_page(text):
+                    # 首页是 JS 挑战页（通常 HTTP 503）：真实客户端会求解后重试，不能算“网站不可达”。
+                    # 这里也照样求解并带上 c_token，让 L4 搜索探测拿到与真实客户端相同的条件。
+                    result.challenged = True
+                    http_layer.ok, http_layer.status, http_layer.detail = True, "challenge", CHALLENGE_NOTE
+                    token, _error = solve_challenge(text)
+                    if token:
+                        try:
+                            session.cookies.set("c_token", token, domain=host, path="/")
+                        except Exception:
+                            pass
                 try:
                     response.close()
                 except Exception:

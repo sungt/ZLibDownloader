@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from ..diagnostics import export_text
+from ..domains import CHALLENGE_NOTE
 from ..logs import log
 from ..proxy_tools import detect_proxy_candidates, normalize_proxy_url, test_proxy
 from ..secrets import redact
@@ -158,8 +159,16 @@ class NetworkMixin:
             return text
 
         search = probe.search
-        search_text = "正常" if search.ok else "异常"
-        if search.detail:
+        if search.ok:
+            search_text = "正常"
+        elif search.kind == "challenge":
+            # 搜索接口返回 JS 挑战页：客户端会自动求解，界面不再显示成“异常”
+            search_text = "需验证"
+        else:
+            search_text = "异常"
+        if search.kind == "challenge":
+            search_text += "（%s）" % CHALLENGE_NOTE
+        elif search.detail:
             search_text += "（%s）" % search.detail
         return {
             "domain": probe.domain,
@@ -396,8 +405,11 @@ class NetworkMixin:
                                           ("detail", "详情", 360)], height=5, show_tree=False)
         table.frame.pack(fill="both", expand=True, pady=6)
         for name, layer in report.lines():
-            table.add((name, "正常" if layer.ok else "异常", layer.detail or layer.status))
-        ttk.Label(frame, text="整链路以“搜索 API”层为准：只有它通过，代理才真正可用于搜索与下载。",
+            table.add((name, report.state_text(layer), layer.detail or layer.status),
+                      tags=() if layer.ok and layer.status != "challenge" else
+                      (("paused",) if layer.ok else ("failed",)))
+        ttk.Label(frame, text="整链路以“搜索 API”层为准：只有它通过，代理才真正可用于搜索与下载。"
+                              "“需验证”表示网站先返回了 JS 挑战页，程序搜索和下载时会自动求解，不算失败。",
                   style="Muted.TLabel", wraplength=560, justify="left").pack(anchor="w")
         action_button(frame, text="关闭", command=dialog.destroy).pack(anchor="e", pady=(6, 0))
         dialog.grab_set()

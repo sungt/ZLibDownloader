@@ -154,6 +154,39 @@ class ProxyTestTest(unittest.TestCase):
         self.assertFalse(report.line(3).ok)
         self.assertIn("异常", report.detail_text())
 
+    def test_challenge_pages_are_shown_as_needing_verification_not_failure(self):
+        """首页 JS 挑战页（503）+ 搜索接口因缺少挑战凭据返回 400：代理是通的，显示“需验证”且不算失败。"""
+        from tests.zlib.test_fault_matrix import CHALLENGE_PAGE
+        from zlib_dl.domains import CHALLENGE_NOTE
+        session = FakeSession()
+        session.add("GET", "https://z-lib.gd/", FakeResponse(503, CHALLENGE_PAGE, {"Content-Type": "text/html"}))
+        session.add("POST", "/eapi/book/search", FakeResponse(400, b"", {"Content-Type": "text/plain"}))
+        report = test_proxy("http://127.0.0.1:7890", domain="https://z-lib.gd", timeout=2,
+                            session=session, tcp_probe_fn=_layer_probe())
+        self.assertTrue(report.ok, "挑战页不算失败")
+        self.assertEqual([report.state_text(layer) for _, layer in report.lines()], ["正常", "正常", "需验证", "需验证"])
+        self.assertEqual(report.line(2).detail, CHALLENGE_NOTE)
+        self.assertEqual(report.line(3).detail, CHALLENGE_NOTE)
+        self.assertNotIn("异常", report.summary_text())
+        self.assertIn("c_token", session.cookies.keys(), "探测时照样求解挑战，并把凭据带给搜索接口")
+
+    def test_search_works_after_solving_homepage_challenge(self):
+        from tests.zlib.test_fault_matrix import CHALLENGE_PAGE
+        session = FakeSession()
+        session.add("GET", "https://z-lib.gd/", FakeResponse(503, CHALLENGE_PAGE, {"Content-Type": "text/html"}))
+        session.add("POST", "/eapi/book/search", json_response({"success": 1, "books": [{"id": "1", "title": "t"}]}))
+        report = test_proxy("", domain="https://z-lib.gd", timeout=2, session=session, tcp_probe_fn=_layer_probe())
+        self.assertTrue(report.ok)
+        self.assertEqual(report.state_text(report.line(3)), "正常")
+
+    def test_plain_503_without_challenge_is_still_a_failure(self):
+        session = FakeSession()
+        session.add("GET", "https://z-lib.gd/", FakeResponse(503, b"busy", {"Content-Type": "text/html"}))
+        session.add("POST", "/eapi/book/search", FakeResponse(400, b"", {"Content-Type": "text/plain"}))
+        report = test_proxy("", domain="https://z-lib.gd", timeout=2, session=session, tcp_probe_fn=_layer_probe())
+        self.assertFalse(report.ok)
+        self.assertEqual(report.state_text(report.line(2)), "异常")
+
     def test_homepage_http_error_is_reported(self):
         report = test_proxy("", domain="https://zlib.bz", timeout=2,
                             session=self._session(home_status=503), tcp_probe_fn=_layer_probe())
