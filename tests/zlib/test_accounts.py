@@ -188,12 +188,24 @@ class StatusTest(AccountTestCase):
             self.manager.refresh_status(account.record.id)
         self.assertEqual(self.manager.get(account.record.id).status, AccountStatus.SESSION_EXPIRED)
 
-    def test_network_error_marks_network(self):
+    def test_network_error_marks_network_only_when_not_verified(self):
         account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        account.set_status(AccountStatus.NOT_LOGGED_IN)
         self.backend.set_profile_error(account.record.id, NetworkError("timeout"))
         with self.assertRaises(NetworkError):
             self.manager.refresh_status(account.record.id)
         self.assertEqual(self.manager.get(account.record.id).status, AccountStatus.NETWORK_ERROR)
+
+    def test_network_blip_keeps_verified_account_usable(self):
+        """网络抖动不把已确认正常的账户改成“网络异常”：首页可用账户与剩余额度不应被误减。"""
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        account.set_status(AccountStatus.OK)
+        self.backend.set_profile_error(account.record.id, NetworkError("TLS 错误"))
+        with self.assertRaises(NetworkError):
+            self.manager.refresh_status(account.record.id)
+        record = self.manager.get(account.record.id)
+        self.assertEqual(record.status, AccountStatus.OK)
+        self.assertIn("网络波动", record.record.last_error)
 
     def test_quota_error_marks_quota(self):
         account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
@@ -307,3 +319,22 @@ class ApplySettingsTest(AccountTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionSaveThrottleTest(AccountTestCase):
+    def test_unchanged_session_is_not_rewritten_every_request(self):
+        from unittest import mock
+        account = self.manager.add_account(name="A", cookies={"remix_userid": "1", "remix_userkey": "K"})
+        with mock.patch.object(self.manager.session_store, "save") as save:
+            self.manager._save_session(account)
+            self.manager._save_session(account)
+            self.manager._save_session(account)
+            self.assertLessEqual(save.call_count, 1, "关键字段不变时不重复写盘")
+            before = save.call_count
+            account.close_client()
+            account.session.cookies["remix_userkey"] = "K2"
+            self.manager._save_session(account)
+            self.assertEqual(save.call_count, before + 1, "登录凭据变化时立即写盘")
+            before = save.call_count
+            self.manager._save_session(account, force=True)
+            self.assertEqual(save.call_count, before + 1, "登录等场景强制写盘")

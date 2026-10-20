@@ -26,6 +26,25 @@ def seconds_until_midnight(now: Optional[datetime] = None) -> int:
     return max(60, int((tomorrow - now).total_seconds()))
 
 
+# 自动刷新“连续无新书就放慢”：每次翻倍，接近上限时直接到上限；有新书立即回到用户设置的间隔
+IDLE_INTERVAL_CAP = 30
+
+
+def adaptive_interval(base_minutes: int, idle_streak: int) -> int:
+    """用户设定 base 分钟、已连续 idle_streak 次自动刷新没有新书时，下一次应隔多少分钟。
+
+    base=3：3 → 6 → 12 → 30；base=10：10 → 20 → 30；base 已 ≥ 30 时保持 base 不变。
+    """
+    base = max(0, int(base_minutes or 0))
+    if base <= 0:
+        return 0
+    cap = max(base, IDLE_INTERVAL_CAP)
+    minutes = base * (2 ** max(0, min(int(idle_streak or 0), 10)))
+    if minutes >= cap * 0.75:
+        return cap
+    return minutes
+
+
 class NewBookService:
     def __init__(self, *, accounts=None, cache: Optional[SearchCache] = None,
                  settings_provider: Optional[Callable[[], Settings]] = None,

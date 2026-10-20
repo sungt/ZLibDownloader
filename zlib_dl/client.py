@@ -44,6 +44,7 @@ from .errors import (
     DownloadContentError,
     DownloadError,
     DownloadIncompleteError,
+    MissingLinkError,
     DiskSpaceError,
     EAPIError,
     HTTPStatusError,
@@ -747,7 +748,7 @@ class ZLibraryClient:
         link = (_to_text(raw.get("downloadLink")) or _to_text(payload.get("downloadLink"))
                 or _to_text(payload.get("url")) or _to_text(payload.get("link")))
         if not link:
-            raise DownloadError("服务端未返回下载链接")
+            raise MissingLinkError("服务端未返回下载链接")
         if not link.startswith("http"):
             link = urljoin(self.domain + "/", link)
         size = _to_int(raw.get("filesize"))

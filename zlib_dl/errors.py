@@ -227,6 +227,10 @@ class DownloadContentError(DownloadError):
     """内容与声明格式不符；不进行网络重试，也不切换账户。"""
 
 
+class MissingLinkError(DownloadError):
+    """接口未返回下载链接：多为该账户/节点一时拿不到，换账户或稍后再取一次通常就好。"""
+
+
 class DownloadIncompleteError(DownloadError):
     """字节数/大小校验不通过；.part 保留可续传。"""
 
@@ -352,6 +356,8 @@ def friendly_message(exc: BaseException) -> str:
         return "登录失败：%s" % exc
     if isinstance(exc, DiskSpaceError):
         return "磁盘空间不足：%s" % exc
+    if isinstance(exc, MissingLinkError):
+        return "服务端暂未返回下载链接，已换账户/稍后重新获取"
     if isinstance(exc, DownloadIncompleteError):
         return "文件未完整下载：%s" % exc
     if isinstance(exc, OSError):

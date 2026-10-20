@@ -53,6 +53,10 @@ class LibraryMixin(CatalogMixin):
             combo = filters.add(ttk.Combobox(filters, textvariable=var, values=values, width=width, state='readonly'))
             combo.bind('<<ComboboxSelected>>', lambda event: self.refresh_library(1))
         filters.add(ttk.Checkbutton(filters, text='仅收藏', variable=self.library_favorite, command=lambda: self.refresh_library(1)))
+        from ..rating_filter import RATING_CHOICES
+        self.library_rating = tk.StringVar(master=self.root, value=RATING_CHOICES[0])
+        rating = filters.add(ttk.Combobox(filters, textvariable=self.library_rating, values=RATING_CHOICES, width=9, state='readonly'))
+        rating.bind('<<ComboboxSelected>>', lambda event: self.refresh_library(1))
         year_group = filters.group()
         ttk.Label(year_group, text='年份：').pack(side='left')
         year = ttk.Combobox(year_group, textvariable=self.library_year_filter, values=list(YEAR_FILTER_LABELS), width=10, state='readonly')
@@ -85,9 +89,9 @@ class LibraryMixin(CatalogMixin):
         self.library_table.set_empty_state('书库里没有符合条件的书。\n可下载图书或导入已有电子书。',
                                            action_text='去搜索', command=lambda: self.show_page('search'), icon='search')
         self.library_table.configure_layout(['checked', 'status', 'title', 'year', 'extension', 'read', 'tags'])
-        # 点表头按列排序（服务端排序 + 按页保存）；豆瓣评分是联网补的临时值，不参与排序
+        # 点表头按列排序（服务端排序 + 按页保存）；豆瓣评分按本地评分缓存排序后再分页
         self.library_table.enable_sort(self._sort_library_column,
-                                       sortable=('title', 'author', 'year', 'extension', 'size', 'read'))
+                                       sortable=('title', 'author', 'douban_rating', 'year', 'extension', 'size', 'read'))
         self._library_sort = self.table_sort_state('library')
         self.library_table.set_sort_indicator(*self._library_sort)
         self._library_records = {}
@@ -121,7 +125,7 @@ class LibraryMixin(CatalogMixin):
         if key == current:
             descending = not descending
         else:
-            descending = key in ('size', 'year')
+            descending = key in ('size', 'year', 'douban_rating')
         self._library_sort = (key, descending)
         self._save_table_sort('library', key, descending)
         self.library_table.set_sort_indicator(key, descending)
@@ -149,9 +153,26 @@ class LibraryMixin(CatalogMixin):
         selected = self.library_table.selected()
         sort, descending = getattr(self, '_library_sort', ('', False))
         limit = self.page_size('library')
+        from ..rating_filter import threshold
+        minimum = threshold(self.library_rating.get()) if hasattr(self, 'library_rating') else 0.0
+        hidden = [0]
         def work():
-            records, count = self.ctx.db.library(**filters, limit=limit, offset=(page - 1) * limit,
-                                                  sort=sort, descending=descending)
+            if minimum or sort == 'douban_rating':
+                # 豆瓣评分不在书库表里：取出全部符合条件的记录，按评分缓存筛选/排序后再分页
+                from ..rating_filter import filter_items, passes, ratings_from_db, sort_items
+                from ..services.douban import rating_key
+                everything, _ = self.ctx.db.library(**filters, limit=10 ** 7, offset=0,
+                                                    sort='' if sort == 'douban_rating' else sort, descending=descending)
+                ratings = ratings_from_db(self.ctx.db, [(r['title'], r['author']) for r in everything])
+                rating_of = lambda r: ratings.get(rating_key(r['title'], r['author']), (False, None))
+                everything, hidden[0] = filter_items(everything, minimum, rating_of)
+                if sort == 'douban_rating':
+                    everything = sort_items(everything, rating_of, descending=descending)
+                count = len(everything)
+                records = everything[(page - 1) * limit:page * limit]
+            else:
+                records, count = self.ctx.db.library(**filters, limit=limit, offset=(page - 1) * limit,
+                                                      sort=sort, descending=descending)
             for record in records:
                 record['exists'] = os.path.isfile(record['file_path'])
             return records, count
@@ -189,6 +210,8 @@ class LibraryMixin(CatalogMixin):
                 parts.append('来源 '+('本地导入' if filters['origin'] == 'local' else '网站下载'))
             if filters.get('favorite'):
                 parts.append('仅收藏')
+            if minimum:
+                parts.append('%s%s' % (self.library_rating.get(), '（另有 %d 本评分不达标未显示）' % hidden[0] if hidden[0] else ''))
             if filters.get('year_state'):
                 parts.append('只看无年份' if filters['year_state'] == 'none' else '只看有年份')
             if filters.get('group_field'):
@@ -353,8 +376,15 @@ class LibraryMixin(CatalogMixin):
         self.library_format.set('全部格式')
         self.library_read.set('全部阅读状态')
         self.library_favorite.set(False)
+        if hasattr(self, 'library_rating'):
+            from ..rating_filter import ANY_LABEL
+            self.library_rating.set(ANY_LABEL)
         if refresh:
             self.refresh_library(1)
+
+    def library_rating_active(self) -> bool:
+        from ..rating_filter import threshold
+        return bool(threshold(self.library_rating.get()) or getattr(self, '_library_sort', ('', False))[0] == 'douban_rating')
 
     def library_cover_grid(self):
         """把当前页书库记录做成封面墙（复用本地封面缓存，不额外联网）。"""
@@ -472,6 +502,8 @@ class LibraryMixin(CatalogMixin):
             kindle_label, kindle_state, kindle_paths = kindle
             menu.add_command(label=kindle_label, state=kindle_state,
                              command=lambda: self.send_downloaded_to_kindle(kindle_paths))
+        from .external_tools_view import add_tools_menu
+        add_tools_menu(self, menu, [r.get('file_path') or '' for r in records])
         menu.add_command(label='删除书库记录（保留文件）', command=lambda: self.library_delete(False), state='normal' if records else 'disabled')
         menu.add_command(label='移入回收站（保留缺失记录）', command=lambda: self.library_delete(True), state='normal' if records else 'disabled')
         menu.add_command(label='导出选中书单', command=lambda: self.export_book_list([self.library_book(r) for r in records]), state='normal' if records else 'disabled')

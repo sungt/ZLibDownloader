@@ -1,4 +1,4 @@
-﻿ZLibraryDownloader v1.25.3（Windows x64）
+﻿ZLibraryDownloader v1.26.0（Windows x64）
 构建日期：2026-10-20
 ====================================================
 

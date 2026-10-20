@@ -111,6 +111,9 @@ class NewBooksMixin:
         self.newbooks_auto_spin.bind('<Return>', self._apply_newbooks_auto_refresh)
         self.newbooks_auto_spin.bind('<FocusOut>', self._apply_newbooks_auto_refresh)
         ttk.Label(auto, text='分钟', style='Panel.TLabel').pack(side='left')
+        # 连续无新书时自动放慢（见 services.newbooks.adaptive_interval），这里显示当前实际间隔
+        self.newbooks_auto_hint = tk.StringVar(master=self.root, value='')
+        ttk.Label(auto, textvariable=self.newbooks_auto_hint, style='BarHint.TLabel').pack(side='left', padx=(4, 0))
         panel.add(action_button(panel, text='刷新记录', icon='file', command=self.show_refresh_log))
         panel.add(action_button(panel, text='显示列', command=lambda: self.newbooks_table.show_columns_menu()))
 
@@ -208,6 +211,7 @@ class NewBooksMixin:
             self.newbooks_auto_minutes.set(str(minutes))
         self.newbooks_auto_spin.configure(state='normal' if enabled else 'disabled')
         if minutes != previous:
+            self._newbooks_idle_streak = 0
             self.ctx.settings.newbooks_auto_refresh = minutes
             try:
                 self.ctx.config_manager.save(self.ctx.settings)
@@ -225,9 +229,38 @@ class NewBooksMixin:
             except tk.TclError:
                 pass
             self._after_newbooks_refresh = None
-        minutes = int(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0) or 0)
+        minutes = self._newbooks_effective_interval()
+        base = int(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0) or 0)
+        hint = getattr(self, 'newbooks_auto_hint', None)
+        if hint is not None:
+            hint.set('（暂无新书，已放慢到每 %d 分钟）' % minutes if base > 0 and minutes > base else '')
         if minutes > 0 and not self._closing:
             self._after_newbooks_refresh = self.root.after(minutes * 60 * 1000, self._auto_refresh_newbooks)
+
+    def _newbooks_effective_interval(self) -> int:
+        """实际自动刷新间隔：连续几次没有新书就逐步放慢，有新书立即恢复用户设置。"""
+        from ..services.newbooks import adaptive_interval
+        base = int(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0) or 0)
+        return adaptive_interval(base, getattr(self, '_newbooks_idle_streak', 0))
+
+    def _note_newbooks_refresh_result(self, page, source: str) -> None:
+        """自动刷新没有新书：放慢一档；任何刷新发现新书：恢复用户设置的间隔。"""
+        try:
+            fresh = int(getattr(page, 'new_count', 0) or 0)
+        except (TypeError, ValueError):
+            fresh = 0
+        before = self._newbooks_effective_interval()
+        if fresh > 0:
+            self._newbooks_idle_streak = 0
+        elif source == 'auto':
+            self._newbooks_idle_streak = getattr(self, '_newbooks_idle_streak', 0) + 1
+        else:
+            return
+        after = self._newbooks_effective_interval()
+        if after != before:
+            log.info('最近收录自动刷新间隔：%d → %d 分钟（%s）', before, after,
+                     '发现新书，恢复设置的间隔' if fresh > 0 else '连续无新书，放慢以减少请求')
+            self._schedule_newbooks_auto_refresh()
 
     def _auto_refresh_newbooks(self):
         self._after_newbooks_refresh = None
@@ -236,7 +269,7 @@ class NewBooksMixin:
         self._schedule_newbooks_auto_refresh()
         if not getattr(self, '_newbooks_inflight', False):
             log.info('最近收录自动刷新触发：%s（每 %d 分钟，后台进行）', _now_text(),
-                     int(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0) or 0))
+                     self._newbooks_effective_interval())
             self.refresh_newbooks(force=True, background=True, source='auto')
 
     def _sync_newbooks_auto_refresh_controls(self):
@@ -314,6 +347,7 @@ class NewBooksMixin:
             self._show_newbooks(page)
             if not offline and source in ('manual', 'auto'):
                 self._notify_newbooks_found(page)
+                self._note_newbooks_refresh_result(page, source)
             if offline:
                 log.info('最近收录刷新（离线）%s：读取当天缓存，取到 %d 本', _now_text(), len(page.books))
 

@@ -346,6 +346,8 @@ class BookActionsMixin:
                 state='normal' if local else 'disabled')
         command('打开所在目录并选中文件', 'folder',
                 lambda: self.reveal_file(path), state='normal' if path else 'disabled')
+        from .external_tools_view import add_tools_menu
+        add_tools_menu(self, menu, self._saved_paths_for_rows(table, chosen_rows, books))
         kindle = self.kindle_menu_entry(self._saved_paths_for_rows(table, chosen_rows, books))
         if kindle:
             kindle_label, kindle_state, kindle_paths = kindle

@@ -398,6 +398,30 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         if loader is not None:
             loader.schedule()
 
+    def _ratings_changed(self) -> None:
+        """查到新的豆瓣评分：用了评分排序/筛选的列表稍后重新应用一次（合并 2 秒内的多次更新）。"""
+        if getattr(self, "_after_ratings_changed", None) or getattr(self, "_closing", False):
+            return
+
+        def apply():
+            self._after_ratings_changed = None
+            if getattr(self, "_closing", False):
+                return
+            from .newbooks_tools import apply_local, rating_active
+            try:
+                if rating_active(self):
+                    apply_local(self)
+                if self.search_rating_active():
+                    self._apply_search_sort()
+                if getattr(self, "current_page", "") == "library" and self.library_rating_active():
+                    self.refresh_library()
+            except (tk.TclError, AttributeError) as exc:
+                log.debug("按评分重新筛选失败：%s", exc)
+        try:
+            self._after_ratings_changed = self.root.after(2000, apply)
+        except tk.TclError:
+            self._after_ratings_changed = None
+
     def _post_action_done(self, data) -> None:
         if not data or not data.get("message"):
             return
@@ -1326,6 +1350,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._toast.hide()   # 取消自动隐藏计时，避免窗口销毁后回调报错
         for after_id in [self._after_poll, self._after_status, self._after_tray,
                          getattr(self, '_after_newbooks_refresh', None),
+                         getattr(self, '_after_ratings_changed', None),
                          getattr(self, '_marker_after', None), getattr(self, '_after_maintenance', None),
                          *self._after_startup]:
             if after_id:

@@ -34,7 +34,9 @@ class CoverLoader:
 
     def load(self, pairs: List[Tuple[str, str]], *, search_request_id=None) -> None:
         app = self.app
-        pairs = [(url, iid) for url, iid in pairs if url and iid]
+        from ..cache import CoverCache
+        # 网站的“无封面”占位地址不发请求：这些书直接保留生成的书名封面
+        pairs = [(url, iid) for url, iid in pairs if url and iid and CoverCache.usable_url(url)]
         if not HAVE_PIL:
             return
         tables = self._tables(_LIST_TABLES)

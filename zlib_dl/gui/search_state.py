@@ -16,6 +16,7 @@ def snapshot(host):
         'sort': host.search_sort_var.get(),
         'descending': bool(host._search_sort_descending),
         'secondary': host.search_secondary_var.get(),
+        'rating': host.search_rating_var.get() if hasattr(host, 'search_rating_var') else '',
         'group_versions': bool(host.search_group_var.get()),
         'only_undownloaded': bool(host.search_only_undownloaded.get()),
         'availability': host.search_availability_var.get(),
@@ -42,6 +43,9 @@ def restore(host, state):
     host.search_sort_var.set(sort if sort in choices else '默认')
     host._search_sort_descending = bool(state.get('descending', False))
     host.search_secondary_var.set('大小' if state.get('secondary') == '大小' else '书名')
+    if hasattr(host, 'search_rating_var'):
+        from ..rating_filter import ANY_LABEL, RATING_CHOICES
+        host.search_rating_var.set(state.get('rating') if state.get('rating') in RATING_CHOICES else ANY_LABEL)
     host.search_group_var.set(bool(state.get('group_versions', False)))
     host.search_only_undownloaded.set(bool(state.get('only_undownloaded', False)))
     availability = state.get('availability', AVAILABILITY_LABELS['records'])
@@ -70,4 +74,7 @@ def summary(state):
         parts.append('本页 ' + str(state.get('availability', AVAILABILITY_LABELS['records'])))
     if state.get('group_versions'):
         parts.append('本页合并版本')
+    from ..rating_filter import threshold
+    if threshold(state.get('rating')):
+        parts.append('本页 ' + str(state['rating']))
     return parts

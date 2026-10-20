@@ -7,6 +7,7 @@ import hashlib
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -175,12 +176,29 @@ class DatabaseFixesTest(unittest.TestCase):
 
 
 class LoggingConfigTest(unittest.TestCase):
-    def test_log_rotation_keeps_more_history(self):
+    def test_log_rotates_daily_and_keeps_two_weeks(self):
         from zlib_dl import logs
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-            handler = logs.setup_file_logging(os.path.join(folder, "z.log"))
+            path = os.path.join(folder, "z.log")
+            # 旧版按大小轮转留下的文件：超过保留期的清掉，近期的保留
+            for name, age in (("z.log.1", 1), ("z.log.4", 30), ("z.log.2026-10-01", 30), ("other.log.3", 30)):
+                full = os.path.join(folder, name)
+                open(full, "w").close()
+                stamp = time.time() - age * 86400
+                os.utime(full, (stamp, stamp))
+            handler = logs.setup_file_logging(path)
             try:
-                self.assertEqual((handler.maxBytes, handler.backupCount), (5 * 1024 * 1024, 5))
+                self.assertEqual((handler.when, handler.backupCount), ("MIDNIGHT", logs.LOG_KEEP_DAYS))
+                self.assertEqual(sorted(os.listdir(folder)), ["other.log.3", "z.log", "z.log.1", "z.log.2026-10-01"],
+                                 "按日期命名的旧日志交给轮转处理器按天数清理")
+                logs.log.info("轮转前")
+                with mock.patch("os.rename", side_effect=PermissionError("被占用")), \
+                        mock.patch("os.replace", side_effect=PermissionError("被占用")):
+                    handler.doRollover()   # Windows 上文件被占用：不抛错，继续写原文件
+                logs.log.info("轮转失败后仍可写")
+                handler.flush()
+                with open(path, encoding="utf-8") as stream:
+                    self.assertIn("轮转失败后仍可写", stream.read())
             finally:
                 logs.log.removeHandler(handler)
                 handler.close()

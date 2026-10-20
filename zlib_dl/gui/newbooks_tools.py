@@ -10,7 +10,7 @@ from .table_tools import CheckSelection
 
 # 本页排序选项；带 ↑/↓ 的是显式方向，其余默认升序。保留旧版的“格式/作者”以兼容已保存的选择。
 SORT_CHOICES = ['默认', '大小 ↓', '大小 ↑', '年份 ↓', '年份 ↑', '格式', '格式 ↑', '格式 ↓',
-                '书名 ↑', '书名 ↓', '作者', '作者 ↑', '作者 ↓', '首次发现']
+                '书名 ↑', '书名 ↓', '作者', '作者 ↑', '作者 ↓', '首次发现', '豆瓣评分 ↓', '豆瓣评分 ↑']
 
 
 def set_sort(host, choice):
@@ -51,6 +51,11 @@ def build_tools(host, parent, before, panel=None):
         combo = frame.add(ttk.Combobox(frame, textvariable=var, values=values, width=width, state='readonly'))
         combo.bind('<<ComboboxSelected>>', lambda event: apply_local(host))
     host.newbooks_sort_combo = combo
+    from ..rating_filter import RATING_CHOICES
+    host.newbooks_rating = tk.StringVar(master=host.root, value=RATING_CHOICES[0])
+    rating = frame.add(ttk.Combobox(frame, textvariable=host.newbooks_rating, values=RATING_CHOICES, width=9, state='readonly'))
+    rating.bind('<<ComboboxSelected>>', lambda event: apply_local(host))
+    host.newbooks_rating_combo = rating
     host.newbooks_min_size, host.newbooks_max_size = tk.StringVar(master=host.root), tk.StringVar(master=host.root)
     host.newbooks_year_filter = tk.StringVar(master=host.root, value='全部')
     host.newbooks_hide_downloaded = tk.BooleanVar(master=host.root, value=False)
@@ -140,6 +145,8 @@ def clear_local_filters(host, *, apply=True):
     host.newbooks_year_filter.set('全部')
     host.newbooks_hide_downloaded.set(False)
     host.newbooks_sort.set('默认')
+    from ..rating_filter import ANY_LABEL
+    host.newbooks_rating.set(ANY_LABEL)
     if apply:
         apply_local(host)
 
@@ -161,6 +168,10 @@ def filter_summary(host):
         parts.append('本页 ' + host.newbooks_year_filter.get())
     if host.newbooks_hide_downloaded.get():
         parts.append('本页隐藏本地可用')
+    from ..rating_filter import threshold
+    if threshold(host.newbooks_rating.get()):
+        hidden = getattr(host, '_newbooks_rating_hidden', 0)
+        parts.append('本页 %s%s' % (host.newbooks_rating.get(), '（隐藏 %d 本）' % hidden if hidden else ''))
     host.newbooks_filter_summary.set(parts)
 
 
@@ -193,6 +204,9 @@ def apply_local(host):
             log.warning('保存收录排序设置失败：%s', exc)
     hide = host.newbooks_hide_downloaded.get()
     state = year_filter_state(host.newbooks_year_filter.get())
+    from ..rating_filter import book_rating, filter_items, threshold
+    minimum = threshold(host.newbooks_rating.get())
+    hidden = [0]
     host._newbooks_filter_id += 1
     generation = host._newbooks_filter_id
     selected = list(host.newbooks_table.selected())
@@ -206,6 +220,8 @@ def apply_local(host):
             books = [b for b in books if not normalize_year(b.year)]
         elif state == 'has':
             books = [b for b in books if normalize_year(b.year)]
+        # 豆瓣评分：已知不达标的去掉，还没查到的先留着（评分到了会自动重新筛选）
+        books, hidden[0] = filter_items(books, minimum, book_rating)
         if sort == '首次发现':
             def first_seen(book):
                 arrival = host.ctx.newbooks.arrival(book.id)
@@ -217,6 +233,7 @@ def apply_local(host):
     def done(books):
         if generation != host._newbooks_filter_id or page is not host._newbooks_raw_page:
             return
+        host._newbooks_rating_hidden = hidden[0]
         host._render_newbooks(replace(page, books=books))
         host.newbooks_table.tree.selection_set([iid for iid in selected if host.newbooks_table.exists(iid)])
         host.newbooks_checks.sync()
@@ -264,3 +281,12 @@ def more_menu(host, button):
         menu.add_command(label=text, command=callback, state='normal' if enabled else 'disabled')
     menu.post(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
     host.newbooks_more = menu
+
+
+def rating_active(host) -> bool:
+    """本页用了豆瓣评分排序或筛选：评分陆续查到后需要重新应用。"""
+    from ..rating_filter import threshold
+    try:
+        return bool(threshold(host.newbooks_rating.get()) or host.newbooks_sort.get().startswith('豆瓣评分'))
+    except AttributeError:
+        return False

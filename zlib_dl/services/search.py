@@ -195,9 +195,12 @@ class SearchService:
     def sort_books(books: List[Book], sort_key: str, *, reverse: Optional[bool] = None, secondary: str = "title") -> List[Book]:
         aliases = {"书名": "title", "作者": "author", "出版社": "publisher", "年份": "year",
                    "语言": "language", "格式": "extension", "format": "extension", "大小": "size",
-                   "book id": "book_id", "id": "book_id"}
+                   "book id": "book_id", "id": "book_id", "豆瓣评分": "douban_rating", "评分": "douban_rating"}
         key = (sort_key or "").strip().lower()
         key = aliases.get(key, key)
+        if key == "douban_rating":
+            from ..rating_filter import book_rating, sort_items
+            return sort_items(list(books), book_rating, descending=True if reverse is None else reverse)
         descending = key in ("year", "size") if reverse is None else reverse
         if key not in ("title", "author", "publisher", "language", "hash", "extension", "year", "size", "book_id"):
             return list(books)

@@ -15,7 +15,8 @@ from .widgets import action_button, BOOK_COLUMNS, DataTable, book_download_statu
 
 _LANGUAGE_LABEL_TO_CODE = {label: code for code, label in config.LANGUAGE_LABELS.items()}
 _SORT_COLUMNS = {"title": "书名", "author": "作者", "publisher": "出版社", "year": "年份",
-                 "language": "语言", "extension": "格式", "size": "大小", "book_id": "Book ID", "hash": "Hash"}
+                 "language": "语言", "extension": "格式", "size": "大小", "book_id": "Book ID", "hash": "Hash",
+                 "douban_rating": "豆瓣评分"}
 _SORT_CHOICES = ["默认", *_SORT_COLUMNS.values()]
 
 
@@ -66,6 +67,13 @@ class SearchMixin:
         self.search_sort_direction_button = action_button(sort_group, textvariable=self.search_sort_direction_var,
             command=self._toggle_search_sort_direction, state='disabled')
         self.search_sort_direction_button.pack(side='left', padx=3)
+        from ..rating_filter import RATING_CHOICES
+        self.search_rating_var = tk.StringVar(master=self.root, value=RATING_CHOICES[0])
+        self.search_rating_combo = ttk.Combobox(sort_group, textvariable=self.search_rating_var, width=9,
+                                                state='readonly', values=RATING_CHOICES)
+        self.search_rating_combo.pack(side='left')
+        self.search_rating_combo.bind('<<ComboboxSelected>>', lambda event: (self._apply_search_sort(),
+                                                                             self.refresh_search_filter_summary()))
         self.search_secondary_var = tk.StringVar(master=self.root, value='书名')
         self.search_group_var = tk.BooleanVar(master=self.root, value=self.ctx.settings.search_group_versions)
         filters.add(ttk.Checkbutton(filters, text='合并版本', variable=self.search_group_var, command=self._toggle_search_grouping))
@@ -441,7 +449,7 @@ class SearchMixin:
     # —— 当前页排序：移动现有行，保留选中项与封面 ——
 
     def _on_search_sort_changed(self, event=None) -> None:
-        self._search_sort_descending = self.search_sort_var.get() in ("大小", "年份")
+        self._search_sort_descending = self.search_sort_var.get() in ("大小", "年份", "豆瓣评分")
         self._apply_search_sort()
 
     def _toggle_search_sort_direction(self) -> None:
@@ -456,7 +464,7 @@ class SearchMixin:
             self._search_sort_descending = not self._search_sort_descending
         else:
             self.search_sort_var.set(label)
-            self._search_sort_descending = column in ("size", "year")
+            self._search_sort_descending = column in ("size", "year", "douban_rating")
         self._apply_search_sort()
 
     def _apply_search_sort(self) -> None:
@@ -469,12 +477,40 @@ class SearchMixin:
             arrow = (" ↓" if descending else " ↑") if active and label == title else ""
             self.search_table.tree.heading(column, text=title + arrow)
         books = self.ctx.search.sort_books(self._search_original_books, label, reverse=descending, secondary='size' if self.search_secondary_var.get() == '大小' else 'title')
-        for index, book in enumerate(books):
+        from ..rating_filter import book_rating, passes, threshold
+        minimum = threshold(self.search_rating_var.get()) if hasattr(self, 'search_rating_var') else 0.0
+        index, hidden = 0, 0
+        for book in books:
             iid = book_iid("s", book)
-            if self.search_table.exists(iid):
-                self.search_table.tree.move(iid, "", index)
-                tags = tuple(tag for tag in self.search_table.tree.item(iid, "tags") if tag != "odd")
-                self.search_table.tree.item(iid, tags=tags + (("odd",) if index % 2 else ()))
+            if not self.search_table.exists(iid):
+                continue
+            if not passes(book_rating(book), minimum):
+                # 豆瓣评分已知且不达标：收起这一行（还没查到评分的先保留）
+                self.search_table.hide_row(iid)
+                hidden += 1
+                continue
+            self.search_table.place_row(iid, index)
+            tags = tuple(tag for tag in self.search_table.tree.item(iid, "tags") if tag != "odd")
+            self.search_table.tree.item(iid, tags=tags + (("odd",) if index % 2 else ()))
+            index += 1
+        self._search_rating_hidden = hidden
+        if hidden:
+            self._sync_search_selection()
+            if not index:
+                self.search_table.set_empty_state('本页已查到评分的书都低于“%s”；可放宽评分条件或翻页。' % self.search_rating_var.get(),
+                                                  action_text='评分不限', command=self._clear_search_rating)
+        self.search_table._update_empty()
+
+    def _clear_search_rating(self) -> None:
+        from ..rating_filter import ANY_LABEL
+        self.search_rating_var.set(ANY_LABEL)
+        self._apply_search_sort()
+        self.refresh_search_filter_summary()
+
+    def search_rating_active(self) -> bool:
+        from ..rating_filter import threshold
+        return bool(getattr(self, '_search_original_books', None)) and bool(
+            threshold(self.search_rating_var.get()) or self.search_sort_var.get() == '豆瓣评分')
 
     # —— 选择与操作 ——
 

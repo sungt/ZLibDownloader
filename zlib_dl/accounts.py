@@ -210,11 +210,29 @@ class AccountManager:
             return
         self.save()
 
-    def _save_session(self, account: Account) -> None:
+    # 关键字段没变时，最多每 30 分钟才把会话重新写盘一次（其余 cookie 如挑战凭据会频繁变化）
+    SESSION_RESAVE_SECONDS = 1800.0
+
+    @staticmethod
+    def _session_key(snapshot) -> tuple:
+        cookies = dict(getattr(snapshot, "cookies", {}) or {})
+        return (cookies.get("remix_userid", ""), cookies.get("remix_userkey", ""),
+                getattr(snapshot, "domain", ""), getattr(snapshot, "mode", ""),
+                getattr(snapshot, "user_id", ""), getattr(snapshot, "email", ""))
+
+    def _save_session(self, account: Account, *, force: bool = False) -> None:
+        """保存登录会话。以前几乎每次请求都加密写盘一次（日志里一天上千次“已保存账户会话”）；
+        现在只有登录凭据、域名或账号信息变化时才写，其余情况最多 30 分钟写一次。"""
         snapshot = account.session_snapshot()
         account.session = snapshot
+        key = self._session_key(snapshot)
+        now = time.monotonic()
+        last_key, last_at = getattr(account, "_session_saved", (None, 0.0))
+        if not force and key == last_key and now - last_at < self.SESSION_RESAVE_SECONDS:
+            return
         with self._write_lock:
             self.session_store.save(account.record.id, snapshot)
+        account._session_saved = (key, now)
 
     # —— 查询 ——
 
@@ -550,7 +568,7 @@ class AccountManager:
                 account.close_client()
                 raise
             account.session = account.session_snapshot()
-            self._save_session(account)
+            self._save_session(account, force=True)   # 用户刚登录：无论内容是否变化都立即写盘
             account.record.downloads_today = limit.daily_amount
             account.record.downloads_limit = limit.daily_allowed
             account.record.downloads_remaining = limit.daily_remaining
@@ -573,6 +591,12 @@ class AccountManager:
         elif kind == "domain":
             status = AccountStatus.DOMAIN_ERROR
         elif kind == "network":
+            # 网络抖动（TLS 错误、超时、代理故障）属于本机网络或域名，不是账户的问题：
+            # 已确认正常 / 额度用完的账户保持原状态，只记下最近错误，首页“可用账户”和剩余额度不再被误减。
+            if account.status in (AccountStatus.OK, AccountStatus.QUOTA_EXHAUSTED):
+                account.record.last_error = "网络波动（账户状态未改变）：%s" % exc
+                log.info("账户 %s 遇到网络波动，状态保持“%s”：%s", account.record.id, account.status.label, exc)
+                return
             status = AccountStatus.NETWORK_ERROR
         else:
             log.warning("账户 %s 刷新失败（%s）：%s", account.record.id, kind, exc)

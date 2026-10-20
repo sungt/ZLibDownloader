@@ -51,6 +51,7 @@ python -m unittest discover -s tests/zlib -t .
 - Tk 的具名字体、`PhotoImage` 必须保留 Python 引用，否则被回收后 Tk 里也随之删除（表现为“named font … does not exist”）。
 - Tk 的 `tag names` 返回顺序不是优先级顺序，不要据此断言；标签优先级以配置先后为准，用截图核对。
 - 测试日志里的 `invalid command name "…_fit_title"` 是窗口销毁时残留的 after 回调噪音，不影响结果。
+  新增的 `after()` 定时回调要在 `app._on_close()` 的取消列表里登记（或绑定 `<Destroy>` 时 `after_cancel`），不要再制造新的同类噪音。
 
 ### 4. 打包失败时怎么查
 

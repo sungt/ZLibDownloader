@@ -165,6 +165,53 @@ class CoverCacheTest(unittest.TestCase):
         self.assertFalse(cache._direct().trust_env)
         self.assertIs(cache._direct(), cache._direct())
 
+    def test_site_placeholder_cover_is_never_requested(self):
+        cache = CoverCache(self._tmp.name, session=self.session)
+        for url in ("/img/cover-not-exists.png", "https://z-lib.gd/img/cover-not-exists.png", "", "ftp://x/a.jpg"):
+            self.assertIsNone(cache.get(url))
+        self.assertEqual(self.session.calls, [], "无封面占位地址不发请求")
+        self.assertFalse(CoverCache.usable_url("/img/cover-not-exists.png"))
+        self.assertTrue(CoverCache.usable_url("https://covers.example/a.jpg"))
+
+    def test_cooldown_depends_on_failure_kind(self):
+        import time as real_time
+        from types import SimpleNamespace
+        from unittest import mock
+        import zlib_dl.cache as cache_module
+        self.session.add("GET", "https://covers.example/gone.jpg", FakeResponse(404, b"", {}))
+        self.session.add("GET", "https://covers.example/busy.jpg", FakeResponse(503, b"", {}))
+        cache = CoverCache(self._tmp.name, session=self.session)
+        clock = {"now": 1000.0}
+        fake = SimpleNamespace(time=lambda: clock["now"], sleep=real_time.sleep, monotonic=real_time.monotonic)
+        with mock.patch.object(cache_module, "time", fake):
+            self.assertIsNone(cache.get("https://covers.example/gone.jpg"))
+            self.assertIsNone(cache.get("https://covers.example/busy.jpg"))
+            clock["now"] += 120
+            calls = len(self.session.calls)
+            cache.get("https://covers.example/gone.jpg")
+            cache.get("https://covers.example/busy.jpg")
+            self.assertEqual(len(self.session.calls), calls + 1, "404 当天不再请求，临时错误 1 分钟后可再试")
+
+    def test_replace_retries_when_target_is_briefly_locked(self):
+        from unittest import mock
+        cache = CoverCache(self._tmp.name, session=self.session)
+        tmp = os.path.join(self._tmp.name, "x.part")
+        target = os.path.join(self._tmp.name, "x.jpg")
+        with open(tmp, "wb") as handle:
+            handle.write(self._png())
+        real_replace = os.replace
+        attempts = {"n": 0}
+
+        def flaky(src, dst):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise PermissionError(32, "另一个程序正在使用此文件")
+            return real_replace(src, dst)
+        with mock.patch("zlib_dl.cache.os.replace", side_effect=flaky):
+            self.assertTrue(cache._replace(tmp, target))
+        self.assertTrue(os.path.isfile(target))
+        self.assertEqual(attempts["n"], 3)
+
     def test_rejects_non_image_and_tiny(self):
         cache = CoverCache(self._tmp.name, session=self.session)
         self.session.add("GET", "https://covers.example/b.jpg",

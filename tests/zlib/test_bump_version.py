@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import bump_version
 
@@ -19,6 +21,10 @@ class BumpVersionTest(unittest.TestCase):
     """在临时目录里放一份五处版本文件，验证脚本只改该改的地方。"""
 
     def setUp(self):
+        # 脚本的中文提示不写进测试日志：Windows 打包日志是 GBK，混进 UTF-8 输出会变成乱码
+        stdout = mock.patch("sys.stdout", new_callable=io.StringIO)
+        stdout.start()
+        self.addCleanup(stdout.stop)
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = self._tmp.name
         os.makedirs(os.path.join(self.root, "zlib_dl"))

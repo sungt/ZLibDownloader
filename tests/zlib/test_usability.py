@@ -11,6 +11,7 @@ import tempfile
 import tkinter as tk
 import time
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from tkinter import ttk
 from unittest import mock
@@ -285,6 +286,29 @@ class UsabilityGuiTest(unittest.TestCase):
         with mock.patch.object(self.app, "refresh_newbooks") as refresh:
             self.app._auto_refresh_newbooks()
             refresh.assert_not_called()
+
+    def test_auto_refresh_slows_down_when_idle_and_resets_on_new_books(self):
+        """v1.26.0：连续无新书 3→6→12→30 分钟；发现新书立即回到用户设置的间隔。"""
+        self.show("newbooks")
+        self.app.newbooks_auto_minutes.set("3")
+        self.app.newbooks_auto_var.set(True)
+        self.app._apply_newbooks_auto_refresh()
+        idle = SimpleNamespace(new_count=0)
+        seen = []
+        for _ in range(4):
+            self.app._note_newbooks_refresh_result(idle, "auto")
+            seen.append(self.app._newbooks_effective_interval())
+        self.assertEqual(seen, [6, 12, 30, 30])
+        self.assertIn("30 分钟", self.app.newbooks_auto_hint.get())
+        self.app._note_newbooks_refresh_result(idle, "manual")
+        self.assertEqual(self.app._newbooks_effective_interval(), 30, "手动刷新没有新书不影响自动间隔")
+        self.app._note_newbooks_refresh_result(SimpleNamespace(new_count=2), "manual")
+        self.assertEqual(self.app._newbooks_effective_interval(), 3)
+        self.assertEqual(self.app.newbooks_auto_hint.get(), "")
+        self.app._note_newbooks_refresh_result(idle, "auto")
+        self.app.newbooks_auto_minutes.set("5")
+        self.app._apply_newbooks_auto_refresh()
+        self.assertEqual(self.app._newbooks_effective_interval(), 5, "改了设置就从新间隔重新开始")
 
     def test_background_auto_refresh_is_silent_and_skips_invalid_year(self):
         self.show("newbooks")

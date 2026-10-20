@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """日志：logger 名 "zlib"。
 
-- 文件日志：logs/zlibrary.log，5 MiB × 5 轮转（见 setup_file_logging）；
+- 文件日志：logs/zlibrary.log，每天零点轮转为 zlibrary.log.YYYY-MM-DD，保留 14 天（见 setup_file_logging）；
 - 控制台：纯文本；
 - GUI：QueueLogHandler 投递 ("log", 文本) 事件（线程安全，主线程消费）。
 内核（除 gui/ 外）只写日志、不 print。
@@ -13,8 +13,9 @@ import logging
 import os
 import sys
 import threading
+import time
 from functools import wraps
-from logging.handlers import RotatingFileHandler
+from logging.handlers import TimedRotatingFileHandler
 from .secrets import redact
 
 log = logging.getLogger("zlib")
@@ -51,10 +52,53 @@ class _PlainFormatter(logging.Formatter):
         return redact(text)
 
 
-_file_handler: RotatingFileHandler | None = None
+LOG_KEEP_DAYS = 14
 
 
-def setup_file_logging(path: str, level: int = logging.DEBUG) -> RotatingFileHandler:
+class DailyFileHandler(TimedRotatingFileHandler):
+    """按天轮转；轮转失败（Windows 上日志文件被其它程序打开）时继续写当前文件，不刷错误到控制台。"""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path, when="midnight", backupCount=LOG_KEEP_DAYS, encoding="utf-8", delay=False)
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError:
+            # 改名失败：保持写入原文件，明天再试
+            if self.stream is None:
+                self.stream = self._open()
+            self.rolloverAt = self.computeRollover(int(time.time()))
+
+
+def cleanup_old_logs(path: str, *, keep_days: int = LOG_KEEP_DAYS, now: float | None = None) -> int:
+    """删掉旧版按大小轮转留下的 zlibrary.log.1…5 中超过保留期的文件；返回删除个数。"""
+    import time as _time
+    folder, base = os.path.split(os.path.abspath(path))
+    limit = (now if now is not None else _time.time()) - keep_days * 86400
+    removed = 0
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return 0
+    for name in names:
+        suffix = name[len(base) + 1:] if name.startswith(base + ".") else ""
+        if not suffix.isdigit():
+            continue
+        full = os.path.join(folder, name)
+        try:
+            if os.path.getmtime(full) < limit:
+                os.remove(full)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+_file_handler: DailyFileHandler | None = None
+
+
+def setup_file_logging(path: str, level: int = logging.DEBUG) -> DailyFileHandler:
     """配置文件日志（幂等：重复调用只更新路径）。"""
     global _file_handler
     if _file_handler is not None:
@@ -65,7 +109,8 @@ def setup_file_logging(path: str, level: int = logging.DEBUG) -> RotatingFileHan
             pass
         _file_handler = None
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    handler = RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
+    cleanup_old_logs(path)
+    handler = DailyFileHandler(path)
     handler.setFormatter(_PlainFormatter())
     handler.setLevel(level)
     log.addHandler(handler)

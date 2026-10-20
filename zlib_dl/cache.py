@@ -219,7 +219,12 @@ class CoverCache:
                 pass
         with self._guard:
             self._memory = dict(list(self._memory.items())[-512:])
-            self._failed = {url: stamp for url, stamp in list(self._failed.items())[-512:] if now - stamp < 300}
+            kept = {}
+            for url, value in list(self._failed.items())[-512:]:
+                stamp, cooldown = value if isinstance(value, tuple) else (value, 300.0)
+                if now - stamp < cooldown:
+                    kept[url] = (stamp, cooldown)
+            self._failed = kept
         return total
 
     def _path_for(self, url: str, extension: str) -> str:
@@ -231,18 +236,32 @@ class CoverCache:
         with _transfer_lock(self._path_for(url or '', '.lock'), None):
             return self._get(url, allow_download=allow_download)
 
+    # 失败后多久再试：网站明确没有这张图（404/410、不是图片）当天不再请求；网络类失败 1 分钟后即可再试
+    MISSING_COOLDOWN = 86400.0
+    NETWORK_COOLDOWN = 60.0
+
+    @staticmethod
+    def usable_url(url: str) -> bool:
+        """网站对没有封面的书返回占位图地址（如 /img/cover-not-exists.png，还是相对路径）：直接当作“无封面”。"""
+        url = (url or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return False
+        return "cover-not-exists" not in url.lower() and "no-cover" not in url.lower()
+
     def _get(self, url: str, *, allow_download: bool = True) -> Optional[str]:
         url = (url or "").strip()
-        if not url:
+        if not url or not self.usable_url(url):
             return None
         cached = self._memory.get(url)
         if cached and os.path.exists(cached):
             os.utime(cached, None)
             return cached
-        # 失败冷却，避免每行都重试
-        failed_at = self._failed.get(url)
-        if failed_at and time.time() - failed_at < 300:
-            return None
+        # 失败冷却，避免每行都重试（冷却时长按失败原因区分）
+        failed = self._failed.get(url)
+        if failed:
+            failed_at, cooldown = failed if isinstance(failed, tuple) else (failed, 300.0)
+            if time.time() - failed_at < cooldown:
+                return None
         extension = os.path.splitext(urlparse(url).path)[1].lower()
         if extension not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"):
             extension = ".jpg"
@@ -255,16 +274,19 @@ class CoverCache:
             return path
         if not allow_download:
             return None
-        if self._download(url, path):
+        outcome = self._download(url, path)
+        if outcome is True:
             self._memory[url] = path
             self._trim_if_due()
             return path
+        cooldown = self.MISSING_COOLDOWN if outcome == "missing" else self.NETWORK_COOLDOWN
         with self._guard:
-            self._failed[url] = time.time()
+            self._failed[url] = (time.time(), cooldown)
             self._failed = dict(list(self._failed.items())[-512:])
         return None
 
-    def _download(self, url: str, path: str) -> bool:
+    def _download(self, url: str, path: str):
+        """成功返回 True；网站确认没有这张图返回 "missing"；网络等临时问题返回 False。"""
         from .services.douban import DoubanError
         from .services.douban_browser import is_douban_image
         headers = {"User-Agent": self.user_agent} if self.user_agent else None
@@ -278,11 +300,13 @@ class CoverCache:
             except (requests.RequestException, DoubanError) as exc:
                 log.debug("封面下载失败（%s）：%s", url, exc)
                 return False
+            if response.status_code in (404, 410):
+                return "missing"
             if response.status_code != 200:
                 return False
             content_type = (response.headers.get("Content-Type") or "").lower()
             if content_type and not content_type.startswith("image/"):
-                return False
+                return "missing"
             total = 0
             with open(tmp, "wb") as handle:
                 for chunk in response.iter_content(16 * 1024):
@@ -293,9 +317,8 @@ class CoverCache:
                         return False
                     handle.write(chunk)
             if total < 64:
-                return False
-            os.replace(tmp, path)
-            return True
+                return "missing"
+            return self._replace(tmp, path)
         except (OSError, requests.RequestException) as exc:
             log.debug("封面保存失败（%s）：%s", url, exc)
             return False
@@ -308,6 +331,23 @@ class CoverCache:
                     os.remove(tmp)
                 except OSError:
                     pass
+
+    def _replace(self, tmp: str, path: str) -> bool:
+        """把下载好的临时文件换成正式文件。
+
+        Windows 上目标文件可能正被杀毒软件、缩略图服务或另一个线程短暂占用（WinError 32），
+        以前直接失败、这张封面就丢了；现在稍等重试，目标已被别的线程写好时直接采用。
+        """
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return True
+            except PermissionError:
+                if os.path.exists(path) and os.path.getsize(path) > 0:
+                    return True
+                time.sleep(0.05 * (attempt + 1))
+        os.replace(tmp, path)
+        return True
 
     def clear(self) -> int:
         removed = 0

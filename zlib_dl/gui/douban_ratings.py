@@ -23,6 +23,8 @@ MAX_BLOCKED_BACKOFF = 60 * 60  # 连续被拒时最长退避（秒）
 ERROR_RETRY = 120            # 普通失败后的最短重试间隔（秒）
 MAX_PENDING = 400            # 单轮最多挂起的查询数，避免历史上看过的整页无限堆积
 LOADING_TEXT = "…"           # 正在查询/等待重试时的占位符（“没查到”显示空）
+BLOCKED_PREFIX = "受限"      # 全局限流期间未查到的书显示“受限12分”：说明为什么空着、多久后继续
+SLOW_AFTER_BLOCK = 30 * 60   # 限流解除后这段时间内查询间隔加倍，避免刚恢复又被限
 
 
 class DoubanRatingLoader:
@@ -36,6 +38,7 @@ class DoubanRatingLoader:
         self._next_at = 0.0
         self._blocked_until = 0.0
         self._blocked_streak = 0
+        self._slow_until = 0.0
         self._failures = 0
         self._closed = False
         # 节流参数做成实例属性：测试可以注入很小的值，不必打补丁改模块常量，
@@ -151,15 +154,32 @@ class DoubanRatingLoader:
                 return False
         return sorted(rows, key=lambda row: not visible(row))
 
+    def blocked_minutes(self) -> int:
+        """全局限流还剩多少分钟（向上取整）；未限流返回 0。"""
+        remaining = self._blocked_until - time.time()
+        return int(remaining // 60) + (1 if remaining % 60 else 0) if remaining > 0 else 0
+
+    def blocked_text(self) -> str:
+        minutes = self.blocked_minutes()
+        return "%s%d分" % (BLOCKED_PREFIX, minutes) if minutes else ""
+
+    @staticmethod
+    def is_placeholder(text: str) -> bool:
+        return text == LOADING_TEXT or str(text or "").startswith(BLOCKED_PREFIX)
+
     def _apply(self, rows: List[Dict[str, Any]]) -> None:
+        blocked = self.blocked_text() if self._enabled() else ""
         for row in rows:
             text = self.values.get(row["key"], "")
             if not text and self._is_loading(row["key"]):
                 # 查询中的书显示省略号：与“没查到”（空）区分开，用户知道还在查
                 text = LOADING_TEXT
+            elif not text and blocked and row["key"] not in self.values:
+                # 豆瓣限流期间：空白会被当成“没有评分”，标出“受限N分”说明原因与恢复时间
+                text = blocked
             book = row.get("book")
             if book is not None and hasattr(book, "douban_rating"):
-                book.douban_rating = "" if text == LOADING_TEXT else text
+                book.douban_rating = "" if self.is_placeholder(text) else text
             try:
                 if row["table"].tree.set(row["iid"], "douban_rating") != text:
                     row["table"].tree.set(row["iid"], "douban_rating", text)
@@ -187,6 +207,7 @@ class DoubanRatingLoader:
         self._failed_keys.clear()
         self._blocked_until = 0.0
         self._blocked_streak = 0
+        self._slow_until = 0.0
         self._failures = 0
         self.last_error = ""
         self._next_at = 0.0
@@ -227,6 +248,9 @@ class DoubanRatingLoader:
                     self.values[key] = text
                     remember_text(key, text)
                 self._apply(rows)
+                hook = getattr(self.app, "_ratings_changed", None)
+                if callable(hook):
+                    hook()
             if self._enabled():
                 for key, row in list(unknown.items())[:MAX_PENDING]:
                     if key not in self.values and key not in self._pending:
@@ -239,8 +263,17 @@ class DoubanRatingLoader:
         now = time.time()
         self._failed_keys = {key: when for key, when in self._failed_keys.items() if when > now}
         if now < self._blocked_until:
-            self._schedule_after((self._blocked_until - now + 1) * 1000, self._wake)
+            # 每分钟刷新一次“受限N分”倒计时；到点后自动继续
+            self._apply(self._rows())
+            status = getattr(self.app, "douban_status_var", None)
+            if status is not None:
+                status.set("豆瓣查询状态：豆瓣受限，约 %d 分钟后继续（期间暂停评分查询）" % self.blocked_minutes())
+            self._schedule_after(min(self._blocked_until - now + 1, 60) * 1000, self._wake)
             return
+        if self._blocked_until:
+            # 刚从限流恢复：清掉“受限N分”占位
+            self._blocked_until = 0.0
+            self._apply(self._rows())
         if not self._pending:
             return
         if now < self._next_at:
@@ -256,7 +289,8 @@ class DoubanRatingLoader:
         query = self._pending.pop(key)
         title, author, isbn, year = query
         self._fetching = True
-        self._next_at = now + self.query_interval
+        # 限流刚解除的半小时内放慢一倍，避免一恢复就再次触发限流
+        self._next_at = now + self.query_interval * (2 if now < self._slow_until else 1)
         status = getattr(self.app, "douban_status_var", None)
         if status is not None:
             status.set("豆瓣查询状态：正在查询，验证恢复时可能稍久…")
@@ -276,6 +310,9 @@ class DoubanRatingLoader:
             self._failed_keys.pop(key, None)
             self._store(key, rating)
             self._apply(self._rows())
+            hook = getattr(self.app, "_ratings_changed", None)
+            if callable(hook):
+                hook()
             self._pump()
 
         def failed(exc) -> None:
@@ -291,7 +328,12 @@ class DoubanRatingLoader:
                 self._blocked_streak = min(self._blocked_streak + 1, 4)
                 backoff = min(BLOCKED_BACKOFF * (2 ** (self._blocked_streak - 1)), MAX_BLOCKED_BACKOFF)
                 self._blocked_until = time.time() + backoff
-                log.warning("豆瓣评分暂时不可用：%s（%d 分钟后重试）", exc, backoff // 60)
+                self._slow_until = self._blocked_until + SLOW_AFTER_BLOCK
+                # 连续限流只在第一次记警告，其后记 info：日志不再被同一原因刷屏
+                (log.warning if self._blocked_streak == 1 else log.info)(
+                    "豆瓣评分暂时不可用：%s（%d 分钟后继续，期间暂停查询）", exc, backoff // 60)
+                if status is not None:
+                    status.set("豆瓣查询状态：豆瓣受限，约 %d 分钟后继续（期间暂停评分查询）" % (backoff // 60))
             else:
                 log.debug("豆瓣评分查询失败：%s", exc)
                 # 只推迟这本书，其它书继续查；否则一次网络抖动会让整页评分空白两分钟。

@@ -378,7 +378,10 @@ class DoubanRatingGuiTest(unittest.TestCase):
             self.assertGreater(loader._blocked_until, time.time(), "限流后应进入退避")
             key = rating_key(book.title, book.author)
             self.assertEqual(self.ctx.db.douban_ratings([key]), {}, "限流不能写成“没找到”缓存")
-            self.assertEqual(self.app.search_table.tree.set("s-9-z", "douban_rating"), "")
+            self.assertTrue(self.wait(lambda: self.app.search_table.tree.set("s-9-z", "douban_rating").startswith("受限")),
+                            "限流期间标出“受限N分”，不留空白让人以为没有评分")
+            self.assertEqual(book.douban_rating if hasattr(book, "douban_rating") else "", "", "占位文字不当评分值")
+            self.assertIn("约 10 分钟后继续", self.app.douban_status_var.get())
             # 退避结束后重试成功（取消已排定的长退避定时，模拟时间到）
             loader._blocked_until = 0
             if loader._after is not None:

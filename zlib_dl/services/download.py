@@ -27,6 +27,7 @@ from ..errors import (
     DownloadCancelledError,
     DownloadContentError,
     HTTPStatusError,
+    MissingLinkError,
     ZlibError,
 )
 from ..logs import log, with_task_logging
@@ -35,6 +36,9 @@ from ..netutil import retry_delay, sleep_cancelable
 from .queue_controls import DownloadControlsMixin
 
 MAX_ACCOUNT_SWITCHES = 3
+# 下载节点故障（Cloudflare 52x / 未返回下载链接）时换账户的快速重试间隔与“缺链接”的重试上限
+NODE_SWITCH_DELAY = 8.0
+MISSING_LINK_RETRIES = 3
 SERVER_MIN_RETRIES = 5   # 网站端临时故障至少自动重试的次数
 
 
@@ -312,6 +316,8 @@ class DownloadManager(DownloadControlsMixin):
         self._cancel_events: Dict[str, threading.Event] = {}
         self._pause_events: Dict[str, threading.Event] = {}
         self._tried_accounts: Dict[str, List[str]] = {}
+        # 下载节点故障后“下一次尽量换个账户”：软排除，没有其它账户时仍用原账户
+        self._avoid_accounts: Dict[str, str] = {}
         self._target_workers = 1
         self._next_serial = 0
         self._active_worker_serials = set()
@@ -459,6 +465,7 @@ class DownloadManager(DownloadControlsMixin):
         # 看到旧排除列表后再次把任务暂停。
         for task in self.queue.all():
             self._tried_accounts.pop(task.id, None)
+            self._avoid_accounts.pop(task.id, None)
         for event in self._pause_events.values():
             event.clear()
         self.queue.resume_all(automatic=automatic)
@@ -494,12 +501,14 @@ class DownloadManager(DownloadControlsMixin):
         self._cancel_events.pop(task_id, None)
         self._pause_events.pop(task_id, None)
         self._tried_accounts.pop(task_id, None)
+        self._avoid_accounts.pop(task_id, None)
 
     def retry_failed(self, task_ids=None) -> int:
         count = 0
         for task in self.queue.all():
             if task.status == TaskStatus.FAILED.value and (task_ids is None or task.id in task_ids):
                 self._tried_accounts.pop(task.id, None)
+                self._avoid_accounts.pop(task.id, None)
                 self._cancel_events.pop(task.id, None)
                 self._pause_events.pop(task.id, None)
                 self.queue.update(task.id, status=TaskStatus.WAITING.value, error="", retries=0,
@@ -696,8 +705,14 @@ class DownloadManager(DownloadControlsMixin):
             if task.status in (TaskStatus.PAUSED.value, TaskStatus.CANCELLED.value, TaskStatus.PLANNED.value):
                 return
         tried = self._tried_accounts.setdefault(task.id, [])
-        account = self.accounts.reserve_available_account(task.id, exclude=tried,
-            preferred_id=task.account_id if task.error_kind in ("network", "incomplete") else "")
+        avoid = self._avoid_accounts.get(task.id, "")
+        account = None
+        if avoid:
+            # 上次是下载节点故障：先试其它账户（拿到的是另一条下载链接/节点）
+            account = self.accounts.reserve_available_account(task.id, exclude=list(tried) + [avoid])
+        if account is None:
+            account = self.accounts.reserve_available_account(task.id, exclude=tried,
+                preferred_id=task.account_id if task.error_kind in ("network", "incomplete") else "")
         if account is None:
             enabled = self.accounts.enabled_accounts()
             quota = enabled and all(a.record.downloads_remaining == 0 or a.status == AccountStatus.QUOTA_EXHAUSTED for a in enabled)
@@ -706,7 +721,7 @@ class DownloadManager(DownloadControlsMixin):
             with self.queue._cond:
                 if task.status not in (TaskStatus.PAUSED.value, TaskStatus.CANCELLED.value):
                     self.queue.update(task.id, status=status.value, retry_at=time.time() + 60 if network else 0.0,
-                        speed=0.0, error="等待额度刷新或次日恢复" if quota else (
+                        speed=0.0, error="今日额度已用完：次日 0:00 恢复，届时自动继续" if quota else (
                             "等待网络恢复；也可手动继续" if network else "等待可用账户：请登录、刷新状态，或等待当前任务完成"))
             return
         try:
@@ -901,6 +916,16 @@ class DownloadManager(DownloadControlsMixin):
             return base, ""
         return os.path.join(base, *folders), stem
 
+    def _has_alternative_account(self, task: DownloadTask, account) -> bool:
+        """除当前账户和已试过的账户外，是否还有能下载的账户（只读判断，不预约）。"""
+        skip = set(self._tried_accounts.get(task.id, [])) | {account.record.id}
+        try:
+            candidates = self.accounts.enabled_accounts()
+        except Exception:  # noqa: BLE001 - 判断失败就当没有，保持原账户
+            return False
+        return any(a.record.id not in skip and a.has_session and a.quota_available
+                   and a.status in (AccountStatus.OK, AccountStatus.NETWORK_ERROR) for a in candidates)
+
     def _handle_task_error(self, task: DownloadTask, account, exc: ZlibError,
                            *, transfer_started: bool = False) -> None:
         with self.queue._cond:
@@ -925,6 +950,31 @@ class DownloadManager(DownloadControlsMixin):
             # 传输阶段真实失败：回写该域名的下载能力健康（代理故障只记诊断）。
             self.accounts.mark_download_failure(account, exc)
 
+        node_fault = isinstance(exc, MissingLinkError) or (
+            isinstance(exc, HTTPStatusError) and exc.status_code in config.CLOUDFLARE_STATUS)
+        alternative = False
+        if node_fault:
+            alternative = self._has_alternative_account(task, account)
+            if alternative:
+                self._avoid_accounts[task.id] = account.record.id
+            else:
+                self._avoid_accounts.pop(task.id, None)
+
+        if isinstance(exc, MissingLinkError):
+            budget = max(1, min(settings.max_retries or MISSING_LINK_RETRIES, MISSING_LINK_RETRIES))
+            if task.retries < budget:
+                task.retries += 1
+                delay = NODE_SWITCH_DELAY if alternative else retry_delay(task.retries, base=20.0, cap=120.0)
+                message = "服务端未返回下载链接，%s（第 %d 次）" % (
+                    "换个账户重新获取" if alternative else "约 %d 秒后重新获取" % int(delay), task.retries)
+                log.info("任务「%s」%s", task.title or task.id, message)
+                self.queue.update(task.id, status=TaskStatus.WAITING_NETWORK.value, error=message,
+                                  retries=task.retries, speed=0.0, retry_at=time.time() + delay)
+                return
+            self.queue.update(task.id, status=TaskStatus.FAILED.value, speed=0.0,
+                              error="服务端多次未返回下载链接：该文件可能暂不可用，可稍后在队列中右键重试")
+            return
+
         if kind in ("network", "incomplete"):
             # 网站端临时故障（Cloudflare 52x、网关错误、限流）往往持续几分钟：间隔拉长、至少重试 5 次
             server = isinstance(exc, HTTPStatusError)
@@ -933,8 +983,12 @@ class DownloadManager(DownloadControlsMixin):
                 task.retries += 1
                 delay = retry_delay(task.retries, base=config.SERVER_RETRY_BASE, cap=config.SERVER_RETRY_MAX) \
                     if server else retry_delay(task.retries)
+                if node_fault and alternative and task.retries <= 2:
+                    # 换账户等于换下载节点：头两次快速换，之后仍按服务端故障的长间隔退避
+                    delay = min(delay, NODE_SWITCH_DELAY)
                 if server:
-                    message = "%s（第 %d 次，约 %d 秒后重试）" % (message, task.retries, int(delay))
+                    message = "%s（第 %d 次，%s约 %d 秒后重试）" % (
+                        message, task.retries, "换账户/下载节点，" if alternative else "", int(delay))
                 self.queue.update(task.id, status=TaskStatus.WAITING_NETWORK.value, error=message,
                                   retries=task.retries, speed=0.0, retry_at=time.time() + delay)
                 return

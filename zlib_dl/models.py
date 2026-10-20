@@ -534,6 +534,7 @@ class Settings:
     recent_searches: List[str] = field(default_factory=list)
     saved_searches: List[Dict[str, Any]] = field(default_factory=list)
     watches: List[Dict[str, Any]] = field(default_factory=list)   # 关注作者 / 关键词（见 watches.py）
+    external_tools: List[Dict[str, Any]] = field(default_factory=list)   # 书库右键“外部工具”（见 external_tools.py）
     cover_cache_mb: int = 100
     cover_cache_days: int = 30
     douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
@@ -671,6 +672,8 @@ class Settings:
             data[key] = data[key][:50]
         from .watches import normalize_watches
         data["watches"] = normalize_watches(data.get("watches"))
+        from .external_tools import normalize_tools
+        data["external_tools"] = normalize_tools(data.get("external_tools"))
         data["queue_status_filter"] = str(data.get("queue_status_filter") or "全部")
         data["queue_year_filter"] = str(data.get("queue_year_filter") or "全部")
         return cls(**data)
