@@ -314,12 +314,13 @@ class FirstBatchGuiTest(unittest.TestCase):
             self.app.search_var.set("正在等待的搜索")
             self.app.do_search(1)
             cancelled = run.call_args.kwargs
-            self.assertEqual(self.app.search_cancel_button.winfo_manager(), "pack")
             self._pump(.04)
             self.assertTrue(self.app.search_cancel_button.winfo_ismapped())
             page = self.app._pages["search"]
-            self.assertLessEqual(self.app.search_force_check.winfo_rootx() + self.app.search_force_check.winfo_width(),
+            self.assertLessEqual(self.app.search_cancel_button.winfo_rootx() + self.app.search_cancel_button.winfo_width(),
                                  page.winfo_rootx() + page.winfo_width())
+            self.assertLessEqual(self.app.search_cancel_button.winfo_rooty() + self.app.search_cancel_button.winfo_height(),
+                                 page.winfo_rooty() + page.winfo_height())
             self.app.search_cancel_button.invoke()
             self.assertIsNone(self.app._search_pending_id)
             self.assertEqual(self.app.search_cancel_button.winfo_manager(), "")

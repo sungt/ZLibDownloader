@@ -25,8 +25,10 @@ class FeedbackGuiTest(unittest.TestCase):
     _wait_rows = gui_fixture.GuiSmokeTest._wait_rows
     _wait_until = gui_fixture.GuiSmokeTest._wait_until
 
-    def show(self, page):
+    def show(self, page, table=None):
         self.app.show_page(page)
+        if page == 'home' and table is not None:
+            self.app.home_activity_tabs.select(1 if table is self.app.home_new_table else 0)
         self.root.geometry('1280x820')
         self.root.deiconify()
         self._pump(.12)
@@ -133,7 +135,7 @@ class FeedbackGuiTest(unittest.TestCase):
         keys = ['search', 'newbooks', 'home_new', 'home_recent', 'history', 'queue', 'library']
         for page, key, (table, getter, source) in zip(pages, keys, self.app._book_tables):
             with self.subTest(page=page, key=key):
-                self.show(page)
+                self.show(page, table)
                 before = table.tree.column('title', 'width')
                 selected = table.selected()
                 self.drag(table, 'title', -65)
@@ -156,7 +158,7 @@ class FeedbackGuiTest(unittest.TestCase):
         keys = ['search', 'newbooks', 'home_new', 'home_recent', 'history', 'queue', 'library']
         for page, key, (table, getter, source) in zip(pages, keys, self.app._book_tables):
             with self.subTest(page=page, key=key):
-                self.show(page)
+                self.show(page, table)
                 before = self.visible(table)
                 self.assertGreaterEqual(len(before), 4)
                 prefix, moved, onto = before[0], before[1], before[2]
@@ -387,6 +389,94 @@ class FeedbackGuiTest(unittest.TestCase):
         index = next(i for i in range(menu.index('end') + 1) if menu.type(i) == 'command' and menu.entrycget(i, 'label') == '打开所在目录并选中文件')
         self.assertEqual(menu.entrycget(index, 'state'), 'disabled')
 
+    def test_send_to_kindle_on_every_file_list_when_app_installed(self):
+        """装了 Send to Kindle 时，各文件列表与弹窗的右键菜单都能直接发送。"""
+        self._pump(.25)
+        book = Book(id='1', hash='a1', title='书目1', author='作者', extension='epub')
+        path = str(Path(self._tmp.name) / 'owned.epub')
+        Path(path).write_bytes(b'fixture')
+        task = self.task(1, completed=True)
+        self.ctx.db.record_download(book_id='1', book_hash='a1', extension='epub', title=book.title,
+            author=book.author, file_path=path)
+        self.app._show_search_results(SearchPage(books=[book]))
+        self.app._show_newbooks(SearchPage(books=[book]))
+        self.app._newbooks_loaded = True
+        self.app.refresh_history()
+        self.app.refresh_library()
+        self.app._refresh_home_recent()
+        self.assertTrue(self._wait_until(lambda: self.app.history_table.tree.get_children()),
+                        '历史列表应异步加载出结果')
+        self._pump(.3)
+        self.app._home_new_books = {'hn-1-a1': book}
+        self.app.home_new_table.clear()
+        self.app.home_new_table.add((book.title, book.author, '中文', 'epub'), iid='hn-1-a1')
+        pages = ['search', 'newbooks', 'home', 'home', 'history', 'queue', 'library']
+        with mock.patch.object(self.app, 'refresh_home'), \
+                mock.patch('zlib_dl.kindle.find_send_to_kindle', return_value=r'C:\Fake\SendToKindle.exe'), \
+                mock.patch('zlib_dl.kindle.subprocess.Popen') as popen:
+            for page, (table, getter, source) in zip(pages, self.app._book_tables):
+                with self.subTest(page=page, table=str(table.tree)):
+                    self.show(page)
+                    iid = table.tree.get_children()[0]
+                    menu = self.menu(table, iid)
+                    self.assertIn('发送到 Kindle', self.labels(menu))
+                    self.invoke(menu, '发送到 Kindle')
+                    command = popen.call_args.args[0]
+                    self.assertEqual(command[:5], [r'C:\Fake\SendToKindle.exe', '-cmd', 'send',
+                                                   '-launcher', 'shellextension'])
+                    self.assertIn(task.file_path if table is self.app.queue_table else path, command)
+            # “已下载的文件”弹窗的右键菜单
+            dialog = self.app.show_downloaded_files(book)
+            self._pump(.05)
+            state = self.app._downloaded_files_dialog
+            row = state['table'].tree.get_children()[0]
+            state['table'].tree.selection_set(row)
+            state['table'].tree.focus(row)
+            with mock.patch('tkinter.Menu.tk_popup'):
+                state['show_menu']()
+            self.assertIn('发送到 Kindle', self.labels(state['menu']))
+            self.invoke(state['menu'], '发送到 Kindle')
+            self.assertIn(path, popen.call_args.args[0])
+            dialog.destroy()
+            # 首页“今日完成”弹窗的右键菜单
+            self.app._home_show_today_done()
+            today = self.app._today_done_dialog
+            rows = today['table'].tree.get_children()
+            self.assertTrue(rows)
+            today['table'].tree.selection_set(rows[0])
+            today['table'].tree.focus(rows[0])
+            with mock.patch('tkinter.Menu.tk_popup'):
+                today['show_menu']()
+            self.assertIn('发送到 Kindle', self.labels(today['menu']))
+            self.invoke(today['menu'], '发送到 Kindle')
+            self.assertIn(path, popen.call_args.args[0])
+            today['dialog'].destroy()
+
+    def test_send_to_kindle_hidden_without_app_and_disabled_for_unsupported_format(self):
+        path = str(Path(self._tmp.name) / 'owned.epub')
+        Path(path).write_bytes(b'fixture')
+        self.ctx.db.record_download(book_id='1', book_hash='a', title='书', author='作者', extension='epub', file_path=path)
+        self.app._show_search_results(SearchPage(books=[Book(id='1', hash='a', title='书', author='作者', extension='epub')]))
+        self.show('search')
+        with mock.patch('zlib_dl.kindle.find_send_to_kindle', return_value=''), \
+                mock.patch('zlib_dl.kindle.subprocess.Popen') as popen:
+            labels = self.labels(self.menu(self.app.search_table, 's-1-a'))
+            self.assertNotIn('发送到 Kindle', labels)
+            popen.assert_not_called()
+        mobi = str(Path(self._tmp.name) / 'legacy.mobi')
+        Path(mobi).write_bytes(b'fixture')
+        self.ctx.db.record_download(book_id='9', book_hash='z', title='旧格式', author='作者', extension='mobi', file_path=mobi)
+        self.app._show_search_results(SearchPage(books=[Book(id='9', hash='z', title='旧格式', author='作者', extension='mobi')]))
+        with mock.patch('zlib_dl.kindle.find_send_to_kindle', return_value=r'C:\Fake\SendToKindle.exe'), \
+                mock.patch('zlib_dl.kindle.subprocess.Popen') as popen:
+            menu = self.menu(self.app.search_table, 's-9-z')
+            labels = self.labels(menu)
+            self.assertIn('发送到 Kindle（格式不支持）', labels)
+            index = next(i for i in range(menu.index('end') + 1) if menu.type(i) == 'command'
+                         and menu.entrycget(i, 'label') == '发送到 Kindle（格式不支持）')
+            self.assertEqual(menu.entrycget(index, 'state'), 'disabled')
+            popen.assert_not_called()
+
     def test_basket_has_reveal_menu_and_resizable_title(self):
         self.show('search')
         book = Book(id='1', hash='a', title='书', extension='epub')
@@ -435,13 +525,301 @@ class FeedbackGuiTest(unittest.TestCase):
         state['combo'].configure(values=['epub', 'pdf'])
         state['combo'].current(1)
         with mock.patch('tkinter.Menu.tk_popup'), mock.patch.object(self.app, 'reveal_file') as reveal, \
+                mock.patch.object(self.app, 'open_path') as open_file, \
+                mock.patch.object(self.app, 'open_with_dialog') as choose, \
                 mock.patch('webbrowser.open', return_value=True) as browser:
             state['show_local_menu'](SimpleNamespace(x_root=10, y_root=10))
+            self.invoke(state['local_menu'], '打开')
+            open_file.assert_called_once_with(path)
+            self.invoke(state['local_menu'], '打开方式…')
+            choose.assert_called_once_with(path)
             self.invoke(state['local_menu'], '打开所在目录并选中文件')
             reveal.assert_called_once_with(path)
             self.invoke(state['local_menu'], '打开豆瓣链接')
             self.assertEqual(parse_qs(urlsplit(browser.call_args.args[0]).query)['search_text'], [other.title])
         dialog.destroy()
+
+    # —— 反馈一：首页“最近收录”的下载状态列 ——
+
+    def test_home_newbooks_shows_download_status_column(self):
+        """首页“最近收录”窗口有“下载状态”列，异步刷新后显示已下载，书名不再带 ✓ 前缀。"""
+        self._pump(.4)   # 等启动时的首次首页刷新落地，再注入测试行
+        book = Book(id='1', hash='a1', title='首页书', author='作者', extension='epub')
+        path = str(Path(self._tmp.name) / '首页书.epub')
+        Path(path).write_bytes(b'fixture')
+        self.ctx.db.record_download(book_id='1', book_hash='a1', extension='epub', title=book.title,
+                                    author=book.author, file_path=path)
+        self.app._home_new_books = {'hn-1-a1': book}
+        table = self.app.home_new_table
+        table.clear()
+        table.add((book.title, book.author, '中文', '2020', '简体中文', 'epub', '1.00 MB', '今天 10:00', ''),
+                  iid='hn-1-a1')
+        self.assertIn('status', self.visible(table), '首页最近收录应有下载状态列')
+        self.app._refresh_book_download_markers()
+        self.assertTrue(self._wait_until(lambda: table.tree.set('hn-1-a1', 'status') == '✓ 已下载'),
+                        '下载状态列应异步补上已下载标记')
+        self.assertEqual(table.tree.set('hn-1-a1', 'title'), book.title, '有状态列时书名不应再带 ✓ 前缀')
+
+    # —— 反馈二：已完成书目右键“打开 / 打开方式” ——
+
+    def test_completed_book_menu_offers_open_and_open_with(self):
+        book = Book(id='1', hash='a1', title='书目1', author='作者', extension='epub')
+        path = str(Path(self._tmp.name) / 'owned.epub')
+        Path(path).write_bytes(b'fixture')
+        self.task(1, completed=True)
+        self.ctx.db.record_download(book_id='1', book_hash='a1', extension='epub', title=book.title,
+                                    author=book.author, file_path=path)
+        self.app._show_search_results(SearchPage(books=[book]))
+        self.show('search')
+        menu = self.menu(self.app.search_table, 's-1-a1')
+        self.assertIn('打开', self.labels(menu))
+        self.assertIn('打开方式…', self.labels(menu))
+        with mock.patch.object(self.app, 'open_path') as open_file:
+            self.invoke(menu, '打开')
+            open_file.assert_called_once_with(path)
+        with mock.patch.object(self.app, 'open_with_dialog') as choose:
+            self.invoke(menu, '打开方式…')
+            choose.assert_called_once_with(path)
+        # 未下载的书目：两项都置灰，不会误用同书其它格式的文件
+        self.app._show_search_results(SearchPage(books=[Book(id='9', hash='z9', title='未下载', extension='epub')]))
+        menu = self.menu(self.app.search_table, 's-9-z9')
+        for label in ('打开', '打开方式…'):
+            index = next(index for index in range(menu.index('end') + 1)
+                         if menu.type(index) == 'command' and menu.entrycget(index, 'label') == label)
+            self.assertEqual(menu.entrycget(index, 'state'), 'disabled', label)
+
+    def test_file_dialogs_offer_open_with(self):
+        book = Book(id='1', hash='a1', title='书目1', author='作者', extension='epub')
+        path = str(Path(self._tmp.name) / 'owned.epub')
+        Path(path).write_bytes(b'fixture')
+        self.task(1, completed=True)
+        self.ctx.db.record_download(book_id='1', book_hash='a1', extension='epub', title=book.title,
+                                    author=book.author, file_path=path)
+        dialog = self.app.show_downloaded_files(book)
+        self._pump(.05)
+        state = self.app._downloaded_files_dialog
+        row = state['table'].tree.get_children()[0]
+        state['table'].tree.selection_set(row)
+        state['table'].tree.focus(row)
+        with mock.patch('tkinter.Menu.tk_popup'):
+            state['show_menu']()
+        self.assertIn('打开方式…', self.labels(state['menu']))
+        with mock.patch.object(self.app, 'open_with_dialog') as choose:
+            self.invoke(state['menu'], '打开方式…')
+            choose.assert_called_once_with(path)
+        dialog.destroy()
+        self.app._home_show_today_done()
+        today = self.app._today_done_dialog
+        rows = today['table'].tree.get_children()
+        self.assertTrue(rows)
+        today['table'].tree.selection_set(rows[0])
+        today['table'].tree.focus(rows[0])
+        with mock.patch('tkinter.Menu.tk_popup'):
+            today['show_menu']()
+        self.assertIn('打开方式…', self.labels(today['menu']))
+        with mock.patch.object(self.app, 'open_with_dialog') as choose:
+            self.invoke(today['menu'], '打开方式…')
+            choose.assert_called_once()
+        today['dialog'].destroy()
+
+    def test_open_with_dialog_uses_shell_choice_and_reports_missing_file(self):
+        path = str(Path(self._tmp.name) / 'owned.epub')
+        Path(path).write_bytes(b'fixture')
+        with mock.patch('zlib_dl.osutil.open_with_choice') as choice:
+            self.app.open_with_dialog(path)
+            choice.assert_called_once_with(path)
+        with mock.patch('tkinter.messagebox.showwarning') as warn, \
+                mock.patch('zlib_dl.osutil.open_with_choice') as choice:
+            self.app.open_with_dialog(str(Path(self._tmp.name) / 'missing.epub'))
+            warn.assert_called_once()
+            choice.assert_not_called()
+
+    # —— 反馈三：单击行任意位置切换选中 ——
+
+    def click_row(self, table, iid, column='title'):
+        table.tree.see(iid)
+        self._pump(.03)
+        x, y, width, height = table.tree.bbox(iid, column)
+        table.tree.event_generate('<Button-1>', x=x + width // 2, y=y + height // 2)
+        table.tree.event_generate('<ButtonRelease-1>', x=x + width // 2, y=y + height // 2)
+        self._pump(.05)
+
+    def test_click_anywhere_toggles_checkbox_in_every_list(self):
+        """默认“点击整行即勾选”：所有书单单击行内任意位置勾选，再单击取消。"""
+        book = Book(id='1', hash='a1', title='书目1', author='作者', extension='epub')
+        path = str(Path(self._tmp.name) / 'owned.epub')
+        Path(path).write_bytes(b'fixture')
+        self.ctx.db.record_download(book_id='1', book_hash='a1', extension='epub', title=book.title,
+                                    author=book.author, file_path=path)
+        task = self.task(1, completed=True)
+        self.app._show_search_results(SearchPage(books=[book]))
+        self.app._show_newbooks(SearchPage(books=[book]))
+        self.app._newbooks_loaded = True
+        self.app.refresh_history()
+        self.app.refresh_library()
+        self.assertTrue(self._wait_until(lambda: self.app.history_table.tree.get_children()), '历史列表应异步加载出结果')
+        self.assertEqual(self.ctx.settings.selection_click_mode, 'row', '默认应为点击整行即勾选')
+        cases = [('search', self.app.search_table, 's-1-a1'),
+                 ('newbooks', self.app.newbooks_table, 'n-1-a1'),
+                 ('queue', self.app.queue_table, 'task-' + task.id),
+                 ('history', self.app.history_table, None),
+                 ('library', self.app.library_table, None)]
+        for page, table, expected in cases:
+            with self.subTest(page=page):
+                self.show(page)
+                self.assertTrue(self._wait_until(lambda t=table: t.tree.get_children()), page)
+                self._pump(.15)
+                iid = expected if expected and table.exists(expected) else table.tree.get_children()[0]
+                self.click_row(table, iid)
+                self.assertEqual(table.tree.set(iid, 'checked'), '☑', '%s：单击行应勾选' % page)
+                self.assertEqual(table.selected(), [iid], page)
+                self.click_row(table, iid)
+                self.assertEqual(table.tree.set(iid, 'checked'), '☐', '%s：再次单击应取消' % page)
+                self.assertEqual(table.selected(), [], page)
+
+    def test_double_click_on_row_toggles_instead_of_opening_detail(self):
+        """“点击整行即勾选”下，双击就是勾选后又取消，不会弹出详情窗口。"""
+        book = Book(id='1', hash='a1', title='书目1', author='作者', extension='epub')
+        self.app._show_search_results(SearchPage(books=[book]))
+        self.show('search')
+        table = self.app.search_table
+        iid = table.tree.get_children()[0]
+        self.click_row(table, iid)
+        self.assertEqual(table.tree.set(iid, 'checked'), '☑')
+        with mock.patch.object(self.app, 'show_book_detail_dialog') as detail:
+            x, y, width, height = table.tree.bbox(iid, 'title')
+            table.tree.event_generate('<Button-1>', x=x + width // 2, y=y + height // 2)
+            table.tree.event_generate('<ButtonRelease-1>', x=x + width // 2, y=y + height // 2)
+            self._pump(.1)
+            detail.assert_not_called()
+        self.assertEqual(table.tree.set(iid, 'checked'), '☐', '第二下应取消勾选')
+
+    def test_double_click_still_opens_detail_in_locate_mode(self):
+        """保留旧习惯（点击行仅定位）时，双击行仍然打开详情。"""
+        book = Book(id='1', hash='a1', title='书目1', author='作者', extension='epub')
+        self.ctx.settings.selection_click_mode = 'locate'
+        self.app._show_search_results(SearchPage(books=[book]))
+        self.show('search')
+        table = self.app.search_table
+        iid = table.tree.get_children()[0]
+        with mock.patch.object(self.app, 'show_book_detail_dialog') as detail:
+            self.click_row(table, iid)
+            x, y, width, height = table.tree.bbox(iid, 'title')
+            table.tree.event_generate('<Button-1>', x=x + width // 2, y=y + height // 2)
+            table.tree.event_generate('<ButtonRelease-1>', x=x + width // 2, y=y + height // 2)
+            self._pump(.1)
+            detail.assert_called_once()
+        self.assertEqual(table.selected(), [], '点击行仅定位时不应勾选')
+
+    # —— 反馈四：“加入队列并开始下载”按钮 ——
+
+    def test_start_download_button_enqueues_without_leaving_page(self):
+        books = [Book(id='1', hash='a1', title='书1', extension='epub'),
+                 Book(id='2', hash='a2', title='书2', extension='epub')]
+        self.app._show_search_results(SearchPage(books=books))
+        self.show('search')
+        self.app.search_table.tree.selection_set(['s-1-a1'])
+        self.app._sync_search_selection()
+        menu = self.app.search_download_actions.menu
+        self.assertEqual(menu.entrycget(0, 'label'), '加入待开始队列（暂不下载）')
+        self.assertEqual(menu.entrycget(1, 'label'), '开始下载')
+        menu.invoke(1)
+        tasks = self.ctx.downloads.queue.all()
+        self.assertEqual([task.book_id for task in tasks], ['1'])
+        self.assertNotEqual(tasks[0].status, TaskStatus.PLANNED.value, '应直接开始下载，而不是加入待开始')
+        self.assertEqual(self.app.current_page, 'search', '不应跳转到下载队列窗口')
+
+        self.app._show_newbooks(SearchPage(books=books))
+        self.app._newbooks_loaded = True
+        self.show('newbooks')
+        self.assertTrue(self._wait_until(lambda: self.app.newbooks_table.tree.get_children()))
+        self.app.newbooks_table.tree.selection_set(['n-2-a2'])
+        self.app.newbooks_checks.sync()
+        self.assertEqual(self.app.newbooks_download_actions.menu.entrycget(1, 'label'), '开始下载')
+        self.app.newbooks_download_actions.menu.invoke(1)
+        self.assertEqual({task.book_id for task in self.ctx.downloads.queue.all()}, {'1', '2'})
+        self.assertEqual(self.app.current_page, 'newbooks', '不应跳转到下载队列窗口')
+
+    # —— 反馈五：入队成功后立即取消勾选 ——
+
+    def test_queue_buttons_clear_selection_after_enqueue(self):
+        """搜索页三个入队按钮：成功后立即取消本页勾选，操作条收回。"""
+        for index, button in enumerate(('开始下载', '加入待开始队列', '开始下载并留在此页')):
+            book = Book(id=str(10 + index), hash='c%d' % index, title='书%d' % index, extension='epub')
+            self.app._show_search_results(SearchPage(books=[book]))
+            self.show('search')
+            table = self.app.search_table
+            iid = table.tree.get_children()[0]
+            table.tree.selection_set([iid])
+            self.app._sync_search_selection()
+            self.assertEqual(self.app.search_selection_var.get(), '本页已选 1 本')
+            if index == 0:
+                self.app.search_download_button.invoke()
+            else:
+                self.app.search_download_actions.menu.invoke(index - 1)
+            self.assertIn(str(10 + index), {task.book_id for task in self.ctx.downloads.queue.all()}, button)
+            self.assertEqual(table.selected(), [], '%s：入队成功后应取消勾选' % button)
+            self.assertEqual(table.tree.set(iid, 'checked'), '☐', button)
+            self.assertEqual(self.app.search_selection_var.get(), '本页已选 0 本', button)
+            self.assertEqual(self.app.search_selected_actions.winfo_manager(), '',
+                             '%s：取消勾选后应收回批量操作按钮' % button)
+
+    def test_newbooks_buttons_clear_selection_after_enqueue(self):
+        """最近收录页三个入队按钮：成功后立即取消勾选。"""
+        for index, button in enumerate(('开始下载', '加入待开始队列', '开始下载并留在此页')):
+            book = Book(id=str(20 + index), hash='d%d' % index, title='收录%d' % index, extension='epub')
+            self.app._show_newbooks(SearchPage(books=[book]))
+            self.app._newbooks_loaded = True
+            self.show('newbooks')
+            self.assertTrue(self._wait_until(lambda: self.app.newbooks_table.tree.get_children()))
+            table = self.app.newbooks_table
+            iid = table.tree.get_children()[0]
+            table.tree.selection_set([iid])
+            self.app.newbooks_checks.sync()
+            self.assertEqual(self.app.newbooks_selection_var.get(), '本页已选 1 本')
+            if index == 0:
+                self.app.newbooks_download_button.invoke()
+            else:
+                self.app.newbooks_download_actions.menu.invoke(index - 1)
+            self.assertIn(str(20 + index), {task.book_id for task in self.ctx.downloads.queue.all()}, button)
+            self.assertEqual(table.selected(), [], '%s：入队成功后应取消勾选' % button)
+            self.assertEqual(table.tree.set(iid, 'checked'), '☐', button)
+            self.assertEqual(self.app.newbooks_selection_var.get(), '本页已选 0 本', button)
+
+    def test_cancelled_batch_keeps_selection(self):
+        """整批取消（没有新增任务）时保留勾选，方便调整后重试。"""
+        book = Book(id='30', hash='e0', title='书30', extension='epub')
+        self.app._show_search_results(SearchPage(books=[book]))
+        self.show('search')
+        table = self.app.search_table
+        iid = table.tree.get_children()[0]
+        table.tree.selection_set([iid])
+        self.app._sync_search_selection()
+        with mock.patch.object(self.app, 'add_books_to_queue', return_value=0):
+            self.app.search_download_actions.menu.invoke(0)
+        self.assertEqual(table.selected(), [iid], '未新增任务时不应清空勾选')
+        self.assertEqual(self.app.search_selection_var.get(), '本页已选 1 本')
+
+        self.app._show_newbooks(SearchPage(books=[book]))
+        self.app._newbooks_loaded = True
+        self.show('newbooks')
+        self.assertTrue(self._wait_until(lambda: self.app.newbooks_table.tree.get_children()))
+        table = self.app.newbooks_table
+        iid = table.tree.get_children()[0]
+        table.tree.selection_set([iid])
+        self.app.newbooks_checks.sync()
+        with mock.patch.object(self.app, 'add_books_to_queue', return_value=0):
+            self.app.newbooks_download_actions.menu.invoke(0)
+        self.assertEqual(table.selected(), [iid], '未新增任务时不应清空勾选')
+
+
+class ClickModeMigrationTest(unittest.TestCase):
+    def test_legacy_checkbox_setting_migrates_to_row_click(self):
+        from zlib_dl.models import Settings
+        self.assertEqual(Settings.from_dict({}).selection_click_mode, 'row')
+        self.assertEqual(Settings.from_dict({'selection_click_mode': 'checkbox'}).selection_click_mode, 'row')
+        self.assertEqual(Settings.from_dict({'selection_click_mode': 'row'}).selection_click_mode, 'row')
+        self.assertEqual(Settings.from_dict({'selection_click_mode': 'locate'}).selection_click_mode, 'locate')
 
 
 class BookLinkTest(unittest.TestCase):
@@ -579,3 +957,18 @@ class ShellRevealTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 reveal_file(str(Path(tmp) / 'missing.epub'))
             dll.assert_not_called()
+
+
+class OpenWithTest(unittest.TestCase):
+    def test_open_with_choice_uses_windows_openas_verb(self):
+        from zlib_dl import osutil
+        with mock.patch.object(osutil.os, 'startfile', create=True) as starter:
+            osutil.open_with_choice('C:/books/书名.epub')
+        starter.assert_called_once_with('C:/books/书名.epub', 'openas')
+
+    def test_open_with_choice_falls_back_to_default_without_startfile(self):
+        from zlib_dl import osutil
+        with mock.patch.object(osutil.os, 'startfile', None):
+            with mock.patch.object(osutil, 'open_with_default') as fallback:
+                osutil.open_with_choice('C:/books/x.epub')
+        fallback.assert_called_once_with('C:/books/x.epub')

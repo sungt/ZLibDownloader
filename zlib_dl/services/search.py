@@ -9,10 +9,14 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional, Sequence
 import threading
+import time
 
 from .. import config
 from ..cache import SearchCache, search_cache_key
 from ..client import ZLibraryClient
+from ..errors import ZlibError
+from ..health import SEARCH
+from .. import errors as error_kinds
 from ..language import classify_language, matches_filter
 from ..logs import log
 from ..models import Book, SearchPage, Settings
@@ -92,9 +96,19 @@ class SearchService:
             raise ValueError("该搜索条件和页码没有离线缓存，请联网搜索一次，或选择已有的最近搜索")
 
         client = self.client_for(account)
-        result = client.search(query, page=page, limit=limit, exact=exact,
-                               year_from=year_from, year_to=year_to,
-                               languages=languages, extensions=extensions, order=order)
+        started = time.monotonic()
+        try:
+            result = client.search(query, page=page, limit=limit, exact=exact,
+                                   year_from=year_from, year_to=year_to,
+                                   languages=languages, extensions=extensions, order=order)
+        except ZlibError as exc:
+            if error_kinds.is_domain_error(exc) or error_kinds.is_network_error(exc):
+                self._record_search_outcome(getattr(client, "domain", ""), False, exc=exc)
+            raise
+        else:
+            self._record_search_outcome(getattr(client, "domain", ""), True,
+                                        latency_ms=int((time.monotonic() - started) * 1000))
+        result.received_count = len(result.books)
         self.classify_books(result.books)
         api_language = config.LANGUAGE_API_NAMES.get(wanted)
         self._apply_filter(result, wanted, allow_unreported_language=bool(api_language and api_language in languages))
@@ -103,6 +117,19 @@ class SearchService:
         return result
 
     # —— 语言分类与筛选 ——
+
+    def _record_search_outcome(self, domain: str, ok: bool, *, latency_ms: int = 0,
+                               exc: Optional[BaseException] = None) -> None:
+        """把搜索请求结果回写到域名健康状态（熔断与诊断依据）。"""
+        accounts = self.accounts
+        manager = getattr(accounts, "domain_manager", None) if accounts is not None else None
+        recorder = getattr(manager, "record_outcome", None) if manager is not None else None
+        if recorder is None or not domain:
+            return
+        try:
+            recorder(domain, SEARCH, ok, latency_ms=latency_ms, exc=exc)
+        except Exception as error:  # noqa: BLE001 - 诊断记录不能影响搜索
+            log.debug("记录搜索健康状态失败：%s", error)
 
     @staticmethod
     def classify_books(books: List[Book]) -> List[Book]:

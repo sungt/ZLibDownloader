@@ -86,6 +86,9 @@ class HomeStatsGuiTest(unittest.TestCase):
 
     def test_download_cards_jump_to_history_and_new_books_opens_records(self):
         self.app.show_page("home")
+        self.root.deiconify()
+        self.app.home_stats_toggle.invoke()
+        self._pump(.05)
         self.app.home_card_frames["hant_downloads"].event_generate("<Button-1>")
         self._pump(0.05)
         self.assertEqual(self.app.current_page, "history")

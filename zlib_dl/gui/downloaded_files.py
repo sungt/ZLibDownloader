@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ..logs import log
 from ..netutil import human_size
+from .file_menu import popup_file_menu
 from .widgets import DataTable, action_button
 
 DOWNLOADED_FILE_COLUMNS = [
@@ -119,6 +120,24 @@ def show_downloaded_files(host, book, records: Optional[List[Dict[str, Any]]] = 
         host.toast("已复制文件路径", "success")
 
     table.tree.bind("<Double-1>", reveal)
+    menu = tk.Menu(table.tree, tearoff=False)
+
+    def selected_paths() -> List[str]:
+        return [mapping[row].get("file_path") or "" for row in table.selected() if row in mapping]
+
+    def show_menu(event=None):
+        """右键/Shift+F10：先按右键所指行定选中，再弹出文件操作菜单。"""
+        if event is not None:
+            iid = table.tree.identify_row(event.y)
+            if iid:
+                table.tree.focus(iid)
+                if iid not in table.tree.selection():
+                    table.tree.selection_set(iid)
+        return popup_file_menu(host, table.tree, menu, selected_paths(), open_file=open_file,
+                               open_folder=reveal, copy_path=copy_path, event=event)
+
+    table.tree.bind("<Button-3>", show_menu)
+    table.tree.bind("<Shift-F10>", lambda event: show_menu())
     controls = ttk.Frame(dialog, padding=(14, 10, 14, 12))
     controls.pack(fill="x")
     action_button(controls, text="打开文件", icon="book", command=open_file).pack(side="left", padx=3)
@@ -151,5 +170,6 @@ def show_downloaded_files(host, book, records: Optional[List[Dict[str, Any]]] = 
     dialog.bind("<Destroy>", lambda event: save_geometry() if event.widget is dialog else None, add="+")
     dialog.bind("<Escape>", lambda event: close())
     host._downloaded_files_dialog = {"dialog": dialog, "table": table, "records": mapping,
-                                     "reveal": reveal, "open": open_file, "copy_path": copy_path}
+                                     "reveal": reveal, "open": open_file, "copy_path": copy_path,
+                                     "menu": menu, "show_menu": show_menu}
     return dialog

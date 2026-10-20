@@ -110,9 +110,31 @@ def enqueue_batch(host, books, *, source="search", parent=None, planned=False, d
         if status:
             status.set(summary + "（队列顶部可查看批量结果）")
         host._refresh_book_download_markers()
+        if result["added"]:
+            _announce_enqueued(host, result, planned)
         return result["added"]
     finally:
         host._batch_submitting = False
+
+
+def _announce_enqueued(host, result, planned):
+    """开始下载后不再自动跳到队列：用一条浮动提示告诉用户已经开始，并附“查看队列”入口。"""
+    toast = getattr(host, "toast", None)
+    if toast is None:
+        return
+    extra = []
+    if result["queued"]:
+        extra.append("%d 本已在队列" % result["queued"])
+    if result["downloaded"]:
+        extra.append("%d 本本地已有" % result["downloaded"])
+    if result["failed"]:
+        extra.append("%d 本入队失败" % result["failed"])
+    head = ("已加入待开始队列 %d 本" if planned else "已开始下载 %d 本") % result["added"]
+    message = head + ("（%s）" % "，".join(extra) if extra else "")
+    try:
+        toast(message, "success", action=("查看队列", lambda: host.show_page("queue")))
+    except TypeError:   # 测试替身或旧接口不支持 action
+        toast(message, "success")
 
 
 def show_plan(host, books, mode, duplicates, planned):

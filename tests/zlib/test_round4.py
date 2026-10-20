@@ -267,6 +267,7 @@ class Round4GuiTest(unittest.TestCase):
         self.assertEqual(tree.get_children(), ("s-2-b", "s-3-c", "s-5-e"))
         self.assertEqual(tree.set("s-2-b", "extension"), "EPUB +2")
         self.assertIn("合并为", self.app.search_status_var.get())
+        self.assertIn("服务器 未知 条 / 未知 页", self.app.search_status_var.get())
         tree.selection_set("s-2-b")
         self.app._sync_search_selection()
         pdf = self.app._search_groups["s-2-b"][1]

@@ -79,7 +79,7 @@ class BulkSearchGuiTest(unittest.TestCase):
         self.assertTrue(self._wait_until(
             lambda: set(self.app.search_table.tree.get_children()) == {book_iid("s", fresh), book_iid("s", queued)}),
             "已下载的两本应隐藏，未下载和已在队列的保留：%s" % (self.app.search_table.tree.get_children(),))
-        self.assertIn("已隐藏 2 本已下载", self.app.search_status_var.get())
+        self.assertIn("隐藏下载记录 2 本", self.app.search_status_var.get())
         self.assertTrue(self.ctx.config_manager.load(force=True).search_only_undownloaded, "开关写入设置文件")
         self.app.search_only_undownloaded.set(False)
         self.app._toggle_search_only_undownloaded()

@@ -27,6 +27,7 @@ PAGES = (
     PageSpec("notices", "通知中心", "bell", "_build_notices_page"),
     PageSpec("accounts", "账户管理", "user", "_build_accounts_page", section="管理"),
     PageSpec("settings", "设置", "settings", "_build_settings_page"),
+    PageSpec("network", "网络诊断", "globe", "_build_network_page"),
     PageSpec("logs", "日志", "file", "_build_logs_page"),
     PageSpec("about", "帮助与关于", "book", "_build_about_page"),
 )

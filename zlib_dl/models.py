@@ -177,6 +177,7 @@ class SearchPage:
     page: int = 1
     total_pages: int = 0
     total_items: int = 0
+    received_count: int = 0  # 服务器本页文件数，早于语言和本页筛选
     query: str = ""
     from_cache: bool = False
     # 仅本次联网刷新填写，用于“发现新书”提示；不写入缓存
@@ -189,6 +190,7 @@ class SearchPage:
             "page": self.page,
             "total_pages": self.total_pages,
             "total_items": self.total_items,
+            "received_count": self.received_count,
             "query": self.query,
         }
 
@@ -199,6 +201,7 @@ class SearchPage:
             page=_int(raw.get("page")) or 1,
             total_pages=_int(raw.get("total_pages")),
             total_items=_int(raw.get("total_items")),
+            received_count=_int(raw.get("received_count")),
             query=_text(raw.get("query")),
         )
         page.from_cache = True
@@ -451,6 +454,7 @@ class HistoryEntry:
     account_name: str = ""
     downloaded_at: str = ""
     year: str = ""
+    publisher: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -481,6 +485,10 @@ class Settings:
     proxy: str = ""
     domain: str = ""
     auto_detect_domain: bool = True
+    # 网络可靠性升级（1.20.0）：域名级自动熔断/故障切换；用户可关闭，只保留手动选择。
+    auto_failover: bool = True
+    # 用户手动配置的可信候选域名（必须通过白名单校验；动态发现的域名不会写入这里）。
+    preferred_domains: List[str] = field(default_factory=list)
     refresh_quota_on_start: bool = True
     notify_on_complete: bool = True
     notify_on_newbooks: bool = True
@@ -493,7 +501,13 @@ class Settings:
     font_size: int = 10
     density: str = "comfortable"
     compact_nav: bool = False
-    selection_click_mode: str = "checkbox"
+    # 点击书目行的选择方式：row = 点击整行即勾选 / 取消（默认，所有列表生效）；
+    # locate = 点击行只定位，仍需点复选框或按空格勾选（旧版默认，可在设置里改回）
+    selection_click_mode: str = "row"
+    double_click_action: str = "select"  # select = 再次切换勾选；open = 打开详情/本地预览
+    open_queue_on_start: bool = True     # 开始下载后是否跳到队列
+    search_availability: str = "records"  # records = 隐藏下载记录；available = 只隐藏可用文件
+    queue_view: str = "全部"
     double_line_rows: bool = False
     # Del 删除真实文件前是否确认；默认为 True，避免“点一行 + Del”误删已下载的电子书。
     # 关闭后与旧版一致（不弹确认），只删记录的操作始终不弹确认。
@@ -521,6 +535,7 @@ class Settings:
     cover_cache_mb: int = 100
     cover_cache_days: int = 30
     douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
+    douban_browser_recovery: bool = True  # 仅 sec.douban.com PoW 的 Chrome 自动恢复
     queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
     queue_year_filter: str = "全部"     # 下载队列年份筛选
     # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
@@ -584,6 +599,16 @@ class Settings:
         data["page_sizes"] = clean_sizes
         data["first_run_done"] = bool(data.get("first_run_done", False))
         data["seen_version"] = str(data.get("seen_version") or "")
+        data["auto_failover"] = bool(data.get("auto_failover", True))
+        raw_domains = data.get("preferred_domains")
+        if not isinstance(raw_domains, (list, tuple)):
+            raw_domains = []
+        clean_domains = []
+        for item in raw_domains:
+            text = str(item or "").strip().rstrip("/")
+            if text and text not in clean_domains:
+                clean_domains.append(text)
+        data["preferred_domains"] = clean_domains[:20]
         data.setdefault("download_dir", defaults.download_dir)
         for key, low, high in (("font_size", 9, 16), ("cover_cache_mb", 20, 500), ("cover_cache_days", 1, 365)):
             try:
@@ -621,9 +646,19 @@ class Settings:
             data["filename_template"] = validate_template(data.get("filename_template") or "")
         except ValueError:
             data["filename_template"] = ""
-        if data.get("selection_click_mode") not in ("checkbox", "row"):
-            data["selection_click_mode"] = "checkbox"
+        if data.get("selection_click_mode") not in ("locate", "row"):
+            # 旧版默认值 "checkbox"（点击行仅定位）统一升级为点击整行即勾选；
+            # 需要旧习惯的用户可在设置里选“点击行仅定位”。
+            data["selection_click_mode"] = "row"
+        if data.get("double_click_action") not in ("select", "open"):
+            data["double_click_action"] = "select"
+        if data.get("search_availability") not in ("records", "available"):
+            data["search_availability"] = "records"
+        if data.get("queue_view") not in ("全部", "进行中", "待处理", "已结束"):
+            data["queue_view"] = "全部"
+        data["open_queue_on_start"] = bool(data.get("open_queue_on_start", True))
         data["confirm_delete_files"] = bool(data.get("confirm_delete_files", True))
+        data["douban_browser_recovery"] = bool(data.get("douban_browser_recovery", True))
         for key in ("recent_searches", "saved_searches"):
             if not isinstance(data.get(key), list):
                 data[key] = []

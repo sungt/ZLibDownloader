@@ -61,6 +61,9 @@ class DoubanRatingLoader:
 
     def close(self) -> None:
         self._closed = True
+        cancel = getattr(self.app.ctx.douban, "cancel_pending", None)
+        if cancel is not None:
+            cancel()
         if self._after is not None:
             try:
                 self.app.root.after_cancel(self._after)
@@ -254,6 +257,9 @@ class DoubanRatingLoader:
         title, author, isbn, year = query
         self._fetching = True
         self._next_at = now + self.query_interval
+        status = getattr(self.app, "douban_status_var", None)
+        if status is not None:
+            status.set("豆瓣查询状态：正在查询，验证恢复时可能稍久…")
 
         def work():
             return self.app.ctx.douban.lookup(title, author, isbn=isbn, year=year)
@@ -265,6 +271,8 @@ class DoubanRatingLoader:
             self._failures = 0
             self._blocked_streak = 0
             self.last_error = ""
+            if status is not None:
+                status.set("豆瓣查询状态：最近查询成功")
             self._failed_keys.pop(key, None)
             self._store(key, rating)
             self._apply(self._rows())
@@ -276,6 +284,8 @@ class DoubanRatingLoader:
                 return
             self._failures += 1
             self.last_error = str(exc)
+            if status is not None:
+                status.set("豆瓣查询状态："+str(exc))
             if isinstance(exc, DoubanBlocked):
                 # 限流/验证：指数退避，避免连续请求把限制拖得更长
                 self._blocked_streak = min(self._blocked_streak + 1, 4)

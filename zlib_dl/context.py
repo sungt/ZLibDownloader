@@ -22,6 +22,7 @@ from .models import DomainCheck, Settings, TaskStatus
 from .notices import NotificationCenter
 from .services.download import DownloadManager
 from .services.douban import DoubanService
+from .services.douban_access import DoubanRecovery
 from .services.newbooks import NewBookService
 from .services.search import SearchService
 from .storage import AppPaths, ConfigManager
@@ -66,8 +67,14 @@ class AppContext:
         self.covers.proxy = self.settings.proxy
         self.covers.configure_limits(self.settings.cover_cache_mb, self.settings.cover_cache_days)
         self.douban = DoubanService(timeout_provider=lambda: self.settings.network_timeout,
-                                    proxy_provider=lambda: self.settings.proxy)
-        self.domain_manager = DomainManager(proxy=self.settings.proxy)
+                                    proxy_provider=lambda: self.settings.proxy,
+                                    recovery=DoubanRecovery(enabled=lambda: self.settings.douban_browser_recovery),
+                                    recovery_enabled=lambda: self.settings.douban_browser_recovery)
+        self.covers.douban_fetcher = self.douban.fetch_image
+        self.domain_manager = DomainManager(proxy=self.settings.proxy,
+                                            health_path=os.path.join(self.paths.config_dir, "domain_health.json"),
+                                            auto_failover=bool(getattr(self.settings, "auto_failover", True)),
+                                            preferred_domains=getattr(self.settings, "preferred_domains", ()) or ())
         self.accounts = AccountManager(paths=self.paths, settings=self.settings,
                                        domain_manager=self.domain_manager)
         self.accounts.network_observer = self.network.record
@@ -116,7 +123,7 @@ class AppContext:
         if self._closed:
             raise ValueError('程序正在退出，设置未继续应用')
         network_changed = any(key in changes and getattr(self.settings, key) != changes[key]
-                              for key in ("proxy", "domain", "network_timeout"))
+                              for key in ("proxy", "domain", "network_timeout", "auto_failover", "preferred_domains"))
         self.settings = self.config_manager.update(**changes)
         self.accounts.apply_settings(self.settings)
         self.covers.proxy = self.settings.proxy
@@ -127,10 +134,27 @@ class AppContext:
             self.search.network_observer = self.network.record
             self.last_domain_check = None
             self.domain_manager.proxy = self.settings.proxy
+            self.domain_manager.auto_failover = bool(getattr(self.settings, "auto_failover", True))
+            add_preferred = getattr(self.domain_manager, "add_preferred_domains", None)
+            if add_preferred is not None:
+                add_preferred(getattr(self.settings, "preferred_domains", ()) or ())
         self.downloads.apply_settings()
         return self.settings
 
     # —— 域名 ——
+
+    def probe_domains_async(self, callback: Optional[Callable[[list], None]] = None, *,
+                            include_search: bool = True, cancel_event=None) -> "concurrent.futures.Future":
+        """后台执行 L1–L4 分层探测（网络诊断中心使用）；耗时工作不在主线程。"""
+
+        def work():
+            return self.domain_manager.probe_all(include_search=include_search,
+                                                 cancel_event=cancel_event)
+
+        future = self._domain_executor.submit(work)
+        if callback is not None:
+            future.add_done_callback(lambda f: self._safe_callback(callback, f))
+        return future
 
     def detect_domains_async(self, callback: Optional[Callable[[list], None]] = None,
                              *, eapi: bool = True) -> "concurrent.futures.Future":
@@ -182,7 +206,19 @@ class AppContext:
         for account in self.accounts.accounts():
             if account.record.domain:
                 return account.record.domain
+        last_good = getattr(self.domain_manager, "last_good", lambda: None)()
+        if last_good:
+            return last_good
         return config.env_domain() or config.DEFAULT_DOMAIN
+
+    def network_report(self) -> Dict[str, object]:
+        """网络诊断中心的一次性快照（不联网，只读当前状态）。"""
+        from .diagnostics import build_network_report
+        try:
+            return build_network_report(self)
+        except Exception as exc:  # noqa: BLE001 - 诊断失败不能影响界面
+            log.warning("生成网络诊断快照失败：%s", exc)
+            return {"ok": False, "error": str(exc), "domains": [], "lines": []}
 
     # —— 统计（状态栏/首页）——
 
@@ -231,9 +267,10 @@ class AppContext:
 
     def backfill_years(self) -> int:
         """用本机已有数据为旧的书库/历史记录补出版年份：队列任务记录、搜索与最近收录缓存。不联网。"""
+        publishers = self.backfill_publishers()
         missing = self.db.missing_year_ids()
         if not missing:
-            return 0
+            return publishers
         found = []
         for payload in self.db.load_tasks():
             for id_key, hash_key in (("book_id", "book_hash"), ("requested_book_id", "requested_book_hash")):
@@ -245,7 +282,16 @@ class AppContext:
                 key = (str(book.get("id") or ""), str(book.get("hash") or ""))
                 if key in missing and book.get("year"):
                     found.append((key[0], key[1], book.get("year")))
-        return self.db.backfill_years(found)
+        return self.db.backfill_years(found) + publishers
+
+    def backfill_publishers(self) -> int:
+        """用同一版本的本地快照补出版社；不联网，不覆盖已有值。"""
+        items = [(p.get("book_id"), p.get("book_hash"), p.get("publisher"))
+                 for p in self.db.load_tasks() if p.get("publisher")]
+        if self.cache is not None:
+            items.extend((b.get("id"), b.get("hash"), b.get("publisher"))
+                         for b in self.cache.iter_books() if b.get("publisher"))
+        return self.db.backfill_publishers(items)
 
     def _program_today(self) -> int:
         """今日完成数：状态栏每秒刷新，查询结果缓存 10 秒，下载完成时立即失效。"""
@@ -357,6 +403,10 @@ class AppContext:
             if self._closed:
                 return
             self._closed = True
+        try:
+            self.douban.cancel_pending()
+        except Exception:
+            pass
         try:
             self.downloads.stop(timeout=5)
         except Exception:

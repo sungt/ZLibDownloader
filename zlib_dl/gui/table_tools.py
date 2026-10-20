@@ -6,7 +6,7 @@ from tkinter import ttk
 def deletion_rows(table):
     """Del 的目标行：优先已勾选/选中的行；没有勾选时退回当前点击（焦点）行。
 
-    默认复选框模式下，点击一行只移动焦点、不改变勾选集合；只按 Del 也应能
+    这样“点击整行即勾选”和“点击行仅定位”两种习惯下，只点击一行再按 Del 都能
     删除刚点击的那一行，不必先勾选。
     """
     rows = [iid for iid in table.tree.selection() if table.exists(iid)]
@@ -20,10 +20,14 @@ class CheckSelection:
     def __init__(self, table, *, mode=None, changed=None):
         self.table, self.tree = table, table.tree
         table.checks = self
-        self.mode = mode or (lambda: "checkbox")
+        # 默认点击整行即勾选（row）：单击行内任意位置勾选，再次单击取消。
+        # 需要“点击行只定位、用复选框或空格勾选”的旧习惯时，由页面传入 mode
+        # 返回 "locate"（见 Settings.selection_click_mode）。
+        self.mode = mode or (lambda: "row")
         self.changed = changed
         self.anchor = ""
         self.tree.bind('<Button-1>', self.click, add='+')
+        self.tree.bind('<Double-1>', self._double_click, add='+')
         self.tree.bind('<space>', self.space)
         self.tree.bind('<Control-a>', self.select_all)
         self.tree.bind('<Escape>', self.clear)
@@ -60,12 +64,44 @@ class CheckSelection:
         iid = self.tree.identify_row(event.y)
         if not iid:
             return
+        self._before_click = (iid, tuple(self.tree.selection()))
         self.tree.focus_set()
         self.tree.focus(iid)
         column = self.tree.identify_column(event.x)
         checked_column = self.tree.column(column, 'id') if column != '#0' else '#0'
         if checked_column == 'checked' or self.mode() == 'row' or event.state & 5:
             self.toggle(iid, event)
+        return 'break'
+
+    def _double_click(self, event):
+        # 没有 on_double_click 的表格也要处理双击；有业务的表格由 DataTable._double 先调 consume_double_click
+        return self.consume_double_click(event)
+
+    def consume_double_click(self, event):
+        """Tk 会把快速第二次按下报成双击（不再发 Button-1）；这里把它当作“再次单击取消”。
+
+        默认跟随点击选择：整行模式双击会再次切换勾选。独立设置为“打开”时，
+        恢复第一次点击之前的勾选集合，再把事件交给详情或本地预览。
+        复选框列始终只切换勾选；点击行仅定位时，行内双击仍交给打开动作。
+        """
+        if self.tree.identify_region(event.x, event.y) not in ('cell', 'tree'):
+            return None
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return None
+        column = self.tree.identify_column(event.x)
+        key = '#0' if column == '#0' else self.tree.column(column, 'id')
+        action = getattr(self.table, 'double_click_action', lambda: 'select')()
+        if key != 'checked' and action == 'open':
+            before = getattr(self, '_before_click', None)
+            if before and before[0] == iid:
+                self.tree.selection_set([row for row in before[1] if self.tree.exists(row)])
+                self.tree.focus(iid)
+                self.sync()
+            return None
+        if self.mode() != 'row' and key != 'checked':
+            return None
+        self.toggle(iid, event)
         return 'break'
 
     def space(self, event=None):

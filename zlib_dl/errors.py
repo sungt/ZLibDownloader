@@ -25,6 +25,94 @@ class NetworkError(ZlibError):
         self.retryable = retryable
 
 
+# TLS 错误的细分：决定中文提示与“是否隔离该域名”。
+TLS_EXPIRED = "expired"
+TLS_HOSTNAME = "hostname_mismatch"
+TLS_SELF_SIGNED = "self_signed"
+TLS_UNKNOWN_CA = "unknown_ca"
+TLS_CLOCK = "clock_skew"
+TLS_HANDSHAKE = "handshake"
+TLS_OTHER = "other"
+
+_TLS_LABELS = {
+    TLS_EXPIRED: "证书已过期",
+    TLS_HOSTNAME: "证书与域名不匹配",
+    TLS_SELF_SIGNED: "自签名证书",
+    TLS_UNKNOWN_CA: "证书链不受信任",
+    TLS_CLOCK: "系统时间异常导致证书校验失败",
+    TLS_HANDSHAKE: "TLS 握手失败",
+    TLS_OTHER: "TLS 校验失败",
+}
+
+# 中文修复建议（只提示，不代替用户做信任决策）。
+_TLS_HINTS = {
+    TLS_EXPIRED: "证书过期通常由网站侧更换证书解决；请等待官网更新或改用其他可信域名，不要关闭 HTTPS 校验。",
+    TLS_HOSTNAME: "请确认所选域名与官方地址完全一致，不要接受证书不匹配的地址。",
+    TLS_SELF_SIGNED: "自签名证书可能来自代理或中间设备，本程序不会绕过校验；请检查代理设置。",
+    TLS_UNKNOWN_CA: "若本机安装了企业或代理根证书，请在系统中正确安装；本程序不会忽略证书链错误。",
+    TLS_CLOCK: "请在 Windows 设置中校准系统时间后重试。",
+    TLS_HANDSHAKE: "可能是代理不支持 TLS 隧道；请检查代理端口与协议类型。",
+    TLS_OTHER: "请检查系统时间、代理与证书环境后重试。",
+}
+
+
+def classify_tls_error(text: str) -> str:
+    """按错误原文判断 TLS 故障类型；只用于诊断提示，绝不用于关闭证书校验。"""
+    lowered = str(text or "").lower()
+    if "has expired" in lowered or "certificate expired" in lowered or "expired certificate" in lowered:
+        return TLS_EXPIRED
+    if "hostname mismatch" in lowered or "doesn't match" in lowered or "does not match" in lowered:
+        return TLS_HOSTNAME
+    if "self signed" in lowered or "self-signed" in lowered:
+        return TLS_SELF_SIGNED
+    if "unable to get local issuer" in lowered or "unknown ca" in lowered or "unable to get issuer" in lowered:
+        return TLS_UNKNOWN_CA
+    if "not yet valid" in lowered or "not valid yet" in lowered or "certificate is not valid" in lowered:
+        return TLS_CLOCK
+    if "handshake" in lowered or "tlsv1" in lowered or "ssl3" in lowered or "wrong version number" in lowered:
+        return TLS_HANDSHAKE
+    return TLS_OTHER
+
+
+class TLSError(NetworkError):
+    """TLS 证书/握手错误：不重试、不关闭校验，按域名问题隔离并诊断。
+
+    常见来源：证书过期（本次真实故障）、域名不匹配、企业/代理中间人证书、
+    本机系统时间异常。默认 retryable=False：同一连接上原地重试通常没有意义，
+    应由上层换可信域名或提示用户修时钟/代理。
+    """
+
+    def __init__(self, message: str, *, kind: str = TLS_OTHER, host: str = "", retryable: bool = False) -> None:
+        super().__init__(message, retryable=retryable)
+        self.kind = kind
+        self.host = host
+
+    @property
+    def label(self) -> str:
+        return _TLS_LABELS.get(self.kind, _TLS_LABELS[TLS_OTHER])
+
+    @classmethod
+    def from_requests(cls, exc: BaseException) -> "TLSError":
+        text = str(exc).strip().replace("\n", " ")
+        host = ""
+        # requests/urllib3 的原文里通常带 host='xxx'；仅用于提示，不做信任决策。
+        import re
+        match = re.search(r"host=['\"]([^'\"]+)", text)
+        if match:
+            host = match.group(1)
+        return cls("TLS 错误：%s" % text, kind=classify_tls_error(text), host=host)
+
+
+class ProxyConnectionError(NetworkError):
+    """本地代理不可用（端口没开、v2rayN 未启动、代理认证失败）。
+
+    与源站网络故障区分开：代理问题是本机环境问题，不切换账户、不误判域名失效。
+    """
+
+    def __init__(self, message: str, *, kind: str = "unreachable", retryable: bool = True) -> None:
+        super().__init__(message, retryable=retryable)
+        self.kind = kind
+
 _STATUS_TEXT = {
     408: "请求超时",
     429: "请求过于频繁，被服务器限流",
@@ -54,11 +142,13 @@ def describe_status(status_code: int) -> str:
 
 
 class HTTPStatusError(ZlibError):
-    def __init__(self, status_code: int, url: str = "") -> None:
+    def __init__(self, status_code: int, url: str = "", *, retry_after: float = 0.0) -> None:
         message = describe_status(status_code)
         super().__init__(message)
         self.status_code = status_code
         self.url = url
+        # 服务端 Retry-After（秒）；429/503 时优先遵守，0 表示未提供。
+        self.retry_after = max(0.0, float(retry_after or 0.0))
 
     @property
     def retryable(self) -> bool:
@@ -166,7 +256,11 @@ _QUOTA_BLOCK_KEYWORDS = ("reached", "exceeded", "exhausted", "已用完", "已�
 
 
 def classify(exc: BaseException) -> str:
-    """返回以下之一：network / auth / quota / domain / parse / cancelled / other。"""
+    """返回以下之一：network / auth / quota / domain / parse / cancelled / other。
+
+    TLSError 归入 domain：证书过期/域名不匹配的正确处置是隔离该域名并另选可信域名，
+    而不是在同一域名上无限重试，也不是关闭证书校验。
+    """
     if isinstance(exc, DownloadCancelledError):
         return "cancelled"
     if isinstance(exc, DownloadIncompleteError):
@@ -179,7 +273,7 @@ def classify(exc: BaseException) -> str:
         return "auth"
     if isinstance(exc, AuthError):
         return "auth"
-    if isinstance(exc, (BotProtectionError, ChallengeError, DomainError, NoWorkingDomainError)):
+    if isinstance(exc, (TLSError, BotProtectionError, ChallengeError, DomainError, NoWorkingDomainError)):
         return "domain"
     if isinstance(exc, NetworkError):
         return "network"
@@ -211,7 +305,7 @@ def is_auth_error(exc: BaseException) -> bool:
 
 
 def is_domain_error(exc: BaseException) -> bool:
-    return isinstance(exc, (BotProtectionError, ChallengeError, DomainError, NoWorkingDomainError))
+    return isinstance(exc, (TLSError, BotProtectionError, ChallengeError, DomainError, NoWorkingDomainError))
 
 
 def is_network_error(exc: BaseException) -> bool:
@@ -224,11 +318,25 @@ def is_network_error(exc: BaseException) -> bool:
 
 def friendly_message(exc: BaseException) -> str:
     """给界面/日志用的中文说明（不吞掉服务端原文）。"""
+    if isinstance(exc, TLSError):
+        return ("当前 API 域名 HTTPS 证书验证失败（%s），已暂停对该域名的连接，"
+                "并检查其他可信地址。%s" % (exc.label, _TLS_HINTS.get(exc.kind, "")))
+    if isinstance(exc, ProxyConnectionError):
+        return ("无法连接到本地代理，请检查 v2rayN 是否正在运行及端口是否正确。"
+                "%s" % ("（%s）" % exc if str(exc) else ""))
     if isinstance(exc, NetworkError):
         return "网络异常：%s" % exc
     if isinstance(exc, HTTPStatusError):
         if exc.retryable:
-            return "%s：网站端临时故障，与账户和本机网络无关，稍后自动重试" % describe_status(exc.status_code)
+            suffix = ""
+            if exc.retry_after:
+                suffix = "（服务端要求 %d 秒后重试，已遵守）" % int(round(exc.retry_after))
+            return "%s：网站端临时故障，与账户和本机网络无关，稍后自动重试%s" % (
+                describe_status(exc.status_code), suffix)
+        if exc.status_code == 400:
+            return "服务端返回 HTTP 400：请求参数或接口协议可能已变化，不切换域名、不重复提交"
+        if exc.status_code in (401, 403):
+            return "服务端返回 %s：凭据被拒或访问受限，请检查账户或稍后重试" % describe_status(exc.status_code)
         return "服务端返回 %s" % describe_status(exc.status_code)
     if isinstance(exc, BotProtectionError):
         return "域名被反爬拦截（HTTP %d），请切换域名" % exc.status_code

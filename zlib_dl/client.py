@@ -18,6 +18,7 @@ import hashlib
 import html
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -48,8 +49,10 @@ from .errors import (
     HTTPStatusError,
     NetworkError,
     ParseError,
+    ProxyConnectionError,
     RedirectLoopError,
     SessionExpiredError,
+    TLSError,
 )
 from .synchronization import serialized
 from .ratelimit import SpeedLimitCancelled
@@ -151,23 +154,60 @@ def mask_secret(value: str, keep: int = 4) -> str:
 
 
 def _wrap_request_exception(exc: requests.RequestException) -> NetworkError:
-    """把 requests 异常映射为可重试/不可重试的网络错误。"""
+    """把 requests 异常映射为可重试/不可重试的网络错误。
+
+    关键区分（本次真实故障复盘）：
+    - TLS 证书错误 → TLSError（按域名问题隔离，不关闭证书校验、不原地无限重试）；
+    - 代理错误 → ProxyConnectionError（本机环境问题，不误判为网站失效）；
+    - 超时/断流/连接重置 → 可重试 NetworkError。
+    """
+    if isinstance(exc, requests.exceptions.SSLError):
+        return TLSError.from_requests(exc)
+    if isinstance(exc, requests.exceptions.ProxyError):
+        text = str(exc).strip().replace("\n", " ")
+        return ProxyConnectionError("代理错误：%s" % text[:200])
     if isinstance(exc, requests.Timeout):
         return NetworkError("请求超时：%s" % exc, retryable=True)
-    if isinstance(exc, requests.exceptions.SSLError):
-        return NetworkError("TLS 错误：%s" % exc, retryable=False)
     if isinstance(exc, (requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)):
         return NetworkError("响应流中断：%s" % exc, retryable=True)
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return NetworkError("代理错误：%s" % exc, retryable=True)
     if isinstance(exc, requests.exceptions.ConnectionError):
         return NetworkError("连接失败：%s" % exc, retryable=True)
     return NetworkError("网络请求失败：%s" % exc, retryable=True)
 
 
-def _api_retry_sleep(attempt: int) -> None:
-    """API 瞬时错误的重试等待：0.5s、1s…封顶 2s。测试可以替换以省时。"""
-    time.sleep(min(0.5 * (2 ** (max(1, attempt) - 1)), 2.0))
+def _retry_after_seconds(headers) -> float:
+    """解析 Retry-After（秒数或 HTTP 日期）；无效时返回 0。只用于节流等待，不信任其内容。"""
+    value = str((headers or {}).get("Retry-After") or "").strip()
+    if not value:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        import datetime
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _api_retry_sleep(attempt: int, exc: Optional[BaseException] = None) -> None:
+    """API 瞬时错误的重试等待：0.5s、1s…封顶 2s。测试可以替换以省时。
+
+    - 429/503 等带 Retry-After 的响应优先遵守服务端要求（封顶 MAX_RETRY_AFTER）；
+    - 普通瞬时错误加少量随机抖动，避免多账户/多任务同时重试造成尖峰。
+    """
+    retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
+    if retry_after > 0:
+        time.sleep(min(retry_after, config.MAX_RETRY_AFTER))
+        return
+    base = min(0.5 * (2 ** (max(1, attempt) - 1)), 2.0)
+    time.sleep(base + random.uniform(0, config.API_RETRY_JITTER))
 
 
 class ZLibraryClient:
@@ -228,7 +268,11 @@ class ZLibraryClient:
                 pass
 
     def set_domain(self, domain: str, *, validate: bool = True) -> str:
-        """切换本实例域名并把已有 cookie 重新绑定到新域（参考 SetDomain）。"""
+        """切换本实例域名并把已有 cookie 重新绑定到新域（参考 SetDomain）。
+
+        域名切换后必须作废本实例的 Profile 缓存：凭据/额度都是按域名会话缓存的，
+        继续使用旧域名的缓存会把切换后的状态误报成正常。
+        """
         from .domains import parse_allowed_domain
 
         domain = normalize_domain(domain)
@@ -236,10 +280,26 @@ class ZLibraryClient:
             domain = parse_allowed_domain(domain)  # 非法直接抛 DomainError
         if not domain:
             domain = config.DEFAULT_DOMAIN
+        if normalize_domain(domain) != self.domain:
+            self._profile_cache = (0.0, DownloadLimit())
         self.domain = domain
         if self._cookies:
             self.set_cookies(self._cookies, domain=domain)
         return domain
+
+    @serialized
+    def set_proxy(self, proxy: str) -> None:
+        """更新代理设置（设置变更后新建请求必须使用新代理，不复用旧连接配置）。"""
+        self._session.proxies.clear()
+        proxy = (proxy or "").strip()
+        if proxy:
+            self._session.proxies.update({"http": proxy, "https": proxy})
+        # 连接池里可能残留按旧代理建立的连接：重建 requests.Session 的成本高，
+        # 但至少清掉 keep-alive 连接头，让下一次请求重新建连。
+        try:
+            self._session.headers.pop("Connection", None)
+        except Exception:
+            pass
 
     def _absorb_jar_cookies(self) -> None:
         """把服务端通过 Set-Cookie 下发的 cookie 收进快照（rpc.php 登录必需）。"""
@@ -356,7 +416,7 @@ class ZLibraryClient:
                     raise
                 log.debug("接口 %s 瞬时失败，将重试（%d/%d）：%s",
                           path, attempt + 1, retries, exc)
-                _api_retry_sleep(attempt + 1)
+                _api_retry_sleep(attempt + 1, exc)
         raise AssertionError("unreachable")
 
     def _eapi_request_once(self, method: str, url: str, *, headers, params, data) -> Dict[str, Any]:
@@ -379,7 +439,7 @@ class ZLibraryClient:
 
         if not isinstance(payload, dict):
             if status >= 300:
-                raise HTTPStatusError(status, final_url)
+                raise HTTPStatusError(status, final_url, retry_after=_retry_after_seconds(response.headers))
             text = body.decode("utf-8", errors="replace")
             if is_login_page(text):
                 raise SessionExpiredError("会话已失效（服务端返回登录页）")
@@ -392,7 +452,7 @@ class ZLibraryClient:
             message = _to_text(payload.get("error")) or "请求被服务端拒绝"
             raise EAPIError(message, status_code=status, payload=payload)
         if status >= 300:
-            raise HTTPStatusError(status, final_url)
+            raise HTTPStatusError(status, final_url, retry_after=_retry_after_seconds(response.headers))
         return payload
 
     def _html_request(self, method: str, url: str, *, data=None, headers=None):
@@ -871,13 +931,14 @@ class ZLibraryClient:
 
         if status not in (200, 206):
             snippet = self._peek_body(response)
+            retry_after = _retry_after_seconds(response.headers)
             response.close()
             if status in (401, 403):
                 if "login" in snippet.lower() or "authorization" in snippet.lower():
                     raise SessionExpiredError("下载被拒绝：登录已失效")
                 raise DownloadError("下载被拒绝（HTTP %d）" % status)
             if status in config.RETRYABLE_STATUS:
-                raise HTTPStatusError(status, url)
+                raise HTTPStatusError(status, url, retry_after=retry_after)
             detail = _body_summary(snippet)
             raise DownloadError("下载失败（%s）%s" % (describe_status(status), ("：" + detail) if detail else ""))
 

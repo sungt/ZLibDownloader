@@ -14,10 +14,14 @@ import unittest
 # --fast 白名单：不依赖 Tk 的核心、数据与发布一致性用例。
 # 新增“无 GUI 的核心用例”时把它加进来；GUI 与慢用例（截图、模拟缩放等）不进快速子集。
 FAST_MODULES = (
-    "test_accounts", "test_bump_version", "test_client", "test_core", "test_domains",
-    "test_download", "test_naming", "test_proxy_secrets", "test_queue", "test_release",
+    "test_accounts", "test_bump_version", "test_make_release", "test_client", "test_core", "test_diagnostics",
+    "test_domains", "test_download", "test_fault_matrix", "test_health", "test_kindle",
+    "test_naming", "test_proxy_secrets", "test_proxy_tools", "test_queue", "test_release",
     "test_reliability", "test_rename", "test_resilience", "test_second_batch",
-    "test_server_errors", "test_services",
+    "test_server_errors", "test_services", "test_storage_migration", "test_tls_errors",
+    "test_review_ab.ReviewDataTest", "test_review_c.CatalogCoreTest",
+    "test_douban_recovery.RecoveryCookiesTest", "test_douban_recovery.HttpRecoveryTest",
+    "test_douban_recovery.BrowserProcessTest",
 )
 
 

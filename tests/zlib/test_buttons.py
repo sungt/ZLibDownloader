@@ -51,6 +51,17 @@ class ButtonAuditTest(unittest.TestCase):
         self.enterContext(mock.patch.object(self.ctx.newbooks, "fetch_today", return_value=SearchPage()))
         self.enterContext(mock.patch.object(self.ctx.domain_manager, "checks", return_value=[]))
 
+    def show_test_window(self):
+        """布局和发键检查要求主窗口可见；托盘行为由独立用例验证。"""
+        if self.root.winfo_viewable():
+            return
+        def visible():
+            if not self.root.winfo_viewable():
+                self.root.deiconify()
+                self.root.update_idletasks()
+            return bool(self.root.winfo_viewable())
+        self.assertTrue(self._wait_until(visible, timeout=3), '测试主窗口应可见')
+
     def buttons(self, parent):
         found = []
         for child in parent.winfo_children():
@@ -61,13 +72,19 @@ class ButtonAuditTest(unittest.TestCase):
 
     def click(self, page, label):
         self._pump(.04)  # 处理 TreeviewSelect，真实点击前 Tk 同样会先处理事件。
+        if page in ('search', 'newbooks') and label in ('加入下载队列', '加入待开始队列', '加入队列并开始下载'):
+            getattr(self.app, page + '_download_actions').menu.invoke(1 if label == '加入队列并开始下载' else 0)
+            return
+        if page == 'newbooks' and label in ('全选 PDF', '全选 EPUB'):
+            self.app.newbooks_selection_menu.invoke(0 if label == '全选 PDF' else 1)
+            return
         if page == 'settings':
             for tab in self.app.settings_notebook.tabs():
                 self.app.settings_notebook.select(tab)
                 self.root.update_idletasks()
                 if any(b.cget('text') == label and b.winfo_ismapped() for b in self.buttons(self.app._pages[page])):
                     break
-        aliases = {'下载选中': '立即下载', '加入下载队列': '加入待开始队列', '刷新今日新书': '刷新收录', '取消任务': '取消任务'}
+        aliases = {'下载选中': '开始下载', '加入下载队列': '加入待开始队列', '刷新今日新书': '刷新收录', '取消任务': '取消任务'}
         prefix = aliases.get(label, label)
         menu_actions = {'search': ('复制书名', '复制作者', '打开详情', '打开网页'),
             'newbooks': ('打开详情', '只看简体中文', '只看繁体中文'), 'queue': ('从队列移出', '清空已完成', '重新下载失败项目')}
@@ -95,13 +112,18 @@ class ButtonAuditTest(unittest.TestCase):
     def close_dialogs(self):
         for widget in self.root.winfo_children():
             if widget.winfo_class() == "Toplevel":
-                widget.destroy()
+                if widget is getattr(self.app, "search_advanced_dialog", None):
+                    widget.withdraw()
+                else:
+                    widget.destroy()
 
     def test_every_main_page_button_has_a_working_callback(self):
         self.prepare_mocks()
         count = 0
         for name, page in self.app._pages.items():
             for button in self.buttons(page):
+                if not button.winfo_exists():
+                    continue  # 前一个按钮刷新了列表，空状态提示随之换成了新面板
                 if "disabled" in button.state():
                     continue  # 默认排序时方向按钮按设计禁用。
                 self.assertTrue(button.cget("command"), (name, button.cget("text")))
@@ -125,28 +147,41 @@ class ButtonAuditTest(unittest.TestCase):
         for name, page in self.app._pages.items():
             self.app.show_page(name)
             self._pump(0.04)
+            self.show_test_window()
             right = page.winfo_rootx() + page.winfo_width()
             bottom = page.winfo_rooty() + page.winfo_height()
             for button in self.buttons(page):
                 label = (name, button.cget("text"))
                 images = button.cget("image")
-                self.assertTrue(images, label)
-                # 图片属于此 Tk 窗口，切换页面后仍然可用。
-                self.assertGreater(int(self.root.tk.call("image", "width", images[0])), 0, label)
-                if name == 'settings':
-                    ancestor = button.master
-                    while ancestor is not None and ancestor.master is not self.app.settings_notebook:
-                        ancestor = getattr(ancestor, 'master', None)
-                    if ancestor is not None:
-                        self.app.settings_notebook.select(ancestor)
-                        self._pump(.02)
+                # 没有语义图标的按钮只显示文字（不再补一个通用“✓”）；有图标时图片必须属于此 Tk 窗口。
+                self.assertTrue(images or button.cget("text"), label)
+                if images:
+                    self.assertGreater(int(self.root.tk.call("image", "width", images[0])), 0, label)
+                if name in ('settings', 'network', 'home'):
+                    notebook = self.app.home_activity_tabs if name == 'home' else getattr(self.app, name + '_notebook', None)
+                    if notebook is not None:
+                        ancestor = button.master
+                        while ancestor is not None and getattr(ancestor, 'master', None) is not notebook:
+                            ancestor = getattr(ancestor, 'master', None)
+                        if ancestor is not None:
+                            notebook.select(ancestor)
+                            self._pump(.02)
                 if button in (self.app.search_cancel_button, self.app.search_retry_button) and not button.winfo_manager():
                     self.assertFalse(button.winfo_ismapped(), label)  # 仅在搜索等待期间显示。
                     continue
                 contextual = (getattr(self.app, 'search_selected_actions', None), getattr(self.app, 'search_format_tools', None),
-                              getattr(self.app, 'search_advanced_frame', None))
-                if button.master in contextual and not button.master.winfo_manager():
-                    self.assertFalse(button.winfo_ismapped(), label)  # 操作条按勾选状态切换，下方另行验证。
+                              getattr(self.app, 'search_advanced_frame', None),
+                              *(getattr(self.app, key + '_filter_summary', None)
+                                for key in ('search', 'newbooks', 'queue', 'history', 'library')))
+                ancestor = button.master
+                hidden_context = False
+                while ancestor is not None and ancestor is not page:
+                    if ancestor in contextual and not ancestor.winfo_manager():
+                        hidden_context = True
+                        break
+                    ancestor = getattr(ancestor, 'master', None)
+                if hidden_context:
+                    self.assertFalse(button.winfo_ismapped(), label)
                     continue
                 ancestor = button.master
                 while ancestor and ancestor.winfo_class() != "Canvas":
@@ -162,6 +197,7 @@ class ButtonAuditTest(unittest.TestCase):
 
                     # 机器忙时滚动和几何更新会晚一拍，重滚到可见为止（断言不放宽）
                     self._wait_until(reveal, timeout=3.0)
+                self.show_test_window()
                 self.assertTrue(button.winfo_ismapped(), label)
                 self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), right, label)
                 self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom, label)
@@ -175,10 +211,11 @@ class ButtonAuditTest(unittest.TestCase):
             self._pump(.05)
             right = page.winfo_rootx() + page.winfo_width()
             for button in self.buttons(group):
+                self.show_test_window()
                 self.assertTrue(button.winfo_ismapped(), button.cget("text"))
                 self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), right, button.cget("text"))
         self.app._show_search_action_bar(0)
-        for page, label, expected in (("search", "立即下载", "Primary.TButton"),
+        for page, label, expected in (("search", "开始下载", "Primary.TButton"),
                                       ("settings", "保存设置", "Primary.TButton")):
             button = next(b for b in self.buttons(self.app._pages[page]) if str(b.cget("text")).startswith(label))
             self.assertEqual(str(button.cget("style")), expected)
@@ -292,6 +329,7 @@ class ButtonAuditTest(unittest.TestCase):
         self.click("search", "下载选中")
         task = self.ctx.downloads.queue.all()[0]
         self.assertEqual(task.book_id, "123")
+        self.app.show_page("queue")
         self.app.queue_table.tree.selection_set("task-" + task.id)
         self.click("queue", "取消任务")
         self.assertEqual(task.status, TaskStatus.CANCELLED.value)
@@ -336,14 +374,14 @@ class ButtonAuditTest(unittest.TestCase):
         self.assertEqual(tree.selection(), ("s-1-abc", "s-2-abc"))
         self.assertEqual(tree.set("s-1-abc", "checked"), "☑")
         self.assertEqual(tree.set("s-3-abc", "checked"), "☐")
-        self.assertEqual(self.app.search_selection_var.get(), "已选 2 本")
+        self.assertEqual(self.app.search_selection_var.get(), "本页已选 2 本")
         self.assertIn("alternate", self.app.search_all_check.state())
         # 普通点击第三本不应清除已经勾选的两本，再取消第二本。
         click_cell("s-3-abc", "title")
         click_cell("s-2-abc")
         self.click("search", "下载选中")
         self.assertEqual({t.book_id for t in self.ctx.downloads.queue.all()}, {"1", "3"})
-        self.assertEqual(self.app.current_page, "queue")
+        self.assertEqual(self.app.current_page, "search", "开始下载后留在本页，不跳到下载队列")
         self.errors.assert_not_called()
 
     def test_search_select_all_sort_and_page_reset_keep_checkbox_state_consistent(self):
@@ -367,7 +405,7 @@ class ButtonAuditTest(unittest.TestCase):
         self.app._select_all_search_books()
         self.app._show_search_results(SearchPage(books=books, page=2))
         self.assertFalse(tree.selection())
-        self.assertEqual(self.app.search_selection_var.get(), "已选 0 本")
+        self.assertEqual(self.app.search_selection_var.get(), "本页已选 0 本")
         self.assertTrue(all(tree.set(iid, "checked") == "☐" for iid in tree.get_children()))
         # 请求过程中保留结果和勾选，收到新页后才替换。
         self.app._select_all_search_books()
@@ -389,14 +427,17 @@ class ButtonAuditTest(unittest.TestCase):
         self._pump(0.1)
         tree.focus_force()
         tree.focus("s-1-a")
-        tree.event_generate("<space>")
-        self._pump(0.04)
+        def press(sequence):
+            # Windows 前台切换可能在 pump 中清除焦点；每次发键前恢复可见并聚焦。
+            self.show_test_window()
+            tree.focus_force()
+            tree.event_generate(sequence)
+            self._pump(0.04)
+        press("<space>")
         self.assertEqual(tree.selection(), ("s-1-a",))
-        tree.event_generate("<space>")
-        self._pump(0.04)
+        press("<space>")
         self.assertFalse(tree.selection())
-        tree.event_generate("<Control-a>")
-        self._pump(0.04)
+        press("<Control-a>")
         self.assertEqual(len(tree.selection()), 3)
         tree.selection_set("s-1-a")
         tree.focus("s-1-a")

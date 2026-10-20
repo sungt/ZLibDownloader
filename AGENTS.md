@@ -56,6 +56,7 @@ python -m unittest discover -s tests/zlib -t .
 2. 测试过了但打包失败：看 PyInstaller 报错，常见是 spec 里引用的文件不存在或依赖未安装。
    COLLECT 阶段报 `WinError 5 拒绝访问`（常见于 `_internal` 里的 `.pyd`）：旧版 `ZLibraryDownloader.exe` 还在运行、文件被占用，退出程序再打包；`build_zlib_exe.bat` 已内置前置检查。
 3. 打包成功后，关于页面和 `zlib-dist\ZLibraryDownloader\_internal\version.json` 应显示新版本号。
+4. 打包最后一步 `make_release.py` 会生成 `zlib-dist\ZLibraryDownloader-v<版本>\`、同名 `-Windows-x64.zip` 与 `.sha256`；它会核对 EXE 内的版本号与 `docs/version.json` 一致，不一致就报错停止（`tests/zlib/test_make_release.py` 把关）。
 
 ### 5. 其它约定
 

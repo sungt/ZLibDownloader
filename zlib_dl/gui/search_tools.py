@@ -7,49 +7,133 @@ from .widgets import action_button, DataTable, book_iid, book_row, BOOK_COLUMNS,
 
 
 class SearchToolsMixin:
-    def build_advanced_search(self, parent):
-        self.search_advanced_frame = ttk.LabelFrame(parent, text='高级条件', padding=8)
-        self._search_advanced = {key: tk.StringVar(master=self.root) for key in
-            ('title', 'author', 'isbn', 'year_from', 'year_to', 'extension', 'min_size', 'max_size')}
+    def build_advanced_search(self, parent=None):
+        from .flow_toolbar import FlowToolbar
+        from .search_state import AVAILABILITY_LABELS
+        if not hasattr(self, '_search_advanced'):
+            self._search_advanced = {key: tk.StringVar(master=self.root) for key in
+                ('title', 'author', 'isbn', 'year_from', 'year_to', 'extension', 'min_size', 'max_size')}
+            self.search_year_filter = tk.StringVar(master=self.root, value='全部')
+            self.search_advanced_dialog = None
+        if parent is not None:
+            return  # 启动时只建立条件状态；用户首次打开时再创建窗口。
+        dialog = self.search_advanced_dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title('高级搜索条件')
+        dialog.transient(self.root)
+        scale = getattr(self, '_ui_scale', 1)
+        width = min(round(900 * scale), self.root.winfo_screenwidth() - 80)
+        height = min(round(510 * scale), self.root.winfo_screenheight() - 100)
+        dialog.geometry('%dx%d' % (width, height))
+        dialog.minsize(min(round(760*scale), width), min(round(480*scale), height))
+        dialog.protocol('WM_DELETE_WINDOW', dialog.withdraw)
+        dialog.bind('<Escape>', lambda event: dialog.withdraw())
+        self.search_advanced_frame = ttk.LabelFrame(dialog, text='服务器条件；大小和年份三态只筛选当前页', padding=12)
+        self.search_advanced_frame.pack(fill='both', expand=True, padx=12, pady=12)
         labels = [('title', '书名'), ('author', '作者'), ('isbn', 'ISBN'), ('extension', '格式'),
-                  ('year_from', '出版年起'), ('year_to', '出版年止'), ('min_size', '最小 MiB'), ('max_size', '最大 MiB')]
-        for i, (key, label) in enumerate(labels):
-            row, col = divmod(i, 4)
-            ttk.Label(self.search_advanced_frame, text=label + '：').grid(row=row, column=col * 2, sticky='w', padx=3)
+                  ('year_from', '出版年起'), ('year_to', '出版年止'), ('min_size', '本页最小 MiB'), ('max_size', '本页最大 MiB')]
+        for index, (key, label) in enumerate(labels):
+            row, col = divmod(index, 2)
+            ttk.Label(self.search_advanced_frame, text=label + '：').grid(row=row, column=col*2, sticky='w', padx=(0, 8), pady=5)
             if key == 'extension':
                 entry = ttk.Combobox(self.search_advanced_frame, textvariable=self._search_advanced[key],
-                    values=['', 'EPUB', 'PDF', 'MOBI', 'AZW3', 'TXT'], width=9, state='readonly')
+                                     values=['', *config.SUPPORTED_EXTENSIONS], width=12, state='readonly')
             else:
-                entry = ttk.Entry(self.search_advanced_frame, textvariable=self._search_advanced[key], width=11)
-            entry.grid(row=row, column=col * 2 + 1, sticky='ew', padx=3, pady=3)
-            entry.bind('<Return>', lambda e: self.do_search(1))
-            self.search_advanced_frame.columnconfigure(col * 2 + 1, weight=1)
-        self.search_year_filter = tk.StringVar(master=self.root, value='全部')
-        ttk.Label(self.search_advanced_frame, text='年份筛选：').grid(row=2, column=0, sticky='w', padx=3, pady=(5, 0))
-        year_combo = ttk.Combobox(self.search_advanced_frame, textvariable=self.search_year_filter,
-                                  values=list(YEAR_FILTER_LABELS), width=10, state='readonly')
-        year_combo.grid(row=2, column=1, sticky='ew', padx=3, pady=(5, 0))
-        year_combo.bind('<<ComboboxSelected>>', lambda e: self._toggle_search_year_filter())
-        ttk.Label(self.search_advanced_frame, text='书名 / 作者 / ISBN 合并为服务器关键词；大小仅筛选本页；只看无年份时不发送年份范围。',
-                  style="Muted.TLabel").grid(row=2, column=2, columnspan=6, sticky='w', pady=(5, 0))
-        self.search_advanced_clear = action_button(self.search_advanced_frame, text='清空条件', icon='close',
-                                                   command=self.clear_advanced_search)
-        self.search_advanced_clear.grid(row=2, column=8, sticky='e', padx=(8, 0), pady=(5, 0))
+                entry = ttk.Entry(self.search_advanced_frame, textvariable=self._search_advanced[key], width=14)
+            entry.grid(row=row, column=col*2+1, sticky='ew', padx=(0, 14), pady=5)
+            entry.bind('<Return>', lambda event: self.apply_advanced_search())
+            self.search_advanced_frame.columnconfigure(col*2+1, weight=1)
+        local = FlowToolbar(dialog)
+        local.pack(fill='x', padx=12, pady=(0, 8))
+        for text, var, values, width in [
+            ('本页年份：', self.search_year_filter, list(YEAR_FILTER_LABELS), 12),
+            ('隐藏方式：', self.search_availability_var, list(AVAILABILITY_LABELS.values()), 15),
+            ('次级排序：', self.search_secondary_var, ['书名', '大小'], 8)]:
+            group = local.group()
+            ttk.Label(group, text=text).pack(side='left')
+            combo = ttk.Combobox(group, textvariable=var, values=values, width=width, state='readonly')
+            combo.pack(side='left')
+        controls = FlowToolbar(dialog)
+        controls.pack(fill='x', padx=12, pady=(0, 12))
+        self.search_advanced_clear = controls.add(action_button(controls, text='清空条件', icon='close', command=self.clear_advanced_search))
+        controls.add(action_button(controls, text='应用并搜索', icon='search', role='primary', command=self.apply_advanced_search))
+        controls.add(action_button(controls, text='关闭', command=dialog.withdraw))
+        self.search_force_check = controls.add(ttk.Checkbutton(controls, text='强制刷新缓存', variable=self.search_force_var))
+
+    def apply_advanced_search(self):
+        try:
+            self.search_conditions()
+        except (ValueError, OverflowError) as exc:
+            messagebox.showinfo('搜索条件', str(exc), parent=self.search_advanced_dialog)
+            return
+        self._toggle_search_only_undownloaded()
+        self.search_advanced_dialog.withdraw()
+        self.do_search(1)
 
     def clear_advanced_search(self, *, notify=True):
-        """一键清空高级筛选的全部输入（含年份筛选），不自动发起搜索。"""
         for var in self._search_advanced.values():
             var.set('')
         self.search_year_filter.set(YEAR_FILTER_LABELS[0])
         if notify:
-            self.toast('已清空高级筛选条件')
+            self.toast('已清空高级筛选条件，应用并搜索后生效')
 
     def toggle_advanced_search(self):
-        frame = self.search_advanced_frame
-        if frame.winfo_manager():
-            frame.pack_forget()
+        dialog = self.search_advanced_dialog
+        if dialog is None or not dialog.winfo_exists():
+            self.build_advanced_search()
+            dialog = self.search_advanced_dialog
+        if dialog.state() == 'withdrawn':
+            dialog.deiconify()
+            dialog.lift()
         else:
-            frame.pack(fill='x', before=self.search_filters_frame, pady=(4, 8))
+            dialog.withdraw()
+
+    def snapshot_search(self):
+        from .search_state import snapshot
+        return snapshot(self)
+
+    def apply_saved_search(self, preset):
+        from .search_state import restore
+        restore(self, preset)
+
+    def refresh_search_filter_summary(self):
+        if not hasattr(self, 'search_pager'):
+            return
+        from .search_state import summary
+        state = self.snapshot_search()
+        parts = summary(state)
+        applied = getattr(self, '_applied_search_state', None)
+        keys = ('query', 'language', 'advanced', 'year_filter', 'server_order')
+        pending = bool(applied and any(state.get(key) != applied.get(key) for key in keys))
+        self.search_filter_summary.set(parts or (['条件已修改，搜索后生效'] if pending else []))
+        if pending:
+            self.search_filter_summary.value.set('条件已修改，搜索后生效：' + (' · '.join(parts) or '已清除额外筛选'))
+        if not parts:
+            self.search_filter_summary.clear.configure(state='disabled')
+        self.search_filters_frame.refresh()
+
+    def reset_search_filters(self):
+        self.cancel_search_wait()
+        self._last_search_retry = None
+        self._last_search_retry_state = None
+        self.search_filters_frame.show(self.search_retry_button, False)
+        query = self.search_var.get()
+        self.apply_saved_search({'query': query})
+        self._search_size_bounds = (0, 0)
+        if query.strip():
+            self.do_search(1)
+        else:
+            self.search_table.clear()
+            self._search_books.clear()
+            self._last_search_page = None
+            self._applied_search_state = None
+            self._search_original_books = []
+            self._search_groups.clear()
+            self._search_page, self._search_total_pages = 1, 0
+            self.search_pager.set_page(1, 0)
+            self.search_status_var.set('已清除筛选；输入书名、作者或 ISBN 开始搜索。')
+            self._sync_search_selection()
+            self.refresh_search_filter_summary()
 
     def search_conditions(self):
         values = {k: v.get().strip() for k, v in self._search_advanced.items()}
@@ -118,60 +202,32 @@ class SearchToolsMixin:
         books = [(iid, self._search_books.get(iid)) for iid in self.search_table.tree.get_children()]
         self.show_cover_grid('search_table', books, '搜索结果')
 
+    def load_book_basket(self):
+        from .book_basket import load_basket
+        return load_basket(self)
+
     def stage_books(self, books):
-        for book in books:
-            self._book_basket[(book.id, book.hash, book.extension.lower())] = book
-        self.basket_count_var.set('跨页清单 %d 本' % len(self._book_basket))
-        self._sync_search_selection()
+        from .book_basket import save_basket
+        if not books:
+            self.toast('请先勾选要暂存的书目', 'warning')
+            return
+        before = len(self._book_basket)
+        save_basket(self, [*self._book_basket.values(), *books])
+        self.toast('清单已自动保存：新增 %d 本，共 %d 本' % (len(self._book_basket)-before, len(self._book_basket)), 'success')
 
     def show_book_basket(self):
-        dialog = tk.Toplevel(self.root)
-        dialog.title('跨页选书清单')
-        dialog.transient(self.root)
-        dialog.geometry('880x560')
-        ttk.Label(dialog, text='仅包含明确暂存的版本；本页勾选不会自动跨页保留。', padding=12).pack(anchor='w')
-        table = DataTable(dialog, [('checked', '选择', 44), *BOOK_COLUMNS], height=15)
-        table.configure_layout(['checked', 'title', 'author', 'year', 'extension', 'size'],
-            saved=self.ctx.settings.table_layouts.get('basket'),
-            on_change=lambda layout: self._save_table_layout('basket', layout))
-        table.frame.pack(fill='both', expand=True, padx=12)
-        from .table_tools import CheckSelection
-        checks = CheckSelection(table)
-        mapping = {}
-        self.bind_book_table_actions(table, lambda: mapping)
-        for book in self._book_basket.values():
-            iid = book_iid('basket', book)
-            mapping[iid] = book
-            table.add(book_row(book), iid=iid)
-        self.douban_loader.register(table, lambda: mapping)
-        def selected():
-            return [mapping[iid] for iid in table.selected()]
-        def remove():
-            for book in selected():
-                self._book_basket.pop((book.id, book.hash, book.extension.lower()), None)
-                table.delete(book_iid('basket', book))
-            self.basket_count_var.set('跨页清单 %d 本' % len(self._book_basket))
-        def clear():
-            self._book_basket.clear()
-            table.clear()
-            self.basket_count_var.set('跨页清单 0 本')
-        buttons = ttk.Frame(dialog, padding=12)
-        buttons.pack(fill='x')
-        for label, callback, role in [('下载勾选', lambda: self.add_books_to_queue(selected(), source='search'), 'primary'),
-            ('全选清单', checks.select_all, 'secondary'), ('移除勾选', remove, 'danger'), ('清空清单', clear, 'danger'),
-            ('导出清单', lambda: self.export_book_list(list(self._book_basket.values())), 'secondary')]:
-            action_button(buttons, text=label, command=callback, role=role).pack(side='left', padx=3)
-        action_button(buttons, text='关闭', command=dialog.destroy).pack(side='right')
-        self._basket_dialog = dialog
+        from .book_basket import show_basket
+        return show_basket(self)
 
     def save_search_preset(self, author=''):
         name = simpledialog.askstring('保存常用搜索', '名称（可填作者名或筛选用途）：', parent=self.root,
                                       initialvalue=author or self.search_var.get())
         if not name:
             return
-        preset = {'name': name.strip(), 'query': author or self.search_var.get(),
-            'language': self.search_language_var.get(), 'advanced': {k: v.get() for k, v in self._search_advanced.items()},
-            'newbooks': dict(self.ctx.settings.newbooks_filter)}
+        preset = self.snapshot_search()
+        if author:
+            preset.update(query=author, advanced={key: '' for key in self._search_advanced}, year_filter='全部')
+        preset.update(name=name.strip(), newbooks=dict(self.ctx.settings.newbooks_filter))
         self.ctx.settings.saved_searches = [p for p in self.ctx.settings.saved_searches if p.get('name') != name.strip()][-49:] + [preset]
         self.ctx.config_manager.save(self.ctx.settings)
 
@@ -184,6 +240,14 @@ class SearchToolsMixin:
         listing.pack(fill='both', expand=True, padx=14, pady=14)
         for preset in presets:
             listing.insert('end', preset.get('name', '未命名'))
+        preview = tk.StringVar(master=dialog)
+        ttk.Label(dialog, textvariable=preview, wraplength=620, padding=(14, 0, 14, 8), style='Muted.TLabel').pack(fill='x')
+        def show_summary(event=None):
+            if listing.curselection():
+                from .search_state import summary
+                preset = presets[listing.curselection()[0]]
+                preview.set('关键词：%s；%s；服务器排序：%s' % (preset.get('query', ''), ' · '.join(summary(preset)) or '无额外筛选', preset.get('server_order', '相关性')))
+        listing.bind('<<ListboxSelect>>', show_summary)
         def use(offline=False, newbooks=False):
             if not listing.curselection():
                 return
@@ -192,10 +256,7 @@ class SearchToolsMixin:
             if newbooks:
                 self.apply_newbook_preset(preset.get('newbooks', {}), offline=offline)
                 return
-            self.search_var.set(preset.get('query', ''))
-            self.search_language_var.set(preset.get('language', config.LANGUAGE_LABELS[config.LANGUAGE_ALL]))
-            for k, var in self._search_advanced.items():
-                var.set(preset.get('advanced', {}).get(k, ''))
+            self.apply_saved_search(preset)
             self.show_page('search')
             self.do_search(1, offline=offline)
         def remove():

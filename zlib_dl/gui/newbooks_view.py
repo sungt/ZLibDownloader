@@ -61,78 +61,70 @@ def _first_seen_text(arrival) -> str:
 
 class NewBooksMixin:
     def _build_newbooks_page(self, parent) -> None:
-        toolbar = ttk.Frame(parent)
-        toolbar.pack(fill="x", pady=(0, 4))
-        ttk.Label(toolbar, text="最近收录", style="Heading.TLabel").pack(side="left", padx=(0, 10))
-        self.newbooks_refresh_button = action_button(toolbar, text="刷新收录", icon='refresh', role='primary', command=lambda: self.refresh_newbooks(force=True))
-        self.newbooks_refresh_button.pack(side="left", padx=2)
-        ttk.Label(toolbar, text="新出现的书排在最前", style="Muted.TLabel").pack(side="left", padx=12)
-        self.newbooks_auto_var = tk.BooleanVar(master=self.root,
-                                               value=bool(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0)))
-        self.newbooks_auto_minutes = tk.StringVar(master=self.root,
-            value=str(int(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0) or 10)))
-        ttk.Checkbutton(toolbar, text="自动刷新", variable=self.newbooks_auto_var,
-                        command=self._apply_newbooks_auto_refresh).pack(side="left", padx=(12, 0))
-        self.newbooks_auto_spin = ttk.Spinbox(toolbar, from_=1, to=1440, width=5,
-                                              textvariable=self.newbooks_auto_minutes)
-        self.newbooks_auto_spin.pack(side="left", padx=3)
-        self.newbooks_auto_spin.bind("<Return>", self._apply_newbooks_auto_refresh)
-        self.newbooks_auto_spin.bind("<FocusOut>", self._apply_newbooks_auto_refresh)
-        ttk.Label(toolbar, text="分钟").pack(side="left")
-        action_button(toolbar, text="显示列", command=lambda: self.newbooks_table.show_columns_menu()).pack(side="right")
-        action_button(toolbar, text="刷新记录", icon="file", command=self.show_refresh_log).pack(side="right", padx=(0, 4))
-        filters = ttk.Frame(parent)
-        filters.pack(fill="x", pady=(6, 10))
-        ttk.Label(filters, text="出版年份：").pack(side="left")
-        saved_filter = self.ctx.settings.newbooks_filter
-        self.newbooks_year_from = tk.StringVar(master=self.root, value=str(saved_filter.get("start", date.today().year - 1)))
-        self.newbooks_year_to = tk.StringVar(master=self.root, value=str(saved_filter.get("end", date.today().year)))
-        start_box = ttk.Spinbox(filters, from_=1, to=9999, width=6, textvariable=self.newbooks_year_from)
-        start_box.pack(side="left")
-        start_box.bind("<Return>", lambda event: self.refresh_newbooks(force=False, source='filter'))
-        ttk.Label(filters, text="至").pack(side="left", padx=4)
-        end_box = ttk.Spinbox(filters, from_=1, to=9999, width=6, textvariable=self.newbooks_year_to)
-        end_box.pack(side="left")
-        end_box.bind("<Return>", lambda event: self.refresh_newbooks(force=False, source='filter'))
-        ttk.Label(filters, text="语言：").pack(side="left", padx=(12, 0))
-        saved_language = saved_filter.get("language", "简繁中文")
-        self.newbooks_language_var = tk.StringVar(master=self.root,
-            value=saved_language if saved_language in _LANGUAGE_LABEL_TO_CODE or saved_language == '组合语言' else "简繁中文")
-        combo = ttk.Combobox(filters, textvariable=self.newbooks_language_var, width=12, state="readonly",
-                             values=list(_LANGUAGE_LABEL_TO_CODE))
-        combo.pack(side="left")
-        combo.bind("<<ComboboxSelected>>", lambda event: self.refresh_newbooks(force=False, source='filter'))
+        from .flow_toolbar import FlowToolbar, FilterSummary
+        from .download_controls import DownloadControls
         from .newbooks_tools import choose_languages, build_tools, more_menu
-        action_button(filters, text='组合语言', icon='language', command=lambda: choose_languages(self)).pack(side='left', padx=3)
-        action_button(filters, text="应用筛选", icon="check", command=lambda: self.refresh_newbooks(force=False, source='filter')).pack(side="left", padx=6)
-
-        actions = ttk.Frame(parent)
-        actions.pack(fill="x", pady=(0, 4))
-        self.newbooks_download_button = action_button(actions, text="立即下载 0 本", icon='download', role='primary', command=lambda: self._newbooks_add(True))
-        self.newbooks_download_button.pack(side='left', padx=2)
-        self.newbooks_plan_button = action_button(actions, text="加入待开始队列", icon='queue', role='accent', command=lambda: self._newbooks_add(False))
-        self.newbooks_plan_button.pack(side='left', padx=2)
-        more = action_button(actions, text='更多操作', icon='settings', command=lambda: more_menu(self, more))
-        more.pack(side='right')
-        ttk.Label(actions, text="下载模式：").pack(side="left", padx=(12, 0))
+        toolbar = FlowToolbar(parent)
+        toolbar.pack(fill='x', pady=(0, 4))
+        toolbar.add(ttk.Label(toolbar, text='最近收录', style='Heading.TLabel'))
+        self.newbooks_refresh_button = toolbar.add(action_button(toolbar, text='刷新收录', icon='refresh', role='primary',
+            command=lambda: self.refresh_newbooks(force=True)))
+        auto = toolbar.group()
+        self.newbooks_auto_var = tk.BooleanVar(master=self.root, value=bool(self.ctx.settings.newbooks_auto_refresh))
+        self.newbooks_auto_minutes = tk.StringVar(master=self.root, value=str(int(self.ctx.settings.newbooks_auto_refresh or 10)))
+        ttk.Checkbutton(auto, text='自动刷新', variable=self.newbooks_auto_var, command=self._apply_newbooks_auto_refresh).pack(side='left')
+        self.newbooks_auto_spin = ttk.Spinbox(auto, from_=1, to=1440, width=5, textvariable=self.newbooks_auto_minutes)
+        self.newbooks_auto_spin.pack(side='left', padx=3)
+        self.newbooks_auto_spin.bind('<Return>', self._apply_newbooks_auto_refresh)
+        self.newbooks_auto_spin.bind('<FocusOut>', self._apply_newbooks_auto_refresh)
+        ttk.Label(auto, text='分钟').pack(side='left')
+        toolbar.add(action_button(toolbar, text='刷新记录', icon='file', command=self.show_refresh_log))
+        toolbar.add(action_button(toolbar, text='显示列', command=lambda: self.newbooks_table.show_columns_menu()))
+        filters = FlowToolbar(parent)
+        filters.pack(fill='x', pady=(0, 5))
+        years = filters.group()
+        ttk.Label(years, text='出版年份：').pack(side='left')
+        saved_filter = self.ctx.settings.newbooks_filter
+        self.newbooks_year_from = tk.StringVar(master=self.root, value=str(saved_filter.get('start', date.today().year - 1)))
+        self.newbooks_year_to = tk.StringVar(master=self.root, value=str(saved_filter.get('end', date.today().year)))
+        for index, var in enumerate((self.newbooks_year_from, self.newbooks_year_to)):
+            if index:
+                ttk.Label(years, text='至').pack(side='left', padx=4)
+            box = ttk.Spinbox(years, from_=1, to=9999, width=6, textvariable=var)
+            box.pack(side='left')
+            box.bind('<Return>', lambda event: self.refresh_newbooks(force=False, source='filter'))
+        language = filters.group()
+        ttk.Label(language, text='语言：').pack(side='left')
+        saved_language = saved_filter.get('language', '简繁中文')
+        self.newbooks_language_var = tk.StringVar(master=self.root,
+            value=saved_language if saved_language in _LANGUAGE_LABEL_TO_CODE or saved_language == '组合语言' else '简繁中文')
+        combo = ttk.Combobox(language, textvariable=self.newbooks_language_var, width=10, state='readonly', values=list(_LANGUAGE_LABEL_TO_CODE))
+        combo.pack(side='left')
+        combo.bind('<<ComboboxSelected>>', lambda event: self.refresh_newbooks(force=False, source='filter'))
+        filters.add(action_button(filters, text='组合语言', icon='language', command=lambda: choose_languages(self)))
+        filters.add(action_button(filters, text='应用筛选', icon='check', command=lambda: self.refresh_newbooks(force=False, source='filter')))
+        filters.add(action_button(filters, text='离线', icon='book', command=lambda: self.refresh_newbooks(force=False, offline=True, source='offline')))
+        actions = FlowToolbar(parent)
+        actions.pack(fill='x', pady=(0, 5))
+        self.newbooks_download_actions = actions.add(DownloadControls(actions, self,
+            lambda planned, jump: self._newbooks_add(not planned, jump=jump), enabled=False))
+        self.newbooks_download_button = self.newbooks_download_actions.start
+        mode = actions.group()
+        ttk.Label(mode, text='下载版本：').pack(side='left')
         self.newbooks_download_mode_var = tk.StringVar(master=self.root, value=config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
-        ttk.Combobox(actions, textvariable=self.newbooks_download_mode_var, state="readonly", width=18,
-                     values=list(config.DOWNLOAD_MODES.values())).pack(side="left")
-
+        ttk.Combobox(mode, textvariable=self.newbooks_download_mode_var, state='readonly', width=18,
+                     values=list(config.DOWNLOAD_MODES.values())).pack(side='left')
+        more = actions.add(action_button(actions, text='更多操作', icon='settings', command=lambda: more_menu(self, more)))
         self.newbooks_table = DataTable(parent, columns=[('checked', '选择', 44), *NEW_BOOK_COLUMNS], height=18,
                                         on_double_click=self._newbooks_double_click)
         for column, label in self.NEWBOOK_HEADER_SORT.items():
             self.newbooks_table.tree.heading(column, command=lambda lbl=label: self._sort_newbooks_column(lbl))
-        self.newbooks_table.frame.pack(fill="both", expand=True)
-        self.newbooks_status_var = tk.StringVar(master=self.root, value="选择语言，点击“刷新今日新书”获取书目")
+        self.newbooks_table.frame.pack(fill='both', expand=True)
+        self.newbooks_status_var = tk.StringVar(master=self.root, value='按网站新增顺序浏览；出版年份是筛选条件。')
         self.newbooks_pager = PagerBar(parent, on_page=self._newbooks_goto, on_jump=self._newbooks_jump_to,
-                                       on_size=self._newbooks_size_changed,
-                                       sizes=config.PAGE_SIZE_CHOICES['newbooks'], size=self.page_size('newbooks'),
-                                       status_var=self.newbooks_status_var, status_wraplength=470)
-        self.newbooks_pager.frame.pack(side="bottom", before=self.newbooks_table.frame, fill="x", pady=(8, 0))
-        action_button(filters, text='离线', icon='book',
-                      command=lambda: self.refresh_newbooks(force=False, offline=True, source='offline')).pack(side='left', padx=3)
-        # 兼容旧属性名（测试与其它模块直接引用）
+                                       on_size=self._newbooks_size_changed, sizes=config.PAGE_SIZE_CHOICES['newbooks'],
+                                       size=self.page_size('newbooks'), status_var=self.newbooks_status_var)
+        self.newbooks_pager.frame.pack(side='bottom', before=self.newbooks_table.frame, fill='x', pady=(6, 0))
         self.newbooks_prev, self.newbooks_next = self.newbooks_pager.prev, self.newbooks_pager.next
         self.newbooks_jump_var = self.newbooks_pager.page_var
         self._newbooks_books: Dict[str, Book] = {}
@@ -141,9 +133,20 @@ class NewBooksMixin:
         self._newbooks_request_id = 0
         self._newbooks_applied_filter = None
         build_tools(self, parent, actions)
+        self.newbooks_filter_summary = FilterSummary(parent, command=self.reset_newbooks_filters)
+        self.newbooks_filter_summary.clear.configure(text='恢复默认筛选')
+        self.newbooks_filter_summary.pack(fill='x', before=actions, pady=(0, 4))
         self._after_newbooks_refresh = None
-        self.newbooks_auto_spin.configure(state="normal" if self.newbooks_auto_var.get() else "disabled")
+        self.newbooks_auto_spin.configure(state='normal' if self.newbooks_auto_var.get() else 'disabled')
         self._schedule_newbooks_auto_refresh()
+
+    def reset_newbooks_filters(self):
+        from .newbooks_tools import clear_local_filters
+        self.newbooks_year_from.set(str(date.today().year - 1))
+        self.newbooks_year_to.set(str(date.today().year))
+        self.newbooks_language_var.set('简繁中文')
+        clear_local_filters(self, apply=False)
+        self.refresh_newbooks(force=False, source='filter')
 
     def show_refresh_log(self):
         """打开“刷新记录”弹窗：每次刷新的时间、书目和当日/累计统计。"""
@@ -345,13 +348,22 @@ class NewBooksMixin:
         books = [(iid, self._newbooks_books.get(iid)) for iid in self.newbooks_table.tree.get_children()]
         self.show_cover_grid('newbooks_table', books, '最近收录')
 
-    def _newbooks_add(self, start: bool) -> None:
+    def _newbooks_add(self, start: bool, *, jump=None) -> None:
+        """把勾选收录入队；jump=False 时开始下载但不切到下载队列窗口。
+
+        入队成功后立即取消勾选：这一批已经进了队列，勾选留着只会让下一次点击再入队一遍。
+        整批被取消或全部跳过时保留勾选，便于调整后重试。
+        """
         books = self._selected_newbooks()
         if not books:
             self.toast("请先选择图书", 'warning')
             return
         added = self.add_books_to_queue(books, source="newbooks", planned=not start)
-        if added and start:
+        if not added:
+            return
+        self.newbooks_checks.clear()
+        from .download_controls import should_open_queue
+        if start and should_open_queue(self, jump):
             self.show_page("queue")
 
     def _newbooks_detail(self) -> None:

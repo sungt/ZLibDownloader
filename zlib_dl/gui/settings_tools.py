@@ -13,7 +13,8 @@ from .theme import THEME_LABELS
 CHOICE_LABELS = {
     'after_download_action': {'none': '不执行', 'calibre': '加入 Calibre 书库', 'command': '运行自定义命令'},
     'density': {'comfortable': '标准', 'compact': '紧凑'},
-    'selection_click_mode': {'checkbox': '复选框勾选（点击行仅定位）', 'row': '点击整行即勾选'},
+    'selection_click_mode': {'row': '点击整行即勾选', 'locate': '点击行仅定位（复选框勾选）'},
+    'double_click_action': {'select': '跟随点击选择（整行模式下切换勾选）', 'open': '打开详情或本地预览'},
 }
 
 
@@ -26,8 +27,8 @@ def choice_value(field, label):
 
 
 EXTRA_FIELDS = ('filename_template', 'after_download_action', 'calibre_library', 'after_download_command', 'font_size', 'density', 'compact_nav', 'selection_click_mode', 'double_line_rows',
-    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'confirm_delete_files',
-    'speed_limit_kbps')
+    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'douban_browser_recovery', 'confirm_delete_files',
+    'speed_limit_kbps', 'double_click_action')
 
 
 def snapshot(host):
@@ -54,23 +55,24 @@ def mark_dirty(host, *args):
 def build_settings(host, parent):
     settings = host.ctx.settings
     ttk.Label(parent, text='设置', style='Heading.TLabel').pack(anchor='w', pady=(0, 10))
-    actions = ttk.Frame(parent)
+    from .flow_toolbar import FlowToolbar
+    actions = FlowToolbar(parent)
     actions.pack(side='bottom', fill='x', pady=8)
     host.settings_save_button = action_button(actions, text='保存设置', command=host.save_settings)
-    host.settings_save_button.pack(side='left')
-    action_button(actions, text='恢复默认', command=host.reset_settings).pack(side='left', padx=6)
+    actions.add(host.settings_save_button)
+    actions.add(action_button(actions, text='恢复默认', command=host.reset_settings))
     host.settings_save_hint = tk.StringVar(master=host.root, value='设置已保存')
-    ttk.Label(actions, textvariable=host.settings_save_hint, style="Info.TLabel").pack(side='left', padx=12)
+    actions.add(ttk.Label(actions, textvariable=host.settings_save_hint, style='Info.TLabel', wraplength=550))
     search = ttk.Frame(parent)
     search.pack(fill='x', pady=(0, 8))
     ttk.Label(search, text='搜索设置：').pack(side='left')
     host.settings_search_var = tk.StringVar(master=host.root)
-    host.settings_search_entry = ttk.Entry(search, textvariable=host.settings_search_var, width=28)
+    host.settings_search_entry = ttk.Entry(search, textvariable=host.settings_search_var, width=20)
     host.settings_search_entry.pack(side='left')
     host.settings_search_entry.bind('<Return>', lambda event: search_settings(host))
     action_button(search, text='查找', icon='search', command=lambda: search_settings(host)).pack(side='left', padx=4)
     host.settings_search_hint = tk.StringVar(master=host.root,
-        value='输入关键字回车，跳到对应选项；例如“代理”“字号”“命名”')
+        value='回车定位；例：代理、字号、命名')
     ttk.Label(search, textvariable=host.settings_search_hint, style='Info.TLabel').pack(side='left', padx=10)
     notebook = host.settings_notebook = ttk.Notebook(parent)
     notebook.pack(fill='both', expand=True)
@@ -186,9 +188,18 @@ def build_settings(host, parent):
     domain_actions.grid(row=3, column=1, sticky='w', pady=6)
     action_button(domain_actions, text='检测域名', command=host.check_domains_dialog).pack(side='left')
     action_button(domain_actions, text='测试代理 / 连接', icon='globe', command=host.test_network_settings).pack(side='left', padx=6)
-    field(frame, 4, '网络超时（5–300 秒）', 'timeout', int(settings.network_timeout))
-    field(frame, 5, '任务自动重试预算（0–10 次）', 'retries', settings.max_retries)
-    ttk.Label(frame, text='网站验证、登录和额度错误不会通过无限重试处理；错误原因会在队列和日志中显示。', wraplength=650).grid(row=6, column=0, columnspan=2, sticky='w', pady=10)
+    action_button(domain_actions, text='网络诊断中心', icon='globe',
+                  command=lambda: host.show_page('network')).pack(side='left')
+    preferred = field(frame, 4, '自定义候选域名（逗号或空格分隔）', 'preferred_domains',
+                      ' '.join(getattr(settings, 'preferred_domains', ()) or ()), width=40)
+    host._settings_search_items.append((frame, '候选域名白名单', preferred))
+    switch(frame, 5, '域名故障时自动切换（先匿名验证，只切换到达的域名）', 'auto_failover',
+           bool(getattr(settings, 'auto_failover', True)))
+    field(frame, 6, '网络超时（5–300 秒）', 'timeout', int(settings.network_timeout))
+    field(frame, 7, '任务自动重试预算（0–10 次）', 'retries', settings.max_retries)
+    ttk.Label(frame, text='网站验证、登录和额度错误不会通过无限重试处理；错误原因会在队列和日志中显示。\n'
+              '自定义候选域名必须是白名单内的 Z-Library 域名；留空则只用内置候选。',
+              wraplength=650, justify='left').grid(row=8, column=0, columnspan=2, sticky='w', pady=10)
     frame=frames['启动与通知']
     for i, (label, attr, value) in enumerate([
         ('启动时自动检测域名', 'auto_domain', settings.auto_detect_domain),
@@ -207,29 +218,41 @@ def build_settings(host, parent):
           choices=list(CHOICE_LABELS['density'].values()))
     field(frame, 4, '普通点击选择方式', 'selection_click_mode', choice_label('selection_click_mode', settings.selection_click_mode),
           choices=list(CHOICE_LABELS['selection_click_mode'].values()), width=26)
-    ttk.Label(frame, text='复选框勾选：点击行只定位，用复选框或空格勾选；点击整行即勾选：单击任意位置都会加入勾选。',
+    ttk.Label(frame, text='点击整行即勾选（默认）：单击行内任意位置就勾选或取消，对搜索、收录、队列、历史、书库等所有列表生效；\n'
+                           '点击行仅定位：点击行不改变勾选，仍需点复选框或按空格。',
               style='Muted.TLabel', wraplength=650).grid(row=5, column=0, columnspan=2, sticky='w', pady=6)
     switch(frame, 6, '收窄左侧导航', 'compact_nav', settings.compact_nav)
     switch(frame, 7, '双行高度（留出长书名与版本信息空间）', 'double_line_rows', settings.double_line_rows)
     switch(frame, 8, '按 Del 删除书库文件前先确认（关闭后与旧版一致，直接移入回收站）',
            'confirm_delete_files', settings.confirm_delete_files)
     ttk.Label(frame, text='键盘：F1 / ? 快捷键帮助 · Ctrl+K 命令面板 · Ctrl+F 搜索 · Ctrl+1…9 / Alt+1…9 切换页面 · Ctrl+, 设置 · 空格勾选 · Shift 范围 · Ctrl+A 全选本页 · Ctrl+C 复制 · Esc 取消选择 · Shift+F10 菜单 · Ctrl+Enter 下载', wraplength=650).grid(row=9, column=0, columnspan=2, sticky='w', pady=8)
+    field(frame, 10, '双击图书行', 'double_click_action', choice_label('double_click_action', settings.double_click_action),
+          choices=list(CHOICE_LABELS['double_click_action'].values()), width=36)
+    ttk.Label(frame, text='Enter 始终打开当前行的详情或本地预览；Ctrl+Enter 下载已勾选书目。',
+              style='Muted.TLabel', wraplength=650).grid(row=12, column=0, columnspan=2, sticky='w', pady=6)
     frame=frames['数据']
     switch(frame, 0, '启用搜索缓存', 'cache', settings.cache_enabled)
     field(frame, 1, '搜索缓存秒数（0–86400）', 'cache_ttl', settings.search_cache_ttl)
     field(frame, 2, '封面缓存容量 MiB（20–500）', 'cover_cache_mb', settings.cover_cache_mb)
     field(frame, 3, '封面缓存保留天数（1–365）', 'cover_cache_days', settings.cover_cache_days)
     switch(frame, 4, '在书单中显示豆瓣评分（联网获取，结果缓存在本地）', 'douban_ratings', settings.douban_ratings)
+    switch(frame, 5, '豆瓣要求继续浏览时，使用 Chrome 自动恢复（需已安装）',
+           'douban_browser_recovery', settings.douban_browser_recovery)
+    ttk.Label(frame, text='只处理豆瓣的工作量证明验证；查询仍间隔 4 秒，失败后退避。通行 Cookie 仅在内存短期保存。',
+              wraplength=680, style='Muted.TLabel').grid(row=6, column=0, columnspan=2, sticky='w', pady=6)
+    host.douban_status_var = tk.StringVar(master=host.root, value='豆瓣查询状态：尚未查询')
+    ttk.Label(frame, textvariable=host.douban_status_var, wraplength=680, style='Muted.TLabel').grid(
+        row=7, column=0, columnspan=2, sticky='w', pady=4)
     for row, actions in enumerate([
         [('备份数据', host.backup_data), ('恢复备份', host.restore_data), ('打开数据目录', lambda: host.open_directory(host.ctx.paths.root))],
         [('清除搜索缓存', host.clear_search_cache), ('清除封面缓存', host.clear_cover_cache), ('清除豆瓣评分缓存', host.clear_douban_cache),
-         ('立即重试评分查询', host.retry_douban_now), ('脱敏诊断包', host.preview_diagnostics)]], 5):
+         ('立即重试评分查询', host.retry_douban_now), ('脱敏诊断包', host.preview_diagnostics)]], 8):
         controls=ttk.Frame(frame)
         controls.grid(row=row, column=0, columnspan=2, sticky='w', pady=10)
         for label, callback in actions:
             action_button(controls, text=label, command=callback).pack(side='left', padx=3)
     ttk.Label(frame, text='备份包含设置、书库、历史、队列和布局；排除登录会话和代理认证，不包含电子书。\n数据目录：' + host.ctx.paths.root,
-        wraplength=680).grid(row=7, column=0, columnspan=2, sticky='w', pady=8)
+        wraplength=680).grid(row=10, column=0, columnspan=2, sticky='w', pady=8)
     for var in host._settings_variables.values():
         var.trace_add('write', lambda *args: mark_dirty(host))
     finish_sync(host)
@@ -335,8 +358,18 @@ def save_settings(host, *, on_saved=None):
             parsed.port
         changes = {key: (choice_value(key, values[key]) if key in CHOICE_LABELS else values[key])
                    for key in EXTRA_FIELDS}
+        preferred = []
+        for item in str(values.get('preferred_domains', '') or '').replace('，', ' ').replace(',', ' ').replace(';', ' ').split():
+            try:
+                normalized = parse_allowed_domain(item)
+            except ZlibError as exc:
+                raise ValueError('候选域名无效：%s（%s）' % (item, exc))
+            if normalized not in preferred:
+                preferred.append(normalized)
+        changes['preferred_domains'] = preferred[:20]
         mapping = {'max_concurrent':'max_concurrent', 'timeout':'network_timeout', 'retries':'max_retries', 'cache_ttl':'search_cache_ttl',
             'auto_domain':'auto_detect_domain', 'refresh_quota':'refresh_quota_on_start', 'notify':'notify_on_complete',
+            'auto_failover':'auto_failover',
             'cache':'cache_enabled', 'resume':'resume_enabled', 'auto_resume':'auto_resume'}
         changes.update({target: values[key] for key, target in mapping.items()})
         changes.update(download_dir=host._normalize_path(values['download_dir']) or config.default_download_dir(),
@@ -358,6 +391,7 @@ def save_settings(host, *, on_saved=None):
         host.settings_save_button.configure(state='normal')
         host._sync_settings_controls()
         setup_theme(host.root, settings)
+        host.refresh_window_minimum()
         host.nav_panel.apply_width(host.nav_width())
         host.update_theme_toggle()
         host.search_download_mode_var.set(config.DOWNLOAD_MODES[settings.download_mode])

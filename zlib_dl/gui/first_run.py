@@ -89,7 +89,7 @@ class FirstRunWizard:
         self.query_entry.bind("<Return>", lambda event: self.search_now())
         action_button(row, text="搜索这本书", icon="search", role="accent",
                       command=self.search_now).pack(side="left", padx=6)
-        ttk.Label(frame, text="输入书名 / 作者 / ISBN，回车即可开始；搜索会消耗账户额度。",
+        ttk.Label(frame, text="输入书名 / 作者 / ISBN，回车查找；下载次数以网站返回的额度为准。",
                   style="Muted.TLabel").pack(anchor="w")
 
     # —— 步骤控制 ——

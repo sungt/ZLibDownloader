@@ -12,13 +12,14 @@ from .. import config
 from ..models import normalize_year
 from ..netutil import human_size
 from ..services.douban import text_for
-from .widgets import action_button, DataTable, book_iid, card, language_label
+from .file_menu import popup_file_menu
+from .widgets import action_button, DataTable, book_iid, card, friendly_time, language_label
 from .theme import PALETTE as P, on_theme_change
 from .newbooks_view import _first_seen_text
 from .table_tools import deletion_rows
 
 RECENT_COLUMNS = [
-    ("time", "时间", 130), ("title", "书名", 220), ("author", "作者", 120), ("douban_rating", "豆瓣评分", 72),
+    ("time", "时间", 110), ("title", "书名", 220), ("author", "作者", 120), ("douban_rating", "豆瓣评分", 72),
     ("year", "年份", 56),
     ("extension", "格式", 56), ("size", "大小", 80), ("account", "账号", 100),
 ]
@@ -26,6 +27,7 @@ TODAY_COLUMNS = [
     ("title", "书名", 220), ("author", "作者", 120), ("douban_rating", "豆瓣评分", 72), ("year", "年份", 56),
     ("language", "语言", 90),
     ("extension", "格式", 56), ("size", "大小", 80), ("date", "首次发现", 118),
+    ("status", "下载状态", 70),
 ]
 
 QUOTA_BAR_FALLBACK_SCALE = 100.0   # 额度还没刷新（上限未知）时，按百分制的刻度画
@@ -48,86 +50,188 @@ def quota_bar_ratio(remaining: int, capacity: int) -> float:
 
 
 class HomeMixin:
-    def _build_home_page(self, parent) -> None:
-        header = ttk.Frame(parent)
-        header.pack(fill="x", pady=(0, 8))
-        ttk.Label(header, text="首页", style="Heading.TLabel").pack(side="left")
-        action_button(header, text="刷新", command=self.refresh_home).pack(side="right")
-        action_button(header, text="到搜索页", command=lambda: self.show_page("search")).pack(side="right", padx=6)
+    # 卡片：(键, 标题, 图标)。第一排是核心指标，“更多统计”展开第二排。
+    HOME_CORE_CARDS = [('accounts_usable', '可用账户', 'user'), ('remaining', '今日剩余额度', 'download'),
+                       ('today_downloads', '今日完成', 'check'), ('total_downloads', '累计下载', 'book')]
+    HOME_EXTRA_CARDS = [('accounts_total', '账户总数', 'user'), ('today_new_books', '当日新增书目', 'bell'),
+                        ('hans_downloads', '简体中文', 'language'), ('hant_downloads', '繁体中文', 'language')]
 
-        cards = ttk.Frame(parent)
-        cards.pack(fill="x", pady=(0, 8))
+    def _build_home_page(self, parent) -> None:
+        """首页：问候 + 快捷搜索、核心指标卡片、首次使用步骤、最近活动。
+
+        以前顶部是“首页”大字 + 三个零散按钮，下面一行灰字统计、一条横幅、再一个表格，
+        信息层级平铺、视觉重心不明确。现在按“先找书 → 看状态 → 看最近”的顺序排版。
+        """
+        from .widgets import placeholder, recolor_card_icons
+        # —— 第一行：问候与日期（左），快捷搜索（右）——
+        header = ttk.Frame(parent)
+        header.pack(fill="x", pady=(0, 12))
+        greet = ttk.Frame(header)
+        greet.pack(side="left", fill="y")
+        self.home_greeting = tk.StringVar(master=self.root, value=self._home_greeting_text())
+        ttk.Label(greet, textvariable=self.home_greeting, style="Greeting.TLabel").pack(anchor="w")
+        self.home_quota_hint = tk.StringVar(master=self.root)
+        self.home_quota_label = ttk.Label(greet, textvariable=self.home_quota_hint, style="Subtle.TLabel")
+        self.home_quota_label.pack(anchor="w", pady=(2, 0))
+
+        tools = ttk.Frame(header)
+        tools.pack(side="right", anchor="center")
+        action_button(tools, text="刷新", command=self.refresh_home).pack(side="right", padx=(6, 0))
+        action_button(tools, text="搜索", icon="search", role="primary",
+                      command=self._home_quick_search).pack(side="right", padx=(6, 0))
+        self.home_search_var = tk.StringVar(master=self.root)
+        self.home_search_entry = ttk.Entry(tools, textvariable=self.home_search_var, width=34)
+        self.home_search_entry.pack(side="right", ipady=1)
+        self.home_search_entry.bind("<Return>", lambda event: self._home_quick_search())
+        placeholder(self.home_search_entry, self.home_search_var, "搜索书名、作者或 ISBN，回车直达")
+
+        # —— 指标卡片 ——
+        overview = ttk.Frame(parent)
+        overview.pack(fill="x", pady=(0, 6))
+        ttk.Label(overview, text="今日概览", style="SectionTitle.TLabel").pack(side="left", anchor="s")
+        self.home_stats_toggle = action_button(overview, text='更多统计', role='link', command=self._toggle_home_stats)
+        self.home_stats_toggle.configure(text='更多统计 ▾')
+        self.home_stats_toggle.pack(side='right')
         self.home_cards = {}
         self.home_card_frames = {}
-        for index, (key, title) in enumerate([
-            ("accounts_total", "账户总数"), ("accounts_usable", "可用账户"),
-            ("remaining", "账户剩余额度"), ("today_downloads", "本程序今日完成"),
-        ]):
-            frame, value = card(cards, title, bar=(key == "remaining"))
-            frame.grid(row=0, column=index, sticky="nsew", padx=(0, 10))
-            cards.columnconfigure(index, weight=1, uniform="card")
-            self.home_cards[key] = value
-            self.home_card_frames[key] = frame
-        for key in ("accounts_total", "accounts_usable", "remaining"):
-            self._bind_card(self.home_card_frames[key], lambda event: self.show_page("accounts"))
-        self._bind_card(self.home_card_frames["today_downloads"], self._home_show_today_done)
-        bar_canvas = getattr(self.home_card_frames["remaining"], "bar_canvas", None)
+        cards = self.home_core_cards = ttk.Frame(parent)
+        cards.pack(fill='x', pady=(0, 10))
+        self.home_extra_stats = ttk.Frame(parent)
+        for container, metrics in ((cards, self.HOME_CORE_CARDS), (self.home_extra_stats, self.HOME_EXTRA_CARDS)):
+            for index, (key, title, icon) in enumerate(metrics):
+                frame, value = card(container, title, bar=(key == 'remaining'), icon=icon)
+                # 卡片放在偶数列、间距放在奇数列：四张卡片严格等宽，上下两排左右对齐
+                frame.grid(row=0, column=index * 2, sticky='nsew')
+                container.columnconfigure(index * 2, weight=1, uniform='card')
+                if index:
+                    container.columnconfigure(index * 2 - 1, minsize=10)
+                self.home_cards[key], self.home_card_frames[key] = value, frame
+        for key in ('accounts_total', 'accounts_usable', 'remaining'):
+            self._bind_card(self.home_card_frames[key], lambda event: self.show_page('accounts'))
+        self._bind_card(self.home_card_frames['today_downloads'], self._home_show_today_done)
+        self._bind_card(self.home_card_frames['today_new_books'], lambda event: self.show_refresh_log())
+        for key in ('total_downloads', 'hans_downloads', 'hant_downloads'):
+            self._bind_card(self.home_card_frames[key], lambda event: self.show_page('history'))
+        for frame in self.home_card_frames.values():
+            self._bind_card_hover(frame)
+        bar_canvas = getattr(self.home_card_frames['remaining'], 'bar_canvas', None)
         if bar_canvas is not None:
-            bar_canvas.bind("<Configure>", lambda event: self._render_home_quota_bar())
+            bar_canvas.bind('<Configure>', lambda event: self._render_home_quota_bar())
             on_theme_change(self._render_home_quota_bar)
+        on_theme_change(lambda: recolor_card_icons(parent))
 
-        cards2 = ttk.Frame(parent)
-        cards2.pack(fill="x", pady=(0, 8))
-        for index, (key, title) in enumerate([
-            ("today_new_books", "当日新增书目"), ("total_downloads", "总计下载数量"),
-            ("hans_downloads", "简体中文"), ("hant_downloads", "繁体中文"),
-        ]):
-            frame, value = card(cards2, title)
-            frame.grid(row=0, column=index, sticky="nsew", padx=(0, 10))
-            cards2.columnconfigure(index, weight=1, uniform="card")
-            self.home_cards[key] = value
-            self.home_card_frames[key] = frame
-        self._bind_card(self.home_card_frames["today_new_books"], lambda event: self.show_refresh_log())
-        for key in ("total_downloads", "hans_downloads", "hant_downloads"):
-            self._bind_card(self.home_card_frames[key], lambda event: self.show_page("history"))
-        self.home_quota_hint = tk.StringVar(master=self.root)
-        self.home_quota_label = ttk.Label(parent, textvariable=self.home_quota_hint, style="Muted.TLabel")
-        self.home_quota_label.pack(fill='x', pady=(0, 6))
-        # 首次使用提示做成单行：原来占两行（文字 + 按钮），1024×640 下把两张表挤得只剩表头。
-        self.home_onboarding = ttk.Frame(parent, padding=(12, 8), style='Onboard.TFrame')
-        self.home_onboarding.pack(fill='x', pady=(0, 8))
-        ttk.Label(self.home_onboarding, text='首次使用：添加账户 → 设置保存目录 → 搜索并下载',
-                  style='Onboard.TLabel').pack(side='left')
+        # —— 首次使用：三步走（有账户后自动收起）——
+        self.home_onboarding = ttk.Frame(parent, padding=(14, 9), style='Onboard.TFrame')
+        self.home_onboarding.pack(fill='x', pady=(0, 10))
+        ttk.Label(self.home_onboarding, text='开始使用', style='OnboardTitle.TLabel').pack(side='left', padx=(0, 14))
+        for number, text in enumerate(('添加自己的账户', '设置保存目录', '搜索并下载'), 1):
+            ttk.Label(self.home_onboarding, text=str(number), style='StepNum.TLabel').pack(side='left')
+            ttk.Label(self.home_onboarding, text=text, style='Step.TLabel').pack(side='left', padx=(6, 14))
         next_steps = ttk.Frame(self.home_onboarding, style='Onboard.TFrame')
         next_steps.pack(side='right')
         action_button(next_steps, text='保存目录', icon='folder',
                       command=lambda: self.show_page('settings')).pack(side='right', padx=(6, 0))
         action_button(next_steps, text='添加账户', command=self.add_account_dialog).pack(side='right')
 
-        panes = ttk.PanedWindow(parent, orient="vertical")
+        # —— 最近活动 ——
+        activity = ttk.Frame(parent)
+        activity.pack(fill="both", expand=True)
+        panes = self.home_activity_tabs = ttk.Notebook(activity)
         panes.pack(fill="both", expand=True)
+        self.home_view_all = ttk.Label(activity, text="查看全部 →", style="Link.TLabel", cursor="hand2")
+        self.home_view_all.place(relx=1.0, x=-4, y=8, anchor="ne")
+        self.home_view_all.bind("<Button-1>", lambda event: self._home_view_all())
 
-        recent_frame = ttk.Labelframe(panes, text="最近下载", padding=6)
-        self.home_recent_table = DataTable(recent_frame, columns=RECENT_COLUMNS, height=7,
+        recent_frame = ttk.Frame(panes, padding=(0, 8, 0, 0))
+        self.home_recent_table = DataTable(recent_frame, columns=RECENT_COLUMNS, height=7, show_tree=False,
                                            on_double_click=lambda event: self._home_open_recent())
         self.home_recent_table.frame.pack(fill="both", expand=True)
         self.home_recent_table.tree.bind("<Delete>", self._home_recent_delete)
-        panes.add(recent_frame, weight=1)
+        self.home_recent_table.set_empty_state("还没有下载记录。\n在搜索页勾选图书，点击“开始下载”。",
+                                               action_text="去搜索", command=lambda: self.show_page("search"),
+                                               icon="search")
+        panes.add(recent_frame, text="最近下载")
 
-        new_frame = ttk.Labelframe(panes, text="最近收录（按网站新增顺序）", padding=6)
+        new_frame = ttk.Frame(panes, padding=(0, 8, 0, 0))
         toolbar = ttk.Frame(new_frame)
-        toolbar.pack(fill="x", pady=(0, 2))
+        toolbar.pack(fill="x", pady=(0, 4))
         self.home_new_status = tk.StringVar(master=self.root, value="")
         ttk.Label(toolbar, textvariable=self.home_new_status, style="Muted.TLabel").pack(side="left")
         action_button(toolbar, text="浏览最近收录", icon='book', command=lambda: self.show_page("newbooks")).pack(side="right")
         self.home_new_table = DataTable(new_frame, columns=TODAY_COLUMNS, height=7,
                                         on_double_click=lambda event: self._home_open_new())
         self.home_new_table.frame.pack(fill="both", expand=True)
-        panes.add(new_frame, weight=1)
+        panes.add(new_frame, text="最近收录")
 
         self._home_recent_ids = []
         self._home_recent_entries = {}
         self._home_new_books = {}
+
+    @staticmethod
+    def _home_greeting_text(now=None) -> str:
+        from datetime import datetime
+        now = now or datetime.now()
+        hour = now.hour
+        if 5 <= hour < 11:
+            part = '早上好'
+        elif 11 <= hour < 13:
+            part = '中午好'
+        elif 13 <= hour < 18:
+            part = '下午好'
+        else:
+            part = '晚上好'
+        return '%s · %d月%d日 星期%s' % (part, now.month, now.day, '一二三四五六日'[now.weekday()])
+
+    def _home_quick_search(self) -> None:
+        """首页搜索框：带着关键词直接跳到搜索页并开始搜索；空关键词只切到搜索页并聚焦。"""
+        text = self.home_search_var.get().strip()
+        self.show_page("search")
+        if not text:
+            try:
+                self.search_entry.focus_set()
+            except (AttributeError, tk.TclError):
+                pass
+            return
+        self.search_var.set(text)
+        self.home_search_var.set("")
+        self.do_search(1)
+
+    def _home_view_all(self) -> None:
+        try:
+            index = self.home_activity_tabs.index(self.home_activity_tabs.select())
+        except tk.TclError:
+            index = 0
+        self.show_page("history" if index == 0 else "newbooks")
+
+    def _bind_card_hover(self, frame) -> None:
+        """鼠标移到可点的卡片上时边框换成黛青色，提示可以点击。"""
+        def enter(event):
+            frame.configure(style="CardHover.TFrame")
+
+        def leave(event):
+            try:
+                x, y = frame.winfo_pointerxy()
+                inside = frame.winfo_containing(x, y)
+            except (tk.TclError, KeyError):
+                inside = None
+            while inside is not None and inside is not frame:
+                inside = getattr(inside, "master", None)
+            if inside is None:
+                frame.configure(style="CardBorder.TFrame")
+        pending = [frame]
+        while pending:
+            current = pending.pop()
+            current.bind("<Enter>", enter, add="+")
+            current.bind("<Leave>", leave, add="+")
+            pending.extend(current.winfo_children())
+
+    def _toggle_home_stats(self):
+        if self.home_extra_stats.winfo_manager():
+            self.home_extra_stats.pack_forget()
+            self.home_stats_toggle.configure(text='更多统计 ▾')
+        else:
+            self.home_extra_stats.pack(fill='x', after=self.home_core_cards, pady=(0, 10))
+            self.home_stats_toggle.configure(text='收起统计 ▴')
 
     def _on_show_home(self) -> None:
         self.refresh_home()
@@ -142,8 +246,9 @@ class HomeMixin:
             stats = stats or self.ctx.stats()
             accounts = self.ctx.accounts.accounts()
             today_downloads = stats['program_today']
-            self.home_quota_hint.set('账户今日已用 %s · 额度资料最近刷新：%s · 失败 %s · 待修复记录 %s' %
-                (stats['account_today'], stats['quota_refreshed'], stats['failed'], stats['record_pending']))
+            self.home_greeting.set(self._home_greeting_text())
+            self.home_quota_hint.set('额度资料最近刷新：%s · 账户今日已用 %s · 失败 %s · 待修复记录 %s' %
+                (stats['quota_refreshed'], stats['account_today'], stats['failed'], stats['record_pending']))
             if accounts:
                 self.home_onboarding.pack_forget()
             # 走带版本号缓存的读取：状态栏每秒调到这里，没有写入时不会重复查 SQLite
@@ -159,7 +264,24 @@ class HomeMixin:
                 "hant_downloads": cached["hant"],
             }
             for key, value in values.items():
-                self.home_cards[key].configure(text='未知' if key == 'remaining' and value < 0 else str(value))
+                text = '未知' if key == 'remaining' and value < 0 else str(value)
+                if key == 'accounts_usable':
+                    text = '%s / %s' % (value, stats['accounts_total'])
+                self.home_cards[key].configure(text=text)
+            captions = {
+                'accounts_usable': '共 %s 个账户' % stats['accounts_total'] if stats['accounts_total'] else '还没有账户，点此添加',
+                'remaining': '账户今日已用 %s' % stats['account_today'],
+                'today_downloads': '失败 %s · 待修复 %s' % (stats['failed'], stats['record_pending']),
+                'total_downloads': '简体 %s · 繁体 %s' % (cached['hans'], cached['hant']),
+                'accounts_total': '启用中 %s' % stats['accounts_usable'],
+                'today_new_books': '点击查看刷新记录',
+                'hans_downloads': '累计下载中的简体书',
+                'hant_downloads': '累计下载中的繁体书',
+            }
+            for key, text in captions.items():
+                caption = getattr(self.home_card_frames.get(key), 'caption', None)
+                if caption is not None and str(caption.cget('text')) != text:
+                    caption.configure(text=text)
             remaining = int(stats.get('remaining') or 0)
             capacity = sum(account.record.downloads_limit for account in self.ctx.accounts.enabled_accounts()
                            if account.record.downloads_limit > 0)
@@ -253,11 +375,11 @@ class HomeMixin:
             self._home_recent_ids.append(iid)
             self._home_recent_entries[iid] = entry
             tags = ("odd",) if index % 2 else ()
-            self.home_recent_table.add((entry.downloaded_at, entry.title, entry.author,
+            self.home_recent_table.add((friendly_time(entry.downloaded_at), entry.title, entry.author,
                                         text_for(entry.title, entry.author), entry.year,
                                         (entry.extension or "").upper(), human_size(entry.filesize),
                                         entry.account_name),
-                                       iid=iid, tags=tags, text="书")
+                                       iid=iid, tags=tags)
         self._schedule_douban_ratings()
 
     def _refresh_home_newbooks(self) -> None:
@@ -276,13 +398,16 @@ class HomeMixin:
                 iid = book_iid("hn", book)
                 self._home_new_books[iid] = book
                 tags = (("odd",) if index % 2 else ())
+                # “下载状态”先留空：_refresh_book_download_markers 会异步补上
+                # （避免刷新首页时在主线程逐本查 SQLite）。
                 self.home_new_table.add((book.title, book.author, text_for(book.title, book.author),
                                          normalize_year(book.year),
                                          language_label(book),
                                          book.display_extension,
                                          book.filesize_string or human_size(book.filesize),
-                                         _first_seen_text(self.ctx.newbooks.arrival(book.id))),
-                                        iid=iid, tags=tags, text="新")
+                                         _first_seen_text(self.ctx.newbooks.arrival(book.id)),
+                                         ""),
+                                        iid=iid, tags=tags)
                 cover_pairs.append((book.cover, iid))
             self.home_new_status.set("共 %s 本（%s，新出现的在前）" % (page.total_items or '未知', "缓存" if page.from_cache else "本次结果"))
             self.load_covers(cover_pairs)
@@ -414,6 +539,25 @@ class HomeMixin:
         table.tree.bind("<Double-1>", open_file)
         self.douban_loader.register(table, lambda: records)
 
+        # 右键 / Shift+F10：打开文件、打开目录、发送到 Kindle（本机装了才显示）
+        menu = tk.Menu(table.tree, tearoff=False)
+
+        def selected_paths():
+            return [records[row].file_path or "" for row in table.selected() if row in records]
+
+        def show_menu(event=None):
+            if event is not None:
+                iid = table.tree.identify_row(event.y)
+                if iid:
+                    table.tree.focus(iid)
+                    if iid not in table.tree.selection():
+                        table.tree.selection_set(iid)
+            return popup_file_menu(self, table.tree, menu, selected_paths(), open_file=open_file,
+                                   open_folder=open_folder, open_folder_label="打开目录", event=event)
+
+        table.tree.bind("<Button-3>", show_menu)
+        table.tree.bind("<Shift-F10>", lambda event: show_menu())
+
         # 记忆尺寸与位置：拖动/缩放时记录，关闭（含随主程序退出）时写回设置
         geometry_state = {'value': ''}
 
@@ -443,5 +587,6 @@ class HomeMixin:
         action_button(controls, text="打开文件", icon="book", command=open_file).pack(side="left", padx=3)
         action_button(controls, text="打开目录", icon="folder", command=open_folder).pack(side="left", padx=3)
         action_button(controls, text="关闭", command=close_dialog).pack(side="right")
-        self._today_done_dialog = {"dialog": dialog, "table": table, "records": records, "open": open_file}
+        self._today_done_dialog = {"dialog": dialog, "table": table, "records": records, "open": open_file,
+                                   "menu": menu, "show_menu": show_menu}
         return "break"

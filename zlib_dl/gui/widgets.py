@@ -22,11 +22,12 @@ from .theme import (FONT, PALETTE as P, apply_palette, install_elements, install
                     refresh_widgets, resolve_mode, on_theme_change)
 
 BUTTON_STYLES = {"primary": "Primary.TButton", "accent": "Accent.TButton", "danger": "Danger.TButton",
-                 "secondary": "TButton", "nav": "Nav.TButton", "nav_active": "NavActive.TButton"}
+                 "secondary": "TButton", "nav": "Nav.TButton", "nav_active": "NavActive.TButton",
+                 "link": "Link.TButton"}
 def button_color(role: str) -> str:
     """按钮图标颜色；每次从当前色板取，深浅主题切换后自动变化。"""
     return P[{"primary": "on_accent", "accent": "accent", "danger": "danger", "secondary": "text",
-              "nav": "sidebar_text", "nav_active": "sidebar_brand"}[role]]
+              "nav": "sidebar_text", "nav_active": "sidebar_brand", "link": "accent"}[role]]
 BUTTON_SPECS = {
     "搜索": ("search", "primary"), "查询": ("search", "primary"), "下载选中": ("download", "primary"),
     "保存设置": ("save", "primary"), "添加账户": ("plus", "primary"), "添加": ("plus", "accent"),
@@ -48,13 +49,16 @@ BUTTON_SPECS = {
     "刷新状态": ("refresh", "secondary"), "刷新全部": ("refresh", "secondary"), "刷新": ("refresh", "secondary"),
     "启用/禁用": ("power", "secondary"), "测试账户": ("check", "secondary"), "修改备注": ("edit", "secondary"),
     "检测域名": ("globe", "accent"), "恢复默认": ("refresh", "secondary"), "重置": ("refresh", "secondary"),
-    "移除": ("minus", "secondary"), "↑ 上移": ("up", "secondary"), "↓ 下移": ("down", "secondary"),
+    "移除": ("minus", "secondary"), "↑ 上移": ("none", "secondary"), "↓ 下移": ("none", "secondary"),
     "上一页": ("left", "secondary"), "下一页": ("right", "secondary"),
     "只看简体中文": ("language", "secondary"), "只看繁体中文": ("language", "secondary"),
     "全部今日新书": ("book", "secondary"), "到搜索页": ("search", "accent"),
     "关闭": ("close", "secondary"), "取消": ("close", "secondary"),
     "取消选择": ("close", "secondary"),
     "显示列": ("settings", "secondary"),
+    "置顶": ("up", "secondary"), "上移": ("up", "secondary"), "下移": ("down", "secondary"),
+    "到顶部": ("up", "secondary"), "到底部": ("down", "secondary"), "更多操作": ("settings", "secondary"),
+    "开始下载": ("download", "primary"), "去搜索": ("search", "accent"),
 }
 
 # 年份筛选：列表统一三选一，兼容“只看无年份”和“排除无年份”两种需求
@@ -69,6 +73,12 @@ def year_filter_state(label: str) -> str:
 
 def set_button_role(button, role: str) -> None:
     button.configure(style=BUTTON_STYLES[role])
+    if button._icon_name in ("", "none", None):
+        # 没有合适语义图标的按钮只显示文字：以前一律补一个“✓”，满屏对勾反而看不出重点
+        button._icon_photo = button._disabled_icon_photo = None
+        button.configure(image="")
+        button._semantic_role = role
+        return
     photo = button_icon(button, button._icon_name, button_color(role))
     button._icon_photo = photo
     if photo is not None:
@@ -79,7 +89,7 @@ def set_button_role(button, role: str) -> None:
 
 
 def action_button(parent, *, text="", role=None, icon=None, press_feedback=None, **kwargs):
-    icon_name, default_role = BUTTON_SPECS.get(text, ("sort" if not text else "check", "secondary"))
+    icon_name, default_role = BUTTON_SPECS.get(text, ("sort" if not text else "none", "secondary"))
     button = ttk.Button(parent, text=text, **kwargs)
     button._icon_name = icon or icon_name
     set_button_role(button, role or default_role)
@@ -97,6 +107,7 @@ def setup_theme(root: tk.Misc, settings=None) -> ttk.Style:
     except Exception:
         pass
     size = settings.font_size if settings is not None else 9
+    root._zlib_table_scale = max(.8, float(root.tk.call('tk', 'scaling')) / (96 / 72)) * size / 10
     compact = settings is not None and settings.density == 'compact'
     changed = apply_palette(resolve_mode(getattr(settings, 'theme', 'light')))
     try:
@@ -176,10 +187,24 @@ def _configure_styles(root, style, size, compact):
     style.configure("Card.TLabel", background=P["surface"], foreground=P["text"])
     style.configure("CardValue.TLabel", background=P["surface"], font=(FONT, size + 10, "bold"),
                     foreground=P["ink"])
-    style.configure("CardTitle.TLabel", background=P["surface"], foreground=P["muted"], font=small)
+    style.configure("CardTitle.TLabel", background=P["surface"], foreground=P["muted"], font=base)
+    style.configure("CardCaption.TLabel", background=P["surface"], foreground=P["faint"], font=small)
+    style.configure("CardIcon.TLabel", background=P["accent_soft"])
     style.configure("CardAccent.TFrame", background=P["accent"])
+    style.configure("CardHover.TFrame", background=P["accent_border"], relief="flat", borderwidth=0)
+    style.configure("Hero.TFrame", background=P["surface"])
+    style.configure("Greeting.TLabel", background=P["bg"], foreground=P["ink"], font=(FONT, size + 9, "bold"))
+    style.configure("Subtle.TLabel", background=P["bg"], foreground=P["muted"], font=small)
+    style.configure("Placeholder.TLabel", background=P["surface"], foreground=P["faint"], font=base)
+    style.configure("Link.TLabel", background=P["bg"], foreground=P["accent"], font=base)
+    style.configure("SectionTitle.TLabel", background=P["bg"], foreground=P["ink"], font=bold)
+    style.configure("Step.TLabel", background=P["ochre_soft"], foreground=P["text"], font=base)
+    style.configure("StepNum.TLabel", background=P["ochre"], foreground=P["surface"],
+                    font=(FONT, max(8, size - 1), "bold"), padding=(6, 0), anchor="center")
+    style.configure("StepDone.TLabel", background=P["ochre_soft"], foreground=P["faint"], font=base)
     style.configure("Onboard.TFrame", background=P["ochre_soft"])
     style.configure("Onboard.TLabel", background=P["ochre_soft"], foreground=P["text"], font=base)
+    style.configure("OnboardTitle.TLabel", background=P["ochre_soft"], foreground=P["ochre"], font=bold)
 
     # 分组框
     style.configure("TLabelframe", background=P["bg"], bordercolor=P["bg"], lightcolor=P["bg"],
@@ -222,6 +247,15 @@ def _configure_styles(root, style, size, compact):
               lightcolor=[("selected", P["accent"])],
               font=[("selected", bold)])
 
+    # 分段切换（队列视图等）：浅底胶囊，选中项为卡片白底 + 黛青字
+    style.configure("Segment.TFrame", background=P["subtle"])
+    style.configure("Segment.Toolbutton", background=P["subtle"], foreground=P["muted"], padding=(14, 5),
+                    relief="flat", borderwidth=0, font=base, focuscolor=P["accent"], anchor="center")
+    style.map("Segment.Toolbutton",
+              background=[("selected", P["surface"]), ("active", P["subtle_hover"])],
+              foreground=[("selected", P["accent"]), ("active", P["ink"])],
+              font=[("selected", bold)])
+
     # 表格
     style.configure("Treeview", background=P["surface"], fieldbackground=P["surface"], foreground=P["text"],
                     bordercolor=P["border"], lightcolor=P["surface"], darkcolor=P["surface"],
@@ -262,6 +296,7 @@ def _configure_styles(root, style, size, compact):
     style.configure("Empty.TLabel", background=P["surface"], foreground=P["muted"], font=(FONT, size + 1))
     style.configure("Toast.TFrame", background=P["ink"])
     style.configure("Toast.TLabel", background=P["ink"], foreground=P["bg"], font=base)
+    style.configure("ToastAction.TLabel", background=P["ink"], foreground=P["accent_border"], font=bold)
     for kind, key in (("Info", "accent"), ("Success", "success"), ("Warning", "warning"), ("Error", "danger")):
         style.configure("Toast%s.TFrame" % kind, background=P[key])
     style.configure("StatusSep.TLabel", foreground=P["border_strong"], background=P["surface"], font=small)
@@ -311,7 +346,15 @@ def _configure_styles(root, style, size, compact):
                                ("focus", P["sidebar_brand"] if nav else P["accent"]),
                                ("active", P["border_strong"] if role == "secondary" else border)])
     for name in ("Nav.TButton", "NavActive.TButton"):
-        style.configure(name, anchor="w", padding=(14, 6 if compact else 9))
+        style.configure(name, anchor="w", padding=(14, 5 if compact else 7))
+    # 文字链接式按钮：用于“更多统计”这类次要开关，不和主要操作抢视觉
+    style.configure("Link.TButton", background=P["bg"], foreground=P["accent"], bordercolor=P["bg"],
+                    lightcolor=P["bg"], darkcolor=P["bg"], relief="flat", borderwidth=0, padding=(6, 2),
+                    font=base, focuscolor=P["accent"], focusthickness=1)
+    style.map("Link.TButton", background=[("active", P["accent_soft"]), ("pressed", P["accent_soft_hover"])],
+              lightcolor=[("active", P["accent_soft"])], darkcolor=[("active", P["accent_soft"])],
+              bordercolor=[("active", P["accent_soft"])],
+              foreground=[("disabled", P["faint"]), ("active", P["accent_hover"])])
 
 
 def refresh_buttons(root) -> None:
@@ -435,18 +478,27 @@ class DataTable:
         self._default_widths = {key: width for key, _, width in self.columns}
         self.vbar = ttk.Scrollbar(self.frame, orient="vertical", command=self.tree.yview)
         self.hbar = ttk.Scrollbar(self.frame, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=self.vbar.set, xscrollcommand=self.hbar.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.configure(yscrollcommand=self.vbar.set, xscrollcommand=self._xscroll)
+        # 行高对齐：表格高度总是整数行，剩下不足一行的空隙留在表格下方（第 2 行占位），
+        # 不再出现“最后一行被水平滚动条压住半截”的情况；水平滚动条只在列确实放不下时出现。
+        self.tree.grid(row=0, column=0, sticky="new")
         self.vbar.grid(row=0, column=1, sticky="ns")
         self.hbar.grid(row=1, column=0, sticky="ew")
-        self.frame.rowconfigure(0, weight=1)
+        self.hbar.grid_remove()
+        self.frame.rowconfigure(0, weight=0)
+        self.frame.rowconfigure(2, weight=1)
         self.frame.columnconfigure(0, weight=1)
+        self._snap_job = None
+        self.frame.bind("<Configure>", self._schedule_snap, add="+")
         self.apply_theme()
         on_theme_change(self.apply_theme)
         if on_double_click is not None:
             def _double(event, callback=on_double_click):
                 # 列宽自适应优先于业务双击：否则业务的 'break' 会吃掉分隔线双击
                 if self._autofit_column(event) == 'break':
+                    return 'break'
+                checks = getattr(self, 'checks', None)
+                if checks is not None and checks.consume_double_click(event) == 'break':
                     return 'break'
                 return callback(event)
             self.tree.bind("<Double-1>", _double)
@@ -455,7 +507,8 @@ class DataTable:
         self._bind_rest()
 
     def apply_theme(self):
-        """表格行状态色；主题切换时重新设定。"""
+        """表格行状态色；主题切换时重新设定（含封面占位图）。"""
+        self._recolor_placeholders()
         # “当前点击的行”：必须最先配置——同一属性多个标签冲突时，先配置的标签优先（实测 Tk 8.6）。
         # 背景用赭石浅色；选中（勾选）时背景会被选中色覆盖，所以另加粗体，勾选的多行里也能认出点的是哪一行。
         self.tree.tag_configure(CURRENT_TAG, background=P["ochre_soft"], foreground=P["ink"], font=current_row_font(self.tree))
@@ -469,6 +522,23 @@ class DataTable:
         self.tree.tag_configure("download_missing", foreground=P["warning"])
         self.tree.tag_configure("queued", foreground=P["accent"])
         self.tree.tag_configure("record_pending", foreground=P["warning"])
+        # 正在下载的任务用黛青粗体，在一长串“等待”“完成”里一眼能找到
+        self.tree.tag_configure("downloading", foreground=P["accent"], font=current_row_font(self.tree))
+
+    def _recolor_placeholders(self):
+        try:
+            cache = getattr(self.tree.winfo_toplevel(), "_zlib_icon_cache", {}) or {}
+            olds = {str(photo) for key, photo in cache.items()
+                    if isinstance(key, tuple) and key and key[0] == "cover_placeholder"}
+            if not olds:
+                return
+            current = cover_placeholder(self.tree)
+            for iid in self.tree.get_children():
+                image = self.tree.item(iid, "image")
+                if image and str(image[0]) in olds and str(image[0]) != str(current):
+                    self.tree.item(iid, image=current)
+        except tk.TclError:
+            pass
 
     def _mark_current(self, event=None):
         """把焦点行（最后点击或用方向键移到的行）标为当前行。"""
@@ -529,18 +599,27 @@ class DataTable:
         self._apply_column_order(visible)
         saved_widths = saved.get("widths") if isinstance(saved.get("widths"), dict) else {}
         self._manual_widths = bool(saved.get('manual_widths', bool(saved_widths)))
+        self._column_scale = self._scale_factor()
+        previous_scale = saved.get('scale', self._column_scale)
+        try:
+            ratio = self._column_scale / max(.5, float(previous_scale))
+        except (TypeError, ValueError):
+            ratio = 1.0
         for key, _, _ in self.columns:
+            minimum = round((80 if key == 'title' else 40) * self._column_scale)
             try:
-                width = max(80 if key == 'title' else 40, min(4096, int(saved_widths.get(key, self._default_widths[key]))))
+                width = int(saved_widths[key] * ratio) if self._manual_widths and key in saved_widths else round(self._default_widths[key] * self._column_scale)
+                width = max(minimum, min(4096, width))
             except (TypeError, ValueError, OverflowError):
-                width = self._default_widths[key]
-            self.tree.column(key, width=width, minwidth=80 if key == "title" else 40, stretch=False)
-        self.tree.column("#0", width=self._tree_width, minwidth=self._tree_width, stretch=False)
+                width = max(minimum, round(self._default_widths[key] * self._column_scale))
+            self.tree.column(key, width=width, minwidth=minimum, stretch=False)
+        self.tree.column('#0', width=self._tree_width, minwidth=self._tree_width, stretch=False)
         self._layout_callback = on_change
         self._schedule_fit_title()
 
-    # 保存布局之后才新增的列（v1.3.1 “年份”、v1.3.6 收录页“首次发现”）：旧布局里没有记录，首次显示一次，之后尊重用户选择
-    ADDED_COLUMNS = ("year", "first_seen", "completed_at", "douban_rating")
+    # 保存布局之后才新增的列（v1.3.1 “年份”、v1.3.6 收录页“首次发现”、首页收录页“下载状态”）：
+    # 旧布局里没有记录，首次显示一次，之后尊重用户选择
+    ADDED_COLUMNS = ("year", "first_seen", "completed_at", "douban_rating", "status")
 
     def _add_new_default_columns(self, visible, known, keys):
         if isinstance(known, list):
@@ -558,8 +637,10 @@ class DataTable:
 
     def layout(self):
         return {"columns": list(self.tree.cget("displaycolumns")),
+                "rev": int(getattr(self, "layout_rev", 1)),
                 "known": [key for key, _, _ in self.columns],
                 'manual_widths': self._manual_widths,
+                'scale': getattr(self, '_column_scale', self._scale_factor()),
                 "widths": {key: int(self.tree.column(key, "width")) for key, _, _ in self.columns}}
 
     def enable_sort(self, callback: Callable[[str], None], *, sortable=None) -> None:
@@ -594,6 +675,62 @@ class DataTable:
         if self._layout_callback:
             self._layout_callback(self.layout())
 
+    def _xscroll(self, first, last):
+        """水平滚动条自动显隐：所有列都装得下时收起，省出一行给内容。"""
+        self.hbar.set(first, last)
+        try:
+            needed = float(first) > 0.0005 or float(last) < 0.9995
+        except (TypeError, ValueError):
+            needed = True
+        shown = bool(self.hbar.winfo_manager())
+        if needed != shown:
+            if needed:
+                self.hbar.grid()
+            else:
+                self.hbar.grid_remove()
+            self._schedule_snap()
+
+    def _schedule_snap(self, event=None):
+        if self._snap_job is None:
+            try:
+                self._snap_job = self.frame.after_idle(self._snap_rows)
+            except tk.TclError:
+                self._snap_job = None
+
+    def _row_height(self) -> int:
+        style = ttk.Style(self.tree)
+        name = str(self.tree.cget("style") or "Treeview")
+        for candidate in (name, "Treeview"):
+            try:
+                value = int(float(style.lookup(candidate, "rowheight") or 0))
+            except (TypeError, ValueError, tk.TclError):
+                value = 0
+            if value > 0:
+                return value
+        return 20
+
+    def _snap_rows(self):
+        """按表格区域的实际高度换算可完整显示的行数，避免末行被截断。"""
+        self._snap_job = None
+        try:
+            available = int(self.frame.winfo_height())
+            if available <= 1 or not self.frame.winfo_ismapped():
+                return
+            if self.hbar.winfo_manager():
+                available -= max(int(self.hbar.winfo_height()), int(self.hbar.winfo_reqheight()))
+            row = self._row_height()
+            current = int(self.tree.cget("height"))
+            overhead = max(0, int(self.tree.winfo_reqheight()) - current * row)
+            rows = max(1, (available - overhead) // row)
+            if rows != current:
+                at_bottom = self.tree.yview()[1] >= 0.999 and self.tree.yview()[0] > 0
+                self.tree.configure(height=rows)
+                if at_bottom:   # 原来停在底部（如队列进入时滚到最新任务）就继续贴底
+                    self.tree.update_idletasks()
+                    self.tree.yview_moveto(1.0)
+        except (tk.TclError, ValueError):
+            pass
+
     def _cancel_fit_title(self, event=None):
         if self._fit_job is not None:
             self.tree.after_cancel(self._fit_job)
@@ -601,22 +738,64 @@ class DataTable:
 
     def _schedule_fit_title(self, event=None):
         self._cancel_fit_title()
-        if not self._manual_widths and 'title' in self.tree['columns']:
+        scale_changed = abs(self._scale_factor() - getattr(self, '_column_scale', self._scale_factor())) > .01
+        if not self._manual_widths or scale_changed:
             self._fit_job = self.tree.after_idle(self._fit_title)
+
+    def _scale_factor(self):
+        return max(.5, float(getattr(self.tree._root(), '_zlib_table_scale', 1.0)))
 
     def _fit_title(self):
         self._fit_job = None
+        scale = self._scale_factor()
+        previous = getattr(self, '_column_scale', scale)
+        if abs(scale - previous) > .01:
+            for key, _, _ in self.columns:
+                minimum = round((80 if key == 'title' else 40) * scale)
+                width = round(self.tree.column(key, 'width') * scale / previous) if self._manual_widths else round(self._default_widths[key] * scale)
+                self.tree.column(key, width=max(minimum, width), minwidth=minimum)
+            self._column_scale = scale
         if self._manual_widths or not self.tree.winfo_ismapped():
             return
         visible = self.tree.cget('displaycolumns')
         if visible == ('#all',):
             visible = self.tree['columns']
-        if 'title' not in visible:
+        if not visible:
             return
-        used = sum(self.tree.column(key, 'width') for key in visible if key != 'title')
+        # 有“书名”列时由它吸收剩余宽度；没有书名的表（账户、诊断等）由最后一列补满，
+        # 不再在表格右侧留下一大块空白表头
+        stretch = 'title' if 'title' in visible else visible[-1]
+        self._ensure_heading_widths(visible)
+        used = sum(self.tree.column(key, 'width') for key in visible if key != stretch)
         if 'tree' in [str(part) for part in self.tree.cget('show')]:
             used += self.tree.column('#0', 'width')
-        self.tree.column('title', width=max(80, self.tree.winfo_width() - used - 4))
+        if stretch == 'title':
+            minimum = round(80 * scale)
+        else:
+            minimum = round(self._default_widths.get(stretch, 40) * scale)
+        self.tree.column(stretch, width=max(minimum, self.tree.winfo_width() - used - 4))
+
+    HEADING_PADDING = 22   # 表头左右内边距（Treeview.Heading padding 10）+ 2 像素余量
+
+    def _ensure_heading_widths(self, visible):
+        """未手动调过列宽时，每列至少放得下表头文字（以前“年份”“格式”“进度”在窄列里被截成半个字）。"""
+        if self._manual_widths:
+            return
+        try:
+            from tkinter.font import Font
+            font = Font(master=self.tree, font=ttk.Style(self.tree).lookup('Treeview.Heading', 'font') or 'TkDefaultFont')
+        except tk.TclError:
+            return
+        for key in visible:
+            if key == 'title':
+                continue
+            try:
+                text = str(self.tree.heading(key, 'text') or '').rstrip(' ▲▼↑↓')
+            except tk.TclError:
+                continue
+            need = font.measure(text) + self.HEADING_PADDING
+            if int(self.tree.column(key, 'width')) < need:
+                self.tree.column(key, width=need)
 
     def _resize_begin(self, event):
         if self.tree.identify_region(event.x, event.y) != 'separator':
@@ -947,10 +1126,27 @@ class DataTable:
     # —— 空状态：表格没有数据时在中间显示一句说明，可附一个按钮 ——
 
     def set_empty_state(self, message: str, *, action_text: str = "", command=None, icon: str = "") -> None:
+        key = (message, action_text if command else "", icon)
         self._empty_message = message
         self._empty_action = (action_text, command, icon) if action_text and command else None
-        self._empty_widget = None
-        self.tree.bind("<Map>", lambda event: self._update_empty(), add="+")
+        old = getattr(self, "_empty_widget", None)
+        if old is not None and getattr(self, "_empty_key", None) == key:
+            # 文字没变（每次刷新列表都会调用）：沿用同一个提示面板，只换按钮回调
+            button = getattr(old, "action_button", None)
+            if button is not None and command is not None:
+                button.configure(command=command)
+        else:
+            if old is not None:
+                # 以前只把引用置空，旧提示面板仍留在表格上：有数据时也压着一块“还没有任务”
+                try:
+                    old.destroy()
+                except tk.TclError:
+                    pass
+            self._empty_widget = None
+        self._empty_key = key
+        if not getattr(self, "_empty_bound", False):   # 只绑一次：每次换提示都追加绑定会越积越多
+            self._empty_bound = True
+            self.tree.bind("<Map>", lambda event: self._update_empty(), add="+")
         self._update_empty()
 
     def _build_empty(self):
@@ -959,7 +1155,8 @@ class DataTable:
                   wraplength=420).pack()
         if self._empty_action:
             text, command, icon = self._empty_action
-            action_button(panel, text=text, icon=icon or None, role="accent", command=command).pack(pady=(12, 0))
+            panel.action_button = action_button(panel, text=text, icon=icon or None, role="accent", command=command)
+            panel.action_button.pack(pady=(12, 0))
         return panel
 
     def _update_empty(self) -> None:
@@ -990,7 +1187,7 @@ class DataTable:
 
     def title_text(self, text):
         # 有“下载状态”列时书名保持干净，状态只在状态列与行颜色中表示；
-        # 没有状态列的表格（如首页最近收录）保留 ✓ / ! / → 前缀，状态仍有文字提示。
+        # 没有状态列的表格（如“今日完成”“已下载的文件”弹窗）保留 ✓ / ! / → 前缀，状态仍有文字提示。
         if text[:2] in STATUS_PREFIXES and self._shows_status():
             text = text[2:]
         if not getattr(self.tree.winfo_toplevel(), '_zlib_two_line_rows', False) or '\n' in text:
@@ -1014,7 +1211,13 @@ class DataTable:
                 values[index] = self.title_text(str(values[index]))
         return values
 
+    # 旧代码在封面列写“书”“新”占位字；现在换成统一的书脊小图，封面下载后再替换
+    PLACEHOLDER_TEXTS = ("书", "新")
+
     def add(self, values: Sequence, *, iid: Optional[str] = None, image=None, tags=(), text: str = "") -> str:
+        if text in self.PLACEHOLDER_TEXTS and image is None:
+            image = cover_placeholder(self.tree)
+            text = "" if image is not None else text
         kwargs = {"iid": iid, "values": self._format_values(values), "tags": tags, "text": text}
         if image is not None:
             kwargs["image"] = image
@@ -1058,7 +1261,8 @@ class Toast:
         self.frame = None
         self.job = None
 
-    def show(self, message: str, kind: str = "info", duration: int = 0) -> None:
+    def show(self, message: str, kind: str = "info", duration: int = 0, action=None) -> None:
+        """action=(文字, 回调)：在提示右侧放一个可点的链接（如“查看队列”），点后关闭提示。"""
         from ..logs import log
         log.info("提示：%s", message.replace("\n", " "))
         self.hide()
@@ -1068,11 +1272,23 @@ class Toast:
         label = ttk.Label(frame, text=message, style="Toast.TLabel", wraplength=520, justify="left",
                           padding=(12, 9, 16, 9))
         label.pack(side="left")
+        self.action_label = None
+        if action:
+            text, callback = action
+            link = self.action_label = ttk.Label(frame, text=text + " →", style="ToastAction.TLabel",
+                                                 cursor="hand2", padding=(0, 9, 16, 9))
+            link.pack(side="left")
+
+            def run(event=None, callback=callback):
+                self.hide()
+                callback()
+                return "break"
+            link.bind("<Button-1>", run)
         for widget in (frame, label):
             widget.bind("<Button-1>", lambda event: self.hide())
         frame.place(relx=0.5, rely=1.0, y=-56, anchor="s")
         frame.lift()
-        duration = duration or min(7000, 2600 + 45 * len(message))
+        duration = duration or min(7000, 2600 + 45 * len(message) + (1800 if action else 0))
         self.job = self.root.after(duration, self.hide)
 
     def hide(self) -> None:
@@ -1099,29 +1315,93 @@ class Toast:
         return ""
 
 
-def card(parent: tk.Misc, title: str, *, bar: bool = False) -> Tuple[ttk.Frame, ttk.Label]:
-    """首页统计卡片：返回 (frame, value_label)。左侧一道黛青色条作强调。
+def card(parent: tk.Misc, title: str, *, bar: bool = False, icon: str = "") -> Tuple[ttk.Frame, ttk.Label]:
+    """首页统计卡片：返回 (frame, value_label)。
 
-    内边距保持紧凑：1024×640 下两行卡片加其它区块要能留出表格空间。
-    bar=True 时在卡片底边铺一条进度条画布（frame.bar_canvas）：用 place 放置，
-    不占布局高度，由调用方按数据重画。
+    版式：左上角浅黛青图标块 + 小标题，下面一行大号数字，再下面一行说明（frame.caption，
+    由调用方填写，如“今日已用 6”）。bar=True 时在说明上方铺一条额度进度条画布（frame.bar_canvas）。
+    内边距保持紧凑：1024×640 下卡片加其它区块要能留出表格空间。
     """
     frame = ttk.Frame(parent, style="CardBorder.TFrame", padding=1)
-    inner = ttk.Frame(frame, style="Card.TFrame")
+    inner = ttk.Frame(frame, style="Card.TFrame", padding=(14, 10, 14, 10))
     inner.pack(fill="both", expand=True)
-    ttk.Frame(inner, style="CardAccent.TFrame", width=3).pack(side="left", fill="y", padx=(0, 12))
-    body = ttk.Frame(inner, style="Card.TFrame", padding=(0, 7, 12, 7))
-    body.pack(side="left", fill="both", expand=True)
-    ttk.Label(body, text=title, style="CardTitle.TLabel").pack(anchor="w")
-    value = ttk.Label(body, text="-", style="CardValue.TLabel")
-    value.pack(anchor="w", pady=(1, 0))
+    top = ttk.Frame(inner, style="Card.TFrame")
+    top.pack(fill="x")
+    if icon:
+        photo = button_icon(inner, icon, P["accent"])
+        chip = ttk.Label(top, image=photo, style="CardIcon.TLabel", padding=5)
+        chip._zlib_icon = (icon, photo)
+        chip.pack(side="left", padx=(0, 8))
+        frame.icon_label = chip
+    ttk.Label(top, text=title, style="CardTitle.TLabel").pack(side="left")
+    value = ttk.Label(inner, text="-", style="CardValue.TLabel")
+    value.pack(anchor="w", pady=(4, 0))
     if bar:
         unit = float(parent.winfo_toplevel().tk.call("tk", "scaling")) / (96 / 72)
-        canvas = tk.Canvas(body, height=max(4, round(5 * unit)), highlightthickness=0, bd=0, bg=P["surface"])
+        canvas = tk.Canvas(inner, height=max(4, round(5 * unit)), highlightthickness=0, bd=0, bg=P["surface"])
         canvas._zlib_keep_colors = True  # 背景由额度条自己按主题重画
-        canvas.place(relx=0.0, rely=1.0, relwidth=1.0, anchor="sw")
+        canvas.pack(fill="x", pady=(4, 0))
         frame.bar_canvas = canvas
+    caption = ttk.Label(inner, text="", style="CardCaption.TLabel")
+    caption.pack(anchor="w", pady=(3 if bar else 1, 0))
+    frame.caption = caption
     return frame, value
+
+
+def recolor_card_icons(root) -> None:
+    """主题切换后重画卡片图标（图标按颜色缓存）。"""
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        try:
+            stack.extend(widget.winfo_children())
+        except tk.TclError:
+            continue
+        info = getattr(widget, "_zlib_icon", None)
+        if info:
+            photo = button_icon(widget, info[0], P["accent"])
+            widget._zlib_icon = (info[0], photo)
+            try:
+                widget.configure(image=photo)
+            except tk.TclError:
+                pass
+
+
+def friendly_time(stamp: str, *, now: Optional[datetime] = None) -> str:
+    """列表里的时间更易读：今天 / 昨天 只显示时分，本年显示月-日 时:分，其它保留日期。"""
+    try:
+        moment = datetime.strptime(str(stamp)[:19], "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return str(stamp or "")
+    now = now or datetime.now()
+    days = (now.date() - moment.date()).days
+    if days == 0:
+        return "今天 " + moment.strftime("%H:%M")
+    if days == 1:
+        return "昨天 " + moment.strftime("%H:%M")
+    if moment.year == now.year:
+        return moment.strftime("%m-%d %H:%M")
+    return moment.strftime("%Y-%m-%d")
+
+
+def placeholder(entry, variable, text: str):
+    """给输入框加灰色占位提示：有内容或获得焦点时隐藏；点提示文字也会聚焦输入框。"""
+    hint = ttk.Label(entry, text=text, style="Placeholder.TLabel", cursor="xterm")
+
+    def update(*_):
+        try:
+            if variable.get() or entry.focus_get() is entry:
+                hint.place_forget()
+            else:
+                hint.place(x=10, rely=0.5, anchor="w")
+        except (tk.TclError, KeyError):
+            pass
+    hint.bind("<Button-1>", lambda event: (entry.focus_set(), update()))
+    entry.bind("<FocusIn>", update, add="+")
+    entry.bind("<FocusOut>", update, add="+")
+    variable.trace_add("write", update)
+    entry.after_idle(update)
+    return hint
 
 
 def ask_string(parent: tk.Misc, title: str, prompt: str, *, initial: str = "",
@@ -1259,6 +1539,47 @@ def task_progress_ratio(task: DownloadTask) -> float:
     return task.progress
 
 
+def cover_placeholder(master):
+    """没有封面时的占位缩略图：浅色书本外框 + 书脊，随主题换色；没有 Pillow 时返回 None。"""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    root = master.winfo_toplevel()
+    unit = float(root.tk.call("tk", "scaling")) / (96 / 72)
+    width, height = max(16, round(18 * unit)), max(20, round(24 * unit))
+    key = ("cover_placeholder", P["cover_bg"], P["border_strong"], width, height)
+    cache = getattr(root, "_zlib_icon_cache", None)
+    if cache is None:
+        cache = root._zlib_icon_cache = {}
+    if key in cache:
+        return cache[key]
+
+    def rgba(value):
+        value = value.lstrip("#")
+        return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+    factor = 4
+    canvas = Image.new("RGBA", (width * factor, height * factor), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    line = max(1, round(1.2 * unit)) * factor
+    draw.rounded_rectangle((0, 0, width * factor - 1, height * factor - 1), radius=2 * factor,
+                           fill=rgba(P["cover_bg"]), outline=rgba(P["border_strong"]), width=line)
+    spine = round(width * factor * 0.28)
+    draw.line([(spine, line), (spine, height * factor - line)], fill=rgba(P["border_strong"]), width=line)
+    for ratio in (0.38, 0.52):
+        y = round(height * factor * ratio)
+        draw.line([(spine + 2 * factor, y), (width * factor - 3 * factor, y)], fill=rgba(P["border_strong"]), width=line)
+    import base64
+    import io
+    resampling = getattr(Image, "Resampling", Image)
+    image = canvas.resize((width, height), resampling.LANCZOS)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    photo = tk.PhotoImage(master=root, data=base64.b64encode(buffer.getvalue()).decode("ascii"), format="png")
+    cache[key] = photo
+    return photo
+
+
 def progress_image(master, ratio: float, color: str):
     """圆角进度条图片；没有 Pillow 时返回 None（只显示文字进度）。"""
     try:
@@ -1267,7 +1588,7 @@ def progress_image(master, ratio: float, color: str):
         return None
     root = master.winfo_toplevel()
     unit = float(root.tk.call("tk", "scaling")) / (96 / 72)
-    width, height = max(52, round(64 * unit)), max(6, round(7 * unit))
+    width, height = max(40, round(50 * unit)), max(6, round(7 * unit))
     step = max(0, min(50, int(round(ratio * 50))))
     key = ("progress", step, color, P["subtle"], width, height)
     cache = getattr(root, "_zlib_icon_cache", None)
@@ -1277,7 +1598,7 @@ def progress_image(master, ratio: float, color: str):
         return cache[key]
     factor = 4
     pad = round(6 * unit)  # 左右留白，避免贴着列边
-    canvas = Image.new("RGBA", ((width + pad * 3) * factor, height * factor), (0, 0, 0, 0))
+    canvas = Image.new("RGBA", ((width + pad * 2) * factor, height * factor), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     radius = height * factor // 2
 
@@ -1294,7 +1615,7 @@ def progress_image(master, ratio: float, color: str):
     import base64
     import io
     resampling = getattr(Image, "Resampling", Image)
-    image = canvas.resize((width + pad * 3, height), resampling.LANCZOS)
+    image = canvas.resize((width + pad * 2, height), resampling.LANCZOS)
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     photo = tk.PhotoImage(master=root, data=base64.b64encode(buffer.getvalue()).decode("ascii"), format="png")
@@ -1310,7 +1631,20 @@ def progress_column_width(master) -> int:
         indent = int(float(ttk.Style(root).lookup("Treeview", "indent") or 20))
     except (TypeError, ValueError):
         indent = 20
-    return indent + max(52, round(64 * unit)) + round(6 * unit) * 3 + 2
+    try:
+        from tkinter.font import Font
+        text = Font(master=root, font=ttk.Style(root).lookup("Treeview", "font") or "TkDefaultFont").measure("100%")
+    except tk.TclError:
+        text = round(34 * unit)
+    # 进度条后面紧跟百分比文字：原来单独的“进度”列可以默认收起，给书名腾出宽度
+    return indent + max(40, round(50 * unit)) + round(6 * unit) * 2 + text + 6
+
+
+def task_progress_text(task: DownloadTask) -> str:
+    """行首进度条旁的百分比：已完成的整条已经说明问题，不再重复“100%”。"""
+    if task.status == TaskStatus.COMPLETED.value or not task.total:
+        return ""
+    return "%.0f%%" % (task.progress * 100)
 
 
 def apply_task_row(table: "DataTable", iid: str, task: DownloadTask, *, add: bool = False) -> None:
@@ -1324,7 +1658,7 @@ def apply_task_row(table: "DataTable", iid: str, task: DownloadTask, *, add: boo
     if 'tree' in [str(part) for part in table.tree.cget('show')]:
         photo = progress_image(table.tree, task_progress_ratio(task), _progress_color(task))
         if photo is not None:
-            table.tree.item(iid, image=photo)
+            table.tree.item(iid, image=photo, text=task_progress_text(task))
 
 
 def task_tags(task: DownloadTask) -> Tuple[str]:
@@ -1339,6 +1673,7 @@ def task_tags(task: DownloadTask) -> Tuple[str]:
         TaskStatus.CANCELLED: ("cancelled",),
         TaskStatus.SKIPPED: ("cancelled",),
         TaskStatus.RECORD_PENDING: ("record_pending",),
+        TaskStatus.DOWNLOADING: ("downloading",),
     }.get(status, ())
 
 

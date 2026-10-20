@@ -10,8 +10,8 @@ from __future__ import annotations
 import os
 
 APP_NAME = "ZLibraryDownloader"
-APP_VERSION = "1.18.1"
-BUILD_DATE = "2026-10-15"
+APP_VERSION = "1.24.0"
+BUILD_DATE = "2026-10-20"
 
 # 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。
 DEFAULT_USER_AGENT = (
@@ -66,6 +66,8 @@ DOWNLOAD_READ_TIMEOUT = 60.0      # 下载单次读取超时（长下载按块�
 MAX_REDIRECTS = 10                # 参考 client.go maxRedirects
 DOWNLOAD_RETRIES = 3              # 参考 download.go DefaultDownloadRetries
 API_RETRIES = 2                   # API 请求额外重试次数（仅网络错误/可重试状态码）
+API_RETRY_JITTER = 0.35           # API 重试等待的随机抖动上限（秒），避免多任务同时重试
+MAX_RETRY_AFTER = 120.0           # 遵守服务端 Retry-After 的上限；超过时按上限等待后重试
 # 服务器临时故障：网关错误，以及 Cloudflare 520–527/530（源站无响应、连接超时等，过一会儿通常恢复）。
 # 429/408 为限流和请求超时。这些错误换个时间再试即可，不切换账户、不判失败。
 CLOUDFLARE_STATUS = frozenset({520, 521, 522, 523, 524, 525, 526, 527, 530})

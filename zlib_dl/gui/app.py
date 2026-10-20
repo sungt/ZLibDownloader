@@ -27,6 +27,7 @@ from .book_actions import BookActionsMixin
 from .history_view import HistoryMixin
 from .home_view import HomeMixin
 from .logs_view import LogsMixin
+from .network_view import NetworkMixin
 from .newbooks_view import NewBooksMixin
 from .notices_view import NoticesMixin
 from .queue_view import QueueMixin
@@ -52,7 +53,7 @@ from .tray import TrayIcon, newbook_notice, play_notice_sound
 
 
 class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
-                   EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, LogsMixin, AboutMixin):
+                   EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, NetworkMixin, LogsMixin, AboutMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         self.root = root
         self.ctx = context
@@ -146,6 +147,19 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self._restore_window_state(minimum_width, minimum_height)
 
     # —— 窗口位置记忆 ——
+
+    def refresh_window_minimum(self):
+        """字号变大时同步最小尺寸，避免仍停留在旧字号的小窗口中。"""
+        factor = self._ui_scale * self.ctx.settings.font_size / 10
+        available_w, available_h = self.root.winfo_screenwidth()-64, self.root.winfo_screenheight()-72
+        width, height = min(round(1024*factor), available_w), min(round(640*factor), available_h)
+        current_w, current_h = self.root.winfo_width(), self.root.winfo_height()
+        self.root.minsize(width, height)
+        if current_w < width or current_h < height:
+            width, height = min(max(width, current_w), available_w), min(max(height, current_h), available_h)
+            x = min(max(0, self.root.winfo_x()), max(0, self.root.winfo_screenwidth()-width-32))
+            y = min(max(0, self.root.winfo_y()), max(0, self.root.winfo_screenheight()-height-72))
+            self.root.geometry("%dx%d%+d%+d" % (width, height, x, y))
 
     def _restore_window_state(self, minimum_width: int, minimum_height: int) -> None:
         """恢复上次的窗口尺寸与位置；屏幕变小或换了显示器时退回默认居中尺寸。"""
@@ -348,9 +362,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self.status_vars = self.statusbar.vars
         self.page_container.pack(fill="both", expand=True, padx=22, pady=(18, 12))
 
-    def toast(self, message: str, kind: str = "info") -> None:
-        """不打断操作的浮动提示；需要阅读细节或做决定时仍使用对话框。"""
-        self._toast.show(message, kind)
+    def toast(self, message: str, kind: str = "info", action=None) -> None:
+        """不打断操作的浮动提示；需要阅读细节或做决定时仍使用对话框。action=(文字, 回调) 加一个链接。"""
+        self._toast.show(message, kind, action=action)
 
     def _schedule_douban_ratings(self) -> None:
         """列表刷新后统一补豆瓣评分（合并触发、读缓存优先；设置里可关闭联网获取）。"""
@@ -367,15 +381,17 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
     def backfill_years_from(self, books) -> None:
         """搜索、最近收录结果里带年份的书，顺手为已下载记录补上缺失的年份。"""
         from ..models import normalize_year
+        books = list(books)
         items = [(book.id, book.hash, book.year) for book in books if normalize_year(book.year)]
-        if items and not self._closing:
-            self.run_async(lambda: self.ctx.db.backfill_years(items), on_done=self._after_year_backfill,
-                           name="补全出版年份", silent_error=True)
+        publishers = [(book.id, book.hash, book.publisher) for book in books if book.publisher]
+        if (items or publishers) and not self._closing:
+            self.run_async(lambda: self.ctx.db.backfill_years(items) + self.ctx.db.backfill_publishers(publishers),
+                           on_done=self._after_year_backfill, name="补全本地元数据", silent_error=True)
 
     def _after_year_backfill(self, changed) -> None:
         if not changed or self._closing:
             return
-        log.info("已为 %d 条书库/历史记录补上出版年份", changed)
+        log.info("已为 %d 条书库/历史记录补上年份或出版社", changed)
         page = getattr(self, "current_page", "")
         if page == "history":
             self.refresh_history()
@@ -688,7 +704,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
 
     def run_async(self, fn: Callable[[], Any], *, on_done: Optional[Callable[[Any], None]] = None,
                   on_error: Optional[Callable[[BaseException], None]] = None, name: str = "操作",
-                  silent_error: bool = False) -> None:
+                  silent_error: bool = False) -> threading.Thread:
         def runner() -> None:
             try:
                 result = fn()
@@ -701,7 +717,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             if not self._closing and on_done is not None:
                 self.queue.put(("job_done", {"name": name, "result": result, "callback": on_done}))
 
-        threading.Thread(target=runner, daemon=True, name="zlib-gui-%s" % name).start()
+        thread = threading.Thread(target=runner, daemon=True, name="zlib-gui-%s" % name)
+        thread.start()
+        return thread
 
     def post_to_ui(self, handler: str, data: Any = None) -> None:
         """供后台线程回主线程执行 self.<handler>(data)。"""
@@ -859,32 +877,39 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         profiles = {
             "search": (self.search_table, ["checked", "title", "author", "douban_rating", "year", "extension", "size", "status"]),
             "newbooks": (self.newbooks_table, ["title", "author", "douban_rating", "year", "language", "extension", "size", "first_seen", "status"]),
-            "queue": (self.queue_table, ["status", "title", "douban_rating", "year", "extension", "size", "progress", "speed", "completed_at", "error"]),
+            # 队列默认列精简：进度条与百分比在最左列，速度在底部“当前下载”条里；豆瓣评分对排队中的书意义不大
+            "queue": (self.queue_table, ["status", "title", "year", "extension", "size", "completed_at", "error"]),
             "history": (self.history_table, ["time", "title", "author", "douban_rating", "year", "extension", "size", "account"]),
             "home_recent": (self.home_recent_table, ["time", "title", "douban_rating", "year", "extension", "account"]),
-            "home_new": (self.home_new_table, ["title", "author", "douban_rating", "year", "language", "extension"]),
+            "home_new": (self.home_new_table, ["title", "author", "douban_rating", "year", "language", "extension", "status"]),
             'library': (self.library_table, ['checked', 'status', 'title', 'douban_rating', 'year', 'extension', 'read', 'tags']),
         }
         # 队列列较多：格式列不需要搜索页“EPUB +2”的宽度，其它列也略收，最小窗口下给书名留足空间
-        column_widths = {"queue": {"checked": 44, "status": 54, "year": 40, "extension": 42, "size": 58,
-                                   "progress": 44, "speed": 46, "completed_at": 80, "error": 64,
+        column_widths = {"queue": {"checked": 44, "status": 72, "year": 52, "extension": 56, "size": 76,
+                                   "progress": 56, "speed": 84, "completed_at": 92, "error": 96,
                                    "douban_rating": 72},
                          # 收录页多了“首次发现”列：语言、状态列略收，最小窗口下书名仍有空间
-                         "newbooks": {"checked": 44, "first_seen": 76, "language": 70, "status": 76,
-                                      "extension": 50, "author": 96, "size": 66, "year": 44,
+                         "newbooks": {"checked": 44, "first_seen": 76, "language": 62, "status": 76,
+                                      "extension": 50, "author": 92, "size": 62, "year": 44,
                                       "douban_rating": 66},
                          "history": {"checked": 46, "time": 116, "author": 100, "year": 44,
                                      "extension": 50, "size": 64, "account": 84, "douban_rating": 72},
                          "library": {"checked": 44, "status": 80, "year": 46, "extension": 66,
                                      "read": 56, "tags": 96, "douban_rating": 72},
                          "home_recent": {"author": 108},
-                         "home_new": {"author": 108},
+                         "home_new": {"author": 108, "status": 76},
                          # 账户表列多、内容短：默认可见列合计要能装进最小窗口的 786px
                          "accounts": {"no": 48, "name": 160, "status": 116, "today": 84,
                                       "remaining": 84, "domain": 132, "last_used": 118,
                                       "email": 190, "last_error": 240}}
+        # 布局修订号：默认列或列宽有较大调整时加一，旧版保存的布局（列被截断、出现横向滚动条）作废一次
+        layout_revisions = {"queue": 2}
         for key, (table, columns) in profiles.items():
-            table.configure_layout(columns, saved=self.ctx.settings.table_layouts.get(key),
+            saved = self.ctx.settings.table_layouts.get(key)
+            table.layout_rev = layout_revisions.get(key, 1)
+            if isinstance(saved, dict) and int(saved.get("rev", 1) or 1) < table.layout_rev:
+                saved = None
+            table.configure_layout(columns, saved=saved,
                                    column_widths=column_widths.get(key),
                                    on_change=lambda layout, name=key: self._save_table_layout(name, layout))
 
@@ -1054,6 +1079,9 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
 
     def add_books_to_queue(self, books: List[Book], *, source: str = "search",
                            parent: Optional[tk.Misc] = None, planned=False, download_mode="") -> int:
+        if any(str(book.id).startswith('local:') for book in books):
+            self.toast('所选包含本地导入书目，请使用打开文件；网站版本可另按书名搜索', 'warning')
+            return 0
         from .batch_actions import enqueue_batch
         return enqueue_batch(self, books, source=source, parent=parent, planned=planned, download_mode=download_mode)
 
@@ -1115,6 +1143,21 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         path = str(path or "").strip().strip('"')
         return os.path.abspath(os.path.expanduser(os.path.expandvars(path))) if path else ""
 
+    def open_with_dialog(self, path: str) -> None:
+        """弹出“打开方式”对话框选择程序打开文件；本机没有该功能时退回默认程序。"""
+        path = self._normalize_path(path)
+        if not path:
+            messagebox.showwarning("打开方式", "没有文件路径", parent=self.root)
+            return
+        if not os.path.isfile(path):
+            messagebox.showwarning("文件不存在", "文件已被移动或删除：\n%s" % path, parent=self.root)
+            return
+        try:
+            from ..osutil import open_with_choice
+            open_with_choice(path)
+        except OSError as exc:
+            messagebox.showerror("打开方式", str(exc), parent=self.root)
+
     def open_directory(self, path: str) -> None:
         try:
             path = (self._normalize_path(path) or self._normalize_path(self.ctx.settings.download_dir)
@@ -1148,6 +1191,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
 
     def book_url(self, book: Book) -> str:
         """书目详情页链接（右键“复制书目链接”与“打开书目链接”共用）。"""
+        if str(book.id).startswith('local:'):
+            return ''
         url = book.href
         if not url and book.id:
             url = "%s/book/%s" % (self.ctx.current_domain().rstrip("/"), book.id)
@@ -1223,8 +1268,23 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         # 关闭按钮：收进系统托盘继续后台运行；托盘不可用或明确退出时才真正退出
         if not getattr(self, '_force_exit', False) and self._hide_to_tray('关闭窗口'):
             return
+        catalog_dialogs = list(getattr(self, '_catalog_dialogs', ()))
+        for dialog in catalog_dialogs:
+            dialog.close()
+        deadline = time.monotonic() + 2
+        for dialog in catalog_dialogs:
+            thread = getattr(dialog, 'thread', None)
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                thread.join(max(0, deadline-time.monotonic()))
+        if any(isinstance(getattr(d, 'thread', None), threading.Thread) and d.thread.is_alive() for d in catalog_dialogs):
+            self._force_exit = True
+            self._after_catalog_close = self.root.after(100, self._on_close)
+            return
+        getattr(self, '_catalog_dialogs', set()).clear()
         self._save_window_state()
         self._closing = True
+        for cancellation in getattr(self, '_catalog_cancel_events', ()):
+            cancellation.set()
         try:
             self.tray.stop()
         except Exception:  # noqa: BLE001

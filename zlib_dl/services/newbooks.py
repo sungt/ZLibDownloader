@@ -79,6 +79,7 @@ class NewBookService:
         # 浏览筛选必须省略 message，发送空字符串会被接口拒绝。
         result = client.search("", page=page, limit=limit,
                                year_from=start, year_to=end, languages=languages, order="date")
+        result.received_count = len(result.books)
         self._search.classify_books(result.books)
         self._search._apply_filter(result, wanted)
         when = time.time()

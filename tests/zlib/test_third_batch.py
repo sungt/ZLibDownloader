@@ -431,7 +431,7 @@ class ThirdGuiTest(unittest.TestCase):
 
     def test_focus_checkbox_range_and_context_keep_independent(self):
         self.prepare_mocks()
-        self.ctx.settings.selection_click_mode = 'checkbox'
+        self.ctx.settings.selection_click_mode = 'locate'   # 旧习惯：点击行只定位，空格/Shift 勾选
         books = [Book(id=str(i), hash='a', title='书' + str(i)) for i in range(4)]
         self.app._show_search_results(SearchPage(books=books))
         self.app.show_page('search')

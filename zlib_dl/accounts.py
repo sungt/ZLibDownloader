@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import threading
 import time
 from datetime import date
@@ -23,8 +24,15 @@ from .client import ZLibraryClient
 from .domains import DomainManager, normalize_domain, parse_allowed_domain
 from .errors import (
     AuthError,
+    DomainError,
     NotLoggedInError,
     ZlibError,
+)
+from .health import (
+    AUTHENTICATION,
+    DOWNLOAD_TRANSFER,
+    PROFILE,
+    SEARCH,
 )
 from .synchronization import account_operation
 from .logs import log
@@ -144,7 +152,10 @@ class AccountManager:
         self.paths = (paths or AppPaths()).ensure()
         self.settings = settings or Settings()
         self.domain_manager = domain_manager if domain_manager is not None else DomainManager(
-            proxy=self.settings.proxy, session_factory=None)
+            proxy=self.settings.proxy,
+            health_path=os.path.join(self.paths.config_dir, "domain_health.json"),
+            auto_failover=bool(getattr(self.settings, "auto_failover", True)),
+            preferred_domains=getattr(self.settings, "preferred_domains", ()) or ())
         self.session_store = SessionStore(self.paths.root)
         self._accounts: Dict[str, Account] = {}
         self._client_factory = client_factory
@@ -239,27 +250,148 @@ class AccountManager:
 
     # —— 域名 ——
 
-    def resolve_domain(self, account: Account, *, force: bool = False) -> str:
-        """按设置与账户状态选择域名；绝不修改其它账户的域名。"""
+    def domain_source(self, account: Optional[Account] = None) -> str:
+        """当前域名配置来源（诊断中心显示用）。"""
+        if (self.settings.domain or "").strip():
+            return "设置（全局域名）"
+        if config.env_domain():
+            return "环境变量 ZLIB_DOMAIN"
+        if account is not None and account.record.domain:
+            return "账户会话（登录/上次切换时保存）"
+        return "自动选择（候选域名探测）"
+
+    def _domain_allows(self, domain: str, cap: str = SEARCH) -> bool:
+        """域名在该能力上是否允许访问（熔断器）；旧版 stub 对象默认允许。"""
+        checker = getattr(self.domain_manager, "should_use", None)
+        if checker is None:
+            return True
+        try:
+            return bool(checker(domain, cap))
+        except TypeError:
+            return bool(checker(domain))
+
+    def _record_domain_outcome(self, domain: str, capability: str, ok: bool, **kwargs) -> None:
+        """把真实请求结果回写到域名健康状态（用于熔断与诊断）。失败不影响主流程。"""
+        recorder = getattr(self.domain_manager, "record_outcome", None)
+        if recorder is None or not domain:
+            return
+        try:
+            recorder(domain, capability, ok, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - 诊断记录不能影响业务
+            log.debug("记录域名健康状态失败：%s", exc)
+
+    def _domain_ready_for_credentials(self, domain: str) -> bool:
+        """发送账户凭据前确认域名可信：动态域名必须先通过匿名搜索验证。"""
+        if self.domain_manager is None:
+            return True
+        health_fn = getattr(self.domain_manager, "health", None)
+        probe_fn = getattr(self.domain_manager, "probe_health", None)
+        if health_fn is None or probe_fn is None:
+            return True
+        record = health_fn(domain)
+        if record.trusted:
+            return True
+        log.info("域名 %s 尚未验证可信，先用匿名搜索接口验证再发送账户凭据", domain)
+        probe = probe_fn(domain, force=True, include_search=True)
+        return bool(getattr(probe, "usable_for_search", False)) and bool(health_fn(domain).trusted)
+
+    def _switch_domain_verified(self, account: Account, *, reason: str = "",
+                                exclude: Iterable[str] = ()) -> str:
+        """自动故障切换：只用匿名搜索验证候选，验证通过后才原子更新账户配置。
+
+        - 未通过验证的候选绝不写入账户与 session；
+        - 需要用户授权的切换（关闭了自动切换）不在这里发生；
+        - 失败返回空串，调用方保留原配置与任务状态。
+        """
+        if self.domain_manager is None or not bool(getattr(self.settings, "auto_failover", True)):
+            return ""
+        manager = self.domain_manager
+        old = normalize_domain(account.record.domain or account.session.domain)
+        blocked = {normalize_domain(item) for item in exclude if item} | {old}
+        candidates = []
+        if hasattr(manager, "trusted_candidates"):
+            candidates = [d for d in manager.trusted_candidates() if normalize_domain(d) not in blocked]
+        elif hasattr(manager, "best"):
+            best = manager.best(force=True)
+            if best is not None and normalize_domain(best.domain) not in blocked:
+                candidates = [best.domain]
+        for candidate in candidates:
+            if not self._domain_allows(candidate, SEARCH):
+                continue
+            probe = manager.probe_health(candidate, force=True, include_search=True) \
+                if hasattr(manager, "probe_health") else None
+            if probe is not None:
+                verified = bool(getattr(probe, "usable_for_search", False))
+            else:
+                check = manager.domain_health(candidate, force=True)
+                verified = bool(getattr(check, "usable", False))
+            if not verified:
+                log.info("候选域名 %s 未通过搜索验证，不采用", candidate)
+                continue
+            with account.lock:
+                account.close_client()
+                account.record.domain = normalize_domain(candidate)
+                if account.session is not None:
+                    account.session.domain = account.record.domain
+                self._save_session(account)
+            self.save()
+            recorder = getattr(manager, "record_switch", None)
+            if recorder is not None:
+                try:
+                    recorder(old, candidate, reason=reason, verified=True, account_id=account.record.id)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("记录域名切换失败：%s", exc)
+            log.info("账户 %s 域名已切换：%s → %s（已验证）",
+                     account.record.id, old or "-", account.record.domain)
+            return account.record.domain
+        return ""
+
+    def switch_domain(self, account: Account, *, reason: str = "",
+                      exclude: Iterable[str] = ()) -> str:
+        """公开入口：真实请求判定域名故障后执行“匿名验证 → 原子切换”。
+
+        返回新域名；没有通过验证的候选时返回空串（保留原配置与任务状态）。
+        """
+        return self._switch_domain_verified(account, reason=reason, exclude=exclude)
+
+    def resolve_domain(self, account: Account, *, force: bool = False, capability: str = SEARCH) -> str:
+        """按设置与账户状态选择域名；绝不修改其它账户的域名。
+
+        优先级：设置里的全局域名 → 账户已保存域名 → 已验证的最佳候选。
+        熔断中的域名（或已明确不可用的域名）在开启自动切换时会被跳过，
+        但这里只“选择”，真正写回账户的切换在 _switch_domain_verified 完成验证后发生。
+        """
         configured = (self.settings.domain or "").strip()
         if configured:
             try:
-                return parse_allowed_domain(configured)
-            except Exception as exc:
+                configured = parse_allowed_domain(configured)
+            except DomainError as exc:
                 log.warning("设置里的域名无效（%s），改为自动选择", exc)
+                configured = ""
         current = normalize_domain(account.record.domain or account.session.domain)
-        if current:
-            if not force:
-                return current
-            if self.domain_manager is not None:
-                check = self.domain_manager.domain_health(current, force=True)
-                if check.usable:
-                    return current
-                log.warning("账户 %s 的域名 %s 不可用（%s），尝试切换", account.record.id, current, check.status.value)
-        if self.domain_manager is not None:
+        auto = bool(getattr(self.settings, "auto_failover", True))
+        for candidate in (configured, current):
+            if not candidate:
+                continue
+            if self.domain_manager is None:
+                return candidate
+            if self._domain_allows(candidate, capability):
+                return candidate
+            if not auto:
+                return candidate
+            log.warning("账户 %s 的域名 %s 正处于熔断/不可用状态，尝试其它已验证域名",
+                        account.record.id, candidate)
+        if self.domain_manager is not None and auto:
+            best_verified = getattr(self.domain_manager, "best_verified", None)
+            if best_verified is not None:
+                best = best_verified(capability=capability)
+                if best is not None:
+                    return normalize_domain(best.domain)
             best = self.domain_manager.best(force=force)
             if best is not None:
-                return best.domain
+                record = getattr(self.domain_manager, "health", lambda d: None)(best.domain)
+                if record is None or getattr(record, "trusted", True):
+                    return best.domain
         if current:
             return current
         return config.env_domain() or config.DEFAULT_DOMAIN
@@ -365,10 +497,20 @@ class AccountManager:
         if not email:
             raise AuthError("缺少邮箱")
         target_domain = normalize_domain(domain) or self.resolve_domain(account, force=False)
+        if not self._domain_ready_for_credentials(target_domain):
+            raise AuthError("域名 %s 尚未通过匿名搜索验证，未发送账户凭据；请先在网络诊断中检测该域名"
+                            % target_domain)
         with account.lock:
             account.close_client()
             client = account.ensure_client(target_domain, self._factory)
-            client.login(email, password)  # 失败抛 AuthError；密码不落盘
+            try:
+                client.login(email, password)  # 失败抛 AuthError；密码不落盘
+            except ZlibError as exc:
+                # 只有域名/网络类失败才算域名健康问题；密码错误是账户自己的问题。
+                if error_kinds.is_domain_error(exc) or error_kinds.is_network_error(exc):
+                    self._record_domain_outcome(target_domain, AUTHENTICATION, False, error=str(exc), exc=exc)
+                raise
+            self._record_domain_outcome(target_domain, AUTHENTICATION, True)
             account.record.email = email
             account.record.user_id = client.user_id
             account.record.domain = normalize_domain(client.domain)
@@ -446,14 +588,23 @@ class AccountManager:
 
     def apply_settings(self, settings: Settings) -> None:
         """设置变更：代理变化时销毁已有客户端，下次使用时按新设置重建。"""
-        network_changed = any(getattr(self.settings, key) != getattr(settings, key)
-                              for key in ('proxy', 'domain', 'network_timeout'))
+        proxy = (getattr(settings, "proxy", "") or "").strip()
+        network_changed = proxy != (self.settings.proxy or "").strip() or any(
+            getattr(self.settings, key) != getattr(settings, key)
+            for key in ('domain', 'network_timeout', 'auto_failover', 'preferred_domains'))
         self.settings = settings
         if network_changed:
             for account in self.accounts():
                 account.close_client()
             if self.domain_manager is not None:
                 self.domain_manager.proxy = settings.proxy
+                self.domain_manager.auto_failover = bool(getattr(settings, "auto_failover", True))
+                add_preferred = getattr(self.domain_manager, "add_preferred_domains", None)
+                if add_preferred is not None:
+                    try:
+                        add_preferred(getattr(settings, "preferred_domains", ()) or ())
+                    except Exception as exc:  # noqa: BLE001 - 自定义域名无效不应阻断设置保存
+                        log.warning("应用自定义候选域名失败：%s", exc)
 
     @account_operation
     def refresh_status(self, account_id: str, *, force: bool = True) -> DownloadLimit:
@@ -469,18 +620,23 @@ class AccountManager:
             self.save()
             raise NotLoggedInError("账户 %s 没有可用会话，请重新登录" % account.display_name)
         try:
+            started = time.monotonic()
             limit = client.profile(force=True)
         except ZlibError as exc:
-            # 域名问题：只重试一次“换域名 + 刷新”，不影响其它账户
+            if error_kinds.is_domain_error(exc) or error_kinds.is_network_error(exc):
+                self._record_domain_outcome(domain, PROFILE, False, error=str(exc), exc=exc)
+            # 域名/TLS 问题：先做“匿名验证 + 原子切换”，成功后才重试；否则保留原配置
             if error_kinds.is_domain_error(exc):
-                account.close_client()
-                new_domain = self.resolve_domain(account, force=True)
-                if normalize_domain(new_domain) != normalize_domain(domain):
-                    account.record.domain = new_domain
+                new_domain = self._switch_domain_verified(account, reason=str(exc)[:120], exclude=[domain])
+                if new_domain:
                     try:
                         client = self.client_for(account, domain=new_domain)
+                        started = time.monotonic()
                         limit = client.profile(force=True)
                     except ZlibError as retry_exc:
+                        if error_kinds.is_domain_error(retry_exc) or error_kinds.is_network_error(retry_exc):
+                            self._record_domain_outcome(new_domain, PROFILE, False,
+                                                        error=str(retry_exc), exc=retry_exc)
                         self._apply_error_status(account, retry_exc)
                         self.save()
                         raise
@@ -492,6 +648,9 @@ class AccountManager:
                 self._apply_error_status(account, exc)
                 self.save()
                 raise
+        else:
+            self._record_domain_outcome(domain, PROFILE, True,
+                                        latency_ms=int((time.monotonic() - started) * 1000))
         account.record.downloads_today = limit.daily_amount
         account.record.downloads_limit = limit.daily_allowed
         account.record.downloads_remaining = limit.daily_remaining
@@ -625,6 +784,13 @@ class AccountManager:
 
     def mark_download_success(self, account: Account, *, extension: str = "") -> None:
         account.record.last_success_at = _now()
+        domain = ""
+        if account.client is not None:
+            domain = normalize_domain(account.client.domain)
+        elif account.record.domain or account.session.domain:
+            domain = normalize_domain(account.record.domain or account.session.domain)
+        if domain:
+            self._record_domain_outcome(domain, DOWNLOAD_TRANSFER, True)
         account.record.downloads_today = max(0, account.record.downloads_today) + 1
         if account.record.downloads_remaining > 0:
             account.record.downloads_remaining -= 1
@@ -638,6 +804,17 @@ class AccountManager:
             account.record.email = account.record.email or account.client.email
         self._save_session(account)
         self.save()
+
+    def _active_domain(self, account: Account) -> str:
+        if account.client is not None and account.client.domain:
+            return normalize_domain(account.client.domain)
+        return normalize_domain(account.record.domain or account.session.domain)
+
+    def mark_download_failure(self, account: Account, exc: Optional[BaseException] = None) -> None:
+        """下载/传输阶段失败：回写 DOWNLOAD_TRANSFER 能力健康（代理故障不误伤域名）。"""
+        domain = self._active_domain(account)
+        if domain:
+            self._record_domain_outcome(domain, DOWNLOAD_TRANSFER, False, error=str(exc or ""), exc=exc)
 
     def quota_summary(self) -> Tuple[int, int, int]:
         """返回 (启用账户数, 可用账户数, 今日剩余总额)，-1 表示未知。"""

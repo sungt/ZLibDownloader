@@ -1,4 +1,5 @@
 """结构化图书详情；版本下载显式采用当前选择，不隐藏回退行为。"""
+import os
 import tkinter as tk
 from tkinter import ttk
 from html.parser import HTMLParser
@@ -27,11 +28,14 @@ def show_detail(host, book):
     dialog = tk.Toplevel(host.root)
     dialog.title('图书详情 - ' + (book.title or book.id))
     dialog.transient(host.root)
-    dialog.geometry('900x650')
-    dialog.minsize(760, 480)
-    # 布局：按钮行先固定在底部，简介区占剩余空间——高 DPI 或小窗口下按钮不再被挤出窗口
-    controls = ttk.Frame(dialog, padding=(16, 8, 16, 16))
-    controls.pack(side='bottom', fill='x')
+    from .flow_toolbar import FlowToolbar
+    from .download_controls import DownloadControls, should_open_queue
+    scale = getattr(host, '_ui_scale', 1)
+    available_w, available_h = host.root.winfo_screenwidth()-80, host.root.winfo_screenheight()-100
+    dialog.geometry('%dx%d' % (min(round(900*scale), available_w), min(round(650*scale), available_h)))
+    dialog.minsize(min(round(760*scale), available_w), min(round(480*scale), available_h))
+    controls = FlowToolbar(dialog)
+    controls.pack(side='bottom', fill='x', padx=16, pady=(8, 12))
     format_row = ttk.Frame(dialog, padding=(16, 8))
     format_row.pack(side='bottom', fill='x')
     header = ttk.Frame(dialog, padding=16)
@@ -84,9 +88,19 @@ def show_detail(host, book):
     def show_local_menu(event):
         selected_book = current()
         path = host._book_saved_path(None, '', selected_book)
+        local_exists = bool(path) and os.path.isfile(path)
         local_menu.delete(0, 'end')
+        local_menu.add_command(label='打开', command=lambda: host.open_path(path),
+                               state='normal' if local_exists else 'disabled')
+        local_menu.add_command(label='打开方式…', command=lambda: host.open_with_dialog(path),
+                               state='normal' if local_exists else 'disabled')
         local_menu.add_command(label='打开所在目录并选中文件',
             command=lambda: host.reveal_file(path), state='normal' if path else 'disabled')
+        kindle = host.kindle_menu_entry([path] if path else [])
+        if kindle:
+            kindle_label, kindle_state, kindle_paths = kindle
+            local_menu.add_command(label=kindle_label, state=kindle_state,
+                                   command=lambda: host.send_downloaded_to_kindle(kindle_paths))
         local_menu.add_command(label='打开书目链接', command=lambda: host.open_book_page(selected_book))
         local_menu.add_command(label='打开豆瓣链接', command=lambda: host.open_douban_page(selected_book))
         local_menu.add_command(label='按书名搜索', command=lambda: host.search_by_book_title(selected_book),
@@ -171,11 +185,11 @@ def show_detail(host, book):
                 status.set('版本请求失败：%s；仍可操作当前基本书目' % exc)
         host.run_async(work, on_done=done, on_error=failed, name='图书版本', silent_error=True)
     action_button(format_row, text='查找其它版本', icon='refresh', command=load_formats).pack(side='left', padx=4)
-    def enqueue(planned):
+    def enqueue(planned, *, jump=None):
         added = host.add_books_to_queue([current()], source='search', download_mode='selected', planned=planned)
         if added:
             dialog.destroy()
-            if not planned:
+            if not planned and should_open_queue(host, jump):
                 host.show_page('queue')
 
     def copy_title():
@@ -183,13 +197,15 @@ def show_detail(host, book):
         if hasattr(host, 'toast'):
             host.toast('已复制书名', 'success')
 
-    for text, callback, role, icon in [('下载此版本', lambda: enqueue(False), 'primary', 'download'),
-        ('加入待开始队列', lambda: enqueue(True), 'accent', 'queue'),
+    download_controls = controls.add(DownloadControls(controls, host, lambda planned, jump: enqueue(planned, jump=jump), count=False))
+    for text, callback, role, icon in [
         ('打开网页', lambda: host.open_book_page(current()), 'secondary', 'external'),
-        ('关注作者', lambda: host.save_search_preset(author=current().author), 'secondary', 'user'),
-        ('复制书名', copy_title, 'secondary', 'copy')]:
-        action_button(controls, text=text, command=callback, role=role, icon=icon).pack(side='left', padx=3)
-    action_button(controls, text='关闭', command=dialog.destroy).pack(side='right')
+        ('保存作者搜索', lambda: host.save_search_preset(author=current().author), 'secondary', 'user'),
+        ('复制书名', copy_title, 'secondary', 'copy'),
+        ('关闭', dialog.destroy, 'secondary', 'close')]:
+        controls.add(action_button(controls, text=text, command=callback, role=role, icon=icon))
+    dialog.bind('<Escape>', lambda event: dialog.destroy())
+    dialog._download_controls = download_controls
     def work():
         try:
             full = host.ctx.search.client_for().book(book.id, book.hash)

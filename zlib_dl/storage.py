@@ -18,7 +18,7 @@ import os
 import shutil
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -29,6 +29,10 @@ from .secrets import protect, unprotect
 
 PROXY_SECRET_FIELD = "proxy_protected"   # settings.json 里保存 DPAPI 密文的字段
 PROXY_SECRET_SENTINEL = "***"           # 磁盘/界面里代替密码的占位符
+
+# 配置文件结构版本：用于“先备份后迁移”。旧版 settings.json 没有该字段（视为版本 0），
+# 首次以新版保存前会把原文件备份为 settings.json.pre-v0，便于回滚。
+SETTINGS_SCHEMA_VERSION = 1
 
 
 @dataclass
@@ -201,6 +205,11 @@ class ConfigManager:
     代理认证信息不落盘：磁盘上 proxy 是 http://user:***@host:port，
     真密码单独用当前 Windows 用户的 DPAPI 加密保存在 proxy_protected 字段；
     load() 时还原成完整地址注入内存中的 Settings.proxy（网络层无需感知）。
+
+    结构版本与恢复：
+    - 文件带 schema_version；旧版（无该字段）首次保存前备份为 *.pre-v0；
+    - 每次保存前保留上一份为 *.bak；主文件损坏时自动回退到 .bak 并记录日志；
+    - 迁移只新增字段、不清空账户/会话/下载记录。
     """
 
     def __init__(self, paths: Optional[AppPaths] = None) -> None:
@@ -209,14 +218,64 @@ class ConfigManager:
         self._protected_proxy_blob = ""   # 磁盘上现有的密文
         self._secret_proxy_url = ""        # 解密得到的完整代理地址
         self._loaded_proxy = ""            # 磁盘上的脱敏地址（用于判断主机是否被改过）
+        self._extra_fields: Dict[str, Any] = {}   # 本版不认识的字段：保存时原样写回
+        self.recovered_from_backup = False
+
+    def _read_document(self) -> Dict[str, Any]:
+        """读 settings.json；损坏时尝试 *.bak 回退（迁移/崩溃后仍能恢复原配置）。"""
+        path = self.paths.settings_path
+        if not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+            if isinstance(raw, dict):
+                return raw
+            raise ValueError("设置文件不是 JSON 对象")
+        except (OSError, ValueError) as exc:
+            log.warning("设置文件损坏：%s（%s）", path, exc)
+            try:
+                shutil.copy2(path, "%s.corrupt-%d" % (path, int(time.time())))
+            except OSError:
+                pass
+            backup = path + ".bak"
+            if os.path.isfile(backup):
+                try:
+                    with open(backup, "r", encoding="utf-8") as handle:
+                        recovered = json.load(handle)
+                    if isinstance(recovered, dict):
+                        self.recovered_from_backup = True
+                        log.warning("已从上次保存的备份恢复设置：%s", backup)
+                        return recovered
+                except (OSError, ValueError) as backup_error:
+                    log.warning("设置备份也无法读取：%s", backup_error)
+            return {}
+
+    def _backup_before_migration(self, document: Dict[str, Any]) -> None:
+        """旧结构首次迁移前保留原文件；同版本重复启动不会重复备份。"""
+        version = document.get("schema_version")
+        if version == SETTINGS_SCHEMA_VERSION:
+            return
+        target = "%s.pre-v%s" % (self.paths.settings_path, version if version is not None else 0)
+        if os.path.exists(self.paths.settings_path) and not os.path.exists(target):
+            try:
+                shutil.copy2(self.paths.settings_path, target)
+                log.info("升级配置前已备份原设置：%s", os.path.basename(target))
+            except OSError as exc:
+                log.warning("备份旧设置失败（%s）；保存仍会继续，原文件保留在数据目录", exc)
 
     def load(self, *, force: bool = False) -> Settings:
         if self._settings is not None and not force:
             return self._settings
-        raw = read_json(self.paths.settings_path, {})
+        raw = self._read_document()
         if not isinstance(raw, dict):
             raw = {}
+        self._backup_before_migration(raw)
+        raw = dict(raw)
+        raw.pop("schema_version", None)
         protected = str(raw.pop(PROXY_SECRET_FIELD, "") or "")
+        known = {item.name for item in dataclass_fields(Settings)}
+        self._extra_fields = {key: value for key, value in raw.items() if key not in known}
         settings = Settings.from_dict(raw)
         self._loaded_proxy = settings.proxy
         self._protected_proxy_blob = protected
@@ -242,6 +301,10 @@ class ConfigManager:
     def save(self, settings: Settings) -> None:
         self._settings = settings
         data = settings.to_dict()
+        # 保留本版不认识的字段（降级/回滚时不会悄悄丢掉新版本配置）。
+        for key, value in self._extra_fields.items():
+            data.setdefault(key, value)
+        data["schema_version"] = SETTINGS_SCHEMA_VERSION
         full = self._resolve_proxy_for_save(str(data.get("proxy") or ""))
         if proxy_parts(full) and proxy_parts(full)[1] is not None:
             try:
@@ -268,7 +331,18 @@ class ConfigManager:
                 self._secret_proxy_url = ""
                 self._protected_proxy_blob = ""
         self._loaded_proxy = str(data.get("proxy") or "")
+        self._keep_previous_backup()
         atomic_write_json(self.paths.settings_path, data)
+
+    def _keep_previous_backup(self) -> None:
+        """保存前保留上一份设置，用于主文件损坏/写入中断时回退。失败不影响本次保存。"""
+        path = self.paths.settings_path
+        if not os.path.isfile(path):
+            return
+        try:
+            shutil.copy2(path, path + ".bak")
+        except OSError as exc:
+            log.debug("保留设置备份失败：%s", exc)
 
     def _resolve_proxy_for_save(self, proxy: str) -> str:
         """把界面回传的占位符（user:***@host）换成已保存的真实凭据；没有已存凭据时去掉占位符。"""

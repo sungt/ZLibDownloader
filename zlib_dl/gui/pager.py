@@ -19,32 +19,36 @@ class PagerBar:
         self.on_page = on_page
         self.on_jump = on_jump
         self.on_size = on_size
+        from .flow_toolbar import FlowToolbar
         self.frame = ttk.Frame(parent)
-        self.prev = action_button(self.frame, text="上一页", command=lambda: self._step(-1), state="disabled")
-        self.prev.pack(side="left")
-        self.next = action_button(self.frame, text="下一页", command=lambda: self._step(1), state="disabled")
-        self.next.pack(side="left", padx=3)
-        self.page_var = tk.StringVar(master=self.frame, value="1")
-        entry = ttk.Entry(self.frame, textvariable=self.page_var, width=4)
-        entry.pack(side="left", padx=(6, 2))
-        entry.bind("<Return>", lambda event: self.jump())
-        self.jump_button = action_button(self.frame, text="跳页", icon="right", command=self.jump)
-        self.jump_button.pack(side="left")
+        controls = self.controls = FlowToolbar(self.frame)
+        controls.pack(fill='x')
+        self.prev = controls.add(action_button(controls, text='上一页', command=lambda: self._step(-1), state='disabled'))
+        self.next = controls.add(action_button(controls, text='下一页', command=lambda: self._step(1), state='disabled'))
+        jump_group = controls.group()
+        self.page_var = tk.StringVar(master=self.frame, value='1')
+        self.page_entry = ttk.Entry(jump_group, textvariable=self.page_var, width=4)
+        self.page_entry.pack(side='left', padx=(0, 2))
+        self.page_entry.bind('<Return>', lambda event: self.jump())
+        self.jump_button = action_button(jump_group, text='跳页', icon='right', command=self.jump)
+        self.jump_button.pack(side='left')
         for text, command, icon in extra:
-            action_button(self.frame, text=text, icon=icon, command=command).pack(side="left", padx=3)
+            controls.add(action_button(controls, text=text, icon=icon, command=command))
         self.size_var = tk.StringVar(master=self.frame, value=str(size))
         self.size_box = None
         if on_size is not None:
-            ttk.Label(self.frame, text="每页", style="Muted.TLabel").pack(side="left", padx=(12, 2))
-            self.size_box = ttk.Combobox(self.frame, textvariable=self.size_var, state="readonly", width=5,
+            size_group = controls.group()
+            ttk.Label(size_group, text='每页', style='Muted.TLabel').pack(side='left', padx=(4, 2))
+            self.size_box = ttk.Combobox(size_group, textvariable=self.size_var, state='readonly', width=5,
                                          values=[str(value) for value in sizes])
-            self.size_box.pack(side="left")
-            self.size_box.bind("<<ComboboxSelected>>", self._size_selected)
+            self.size_box.pack(side='left')
+            self.size_box.bind('<<ComboboxSelected>>', self._size_selected)
         self.status_label = None
         if status_var is not None:
-            self.status_label = ttk.Label(self.frame, textvariable=status_var, style="Muted.TLabel",
-                                          wraplength=status_wraplength)
-            self.status_label.pack(side="left", padx=10)
+            self.status_label = ttk.Label(self.frame, textvariable=status_var, style='Muted.TLabel',
+                                          wraplength=status_wraplength, justify='left')
+            self.status_label.pack(fill='x', pady=(3, 0))
+            self.frame.bind('<Configure>', lambda event: self.status_label.configure(wraplength=max(120, event.width)), add='+')
 
     # —— 读取与状态 ——
 

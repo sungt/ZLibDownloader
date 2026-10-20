@@ -65,6 +65,8 @@ class NotificationCenter:
         notice = Notice(kind=kind if kind in KINDS else "info", title=str(title or "").strip() or "（无标题）",
                         detail=str(detail or ""), task_id=str(task_id or ""), page=str(page or ""), read=read)
         with self._lock:
+            if len(self._items) == self.capacity and not self._items[-1].read:
+                self._unread -= 1
             self._items.appendleft(notice)
             if not notice.read:
                 self._unread += 1

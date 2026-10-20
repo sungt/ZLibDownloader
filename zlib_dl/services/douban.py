@@ -4,7 +4,8 @@
 - 只读取豆瓣公开搜索页 `search.douban.com/book/subject_search`，页面里带
   `window.__DATA__` JSON（title / abstract / rating / url / id）；
 - 匹配以书名为主、作者和年份为辅，宁缺毋滥：匹配不上返回 missing，不猜；
-- 本模块自身不缓存、不节流，由调用方（GUI 的 DoubanRatingLoader）决定查询节奏。
+- 评分缓存由 GUI 管理；HTTP 至少间隔 1.6 秒，GUI 串行查询仍间隔 4 秒。
+- 可注入 Chrome 恢复器，通行 Cookie 仅在内存短期保存，恢复后只重试一次。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import difflib
 import json
 import re
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -248,58 +250,195 @@ def query_text(title: Any, author: Any = "", isbn: Any = "") -> str:
 
 
 class DoubanService:
-    """豆瓣搜索页访问；会话可注入（测试用假会话，不联网）。"""
+    """串行 HTTP 通道；恢复器由应用上下文注入，测试可替换会话及浏览器。"""
 
     def __init__(self, *, timeout_provider=None, proxy_provider=None, session=None,
-                 user_agent: str = config.DEFAULT_USER_AGENT) -> None:
+                 user_agent: str = config.DEFAULT_USER_AGENT, recovery=None,
+                 recovery_enabled=None, request_interval=1.6) -> None:
         self._session = session
         self._lock = threading.RLock()
+        self._request_lock = threading.RLock()
+        self._shutdown = threading.Event()
         self.user_agent = user_agent
         self.timeout_provider = timeout_provider or (lambda: 12.0)
         self.proxy_provider = proxy_provider or (lambda: "")
+        self.recovery = recovery
+        self.recovery_enabled = recovery_enabled or (lambda: True)
+        self.request_interval = max(0, float(request_interval))
+        self._last_request = -100.0
+
+    def cancel_pending(self):
+        self._shutdown.set()
+        if self.recovery is not None:
+            self.recovery.close()
 
     def close(self) -> None:
+        self.cancel_pending()
         with self._lock:
             session, self._session = self._session, None
         if session is not None:
             try:
                 session.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
-    def _http(self):
+    def _effective_proxy(self, url):
         import requests
+        configured = str(self.proxy_provider() or '')
+        if configured:
+            return configured
+        inherited = requests.utils.get_environ_proxies(url)
+        return str(inherited.get('https') or inherited.get('all') or '')
 
+    def _http(self, proxy=None):
+        import requests
         with self._lock:
+            if self._shutdown.is_set():
+                raise DoubanError('豆瓣查询已取消')
             if self._session is None:
                 self._session = requests.Session()
             session = self._session
         session.headers.update({"User-Agent": self.user_agent, "Accept-Language": "zh-CN,zh;q=0.9",
-                                "Referer": "https://search.douban.com/book/subject_search"})
-        proxy = str(self.proxy_provider() or "")
+                                "Referer": SEARCH_URL})
+        # 显式解析代理，浏览器和 HTTP 使用同一出口；不让环境代理覆盖配置。
+        session.trust_env = False
         session.proxies.clear()
+        proxy = self._effective_proxy(SEARCH_URL) if proxy is None else proxy
         if proxy:
             session.proxies.update({"http": proxy, "https": proxy})
         return session
 
-    def fetch_search(self, query: str) -> str:
-        import requests
+    @staticmethod
+    def _close_response(response):
+        close = getattr(response, 'close', None)
+        if close:
+            close()
 
-        query = str(query or "").strip()
+    def _get_response(self, url, *, referer, proxy, params=None, image=False):
+        import requests
+        from urllib.parse import urljoin, urlsplit
+        from .douban_browser import BrowserPassError, checked_url
+        current = checked_url(url, images=image)
+        checked_url(referer)
+        session = self._http(proxy)
+        for redirect in range(6):
+            wait = self.request_interval-(time.monotonic()-self._last_request)
+            if self._shutdown.wait(max(0, wait)):
+                raise DoubanError('豆瓣查询已取消')
+            self._last_request = time.monotonic()
+            cookie = self.recovery.header(current, proxy) if self.recovery is not None and self.recovery_enabled() else ''
+            headers = {'User-Agent':self.user_agent, 'Referer':referer, 'Cookie':cookie}
+            try:
+                response = session.get(current, params=params, headers=headers,
+                    timeout=float(self.timeout_provider() or 12.0), stream=image, allow_redirects=False)
+            except requests.RequestException:
+                raise DoubanError('豆瓣请求失败，请检查网络与代理后重试') from None
+            status = int(getattr(response, 'status_code', 200))
+            location = str((getattr(response, 'headers', {}) or {}).get('Location') or '')
+            if status not in (301, 302, 303, 307, 308) or not location:
+                return response, False, cookie
+            destination = urljoin(current, location)
+            if urlsplit(destination).hostname == 'sec.douban.com':
+                try:
+                    checked_url(destination)
+                except BrowserPassError:
+                    self._close_response(response)
+                    raise
+                return response, True, cookie
+            self._close_response(response)
+            current = checked_url(destination, images=image)
+            params = None
+        raise DoubanError('豆瓣资源重定向过多')
+
+    @staticmethod
+    def _block_kind(response, security_redirect=False, *, image=False):
+        from urllib.parse import urlsplit
+        if security_redirect or urlsplit(str(getattr(response, 'url', '') or '')).hostname == 'sec.douban.com':
+            return 'pow'
+        status = int(getattr(response, 'status_code', 200))
+        headers = getattr(response, 'headers', {}) or {}
+        content_type = str(headers.get('Content-Type') or '').lower()
+        if image and status < 300 and content_type.startswith('image/'):
+            return ''
+        # 不读取图片正文来猜验证；HTML 风控响应才检查页面标记。
+        if image and 'image/' not in content_type and hasattr(response,'iter_content'):
+            chunks, size = [], 0
+            for chunk in response.iter_content(8192):
+                if chunk:
+                    chunks.append(chunk);size += len(chunk)
+                if size >= 65536:
+                    break
+            text = b''.join(chunks)[:65536].decode('utf-8',errors='replace')
+        else:
+            text = str(getattr(response, 'text', '') or '') if not image else ''
+        lowered = text.lower()
+        if not image and status < 400 and _DATA_MARKER in text:
+            return ''  # 正常短数据块也能表示空结果，交给解析器判断 error_info。
+        if 'sec.douban.com' in lowered or '点我继续浏览' in text:
+            return 'pow'
+        if status == 429 or 'captcha' in lowered or 'verify' in lowered or '验证码' in text:
+            return 'blocked'
+        if (not image and (status < 400 or status in (403,418)) and len(text) < 8000 and
+                (not text.strip() or text.lstrip().lower().startswith(('<html', '<!doctype')))):
+            return 'short'
+        if status in (403,418):
+            return 'blocked'
+        return ''
+
+    def _fetch(self, url, *, referer, params=None, image=False):
+        from urllib.parse import urlencode
+        from .douban_browser import BrowserPassError, checked_url
+        target = checked_url(url, images=image)
+        if params:
+            target += ('&' if '?' in target else '?')+urlencode(params)
+        with self._request_lock:
+            if self._shutdown.is_set():
+                raise DoubanError('豆瓣查询已取消')
+            proxy = self._effective_proxy(target)
+            response = None
+            try:
+                response, redirected, cookie = self._get_response(url, referer=referer, proxy=proxy, params=params, image=image)
+                kind = self._block_kind(response, redirected, image=image)
+                if kind in ('pow', 'short') and self.recovery is not None and self.recovery_enabled():
+                    self._close_response(response);response = None
+                    try:
+                        self.recovery.recover(target, referer=referer, user_agent=self.user_agent,
+                                              proxy=proxy, rejected_cookie=cookie)
+                    except BrowserPassError as exc:
+                        raise DoubanBlocked('豆瓣验证恢复未完成：'+str(exc)) from None
+                    response, redirected, _ = self._get_response(url, referer=referer, proxy=proxy, params=params, image=image)
+                    kind = self._block_kind(response, redirected, image=image)
+                status = int(getattr(response, 'status_code', 200))
+                if kind in ('pow', 'blocked'):
+                    raise DoubanBlocked('豆瓣仍要求验证或暂时拒绝访问，已停止重试并退避')
+                if status >= 400:
+                    raise DoubanError('豆瓣资源返回 HTTP %d' % status)
+                if kind == 'short':
+                    raise DoubanError('豆瓣页面不完整或格式已变化')
+                return response
+            except BrowserPassError as exc:
+                if response is not None:
+                    self._close_response(response)
+                raise DoubanError(str(exc)) from None
+            except Exception:
+                if response is not None:
+                    self._close_response(response)
+                raise
+
+    def fetch_search(self, query: str) -> str:
+        query = str(query or '').strip()
         if not query:
-            raise DoubanError("没有可用于搜索的关键词")
-        session = self._http()
+            raise DoubanError('没有可用于搜索的关键词')
+        response = self._fetch(SEARCH_URL, referer=SEARCH_URL, params={'search_text':query})
         try:
-            timeout = float(self.timeout_provider() or 12.0)
-            response = session.get(SEARCH_URL, params={"search_text": query}, timeout=timeout)
-        except requests.RequestException as exc:
-            raise DoubanError("豆瓣请求失败：%s" % exc) from exc
-        status = int(getattr(response, "status_code", 200))
-        if status in (403, 418, 429):
-            raise DoubanBlocked("豆瓣暂时拒绝访问（HTTP %d）" % status)
-        if status >= 400:
-            raise DoubanError("豆瓣搜索页返回 HTTP %d" % status)
-        return str(getattr(response, "text", "") or "")
+            return str(getattr(response, 'text', '') or '')
+        finally:
+            self._close_response(response)
+
+    def fetch_image(self, url, *, referer='https://book.douban.com/'):
+        from .douban_browser import checked_url
+        checked_url(url, images=True)
+        return self._fetch(url, referer=referer, image=True)
 
     def lookup(self, title: Any, author: Any = "", isbn: Any = "", year: Any = "") -> DoubanRating:
         """查询一本书的豆瓣评分；匹配不上返回 status=missing。"""

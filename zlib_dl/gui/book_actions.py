@@ -2,6 +2,7 @@
 """书目右键菜单及封面预览，所有 Tk 操作在主线程执行。"""
 from __future__ import annotations
 
+import os
 import tkinter as tk
 from tkinter import ttk
 from urllib.parse import urlencode
@@ -125,7 +126,8 @@ class BookActionsMixin:
     @staticmethod
     def _book_from_record(record):
         return Book(id=record.book_id, hash=record.book_hash, title=record.title, author=record.author,
-                    extension=record.extension, language=record.language, year=getattr(record, 'year', '') or '')
+                    extension=record.extension, language=record.language, year=getattr(record, 'year', '') or '',
+                    publisher=getattr(record, 'publisher', '') or '')
 
     def _install_book_actions(self):
         self._cover_previews = []
@@ -150,6 +152,32 @@ class BookActionsMixin:
     def bind_book_table_actions(self, table, books, source='search'):
         table.tree.bind('<Button-3>', lambda event: self._book_context_menu(event, table, books, source))
         table.tree.bind('<Shift-F10>', lambda event: self._keyboard_book_menu(table, books, source))
+        table.double_click_action = lambda: self.ctx.settings.double_click_action
+        table.tree.bind('<Return>', lambda event: self._open_book_row(table, books, source, event))
+
+    def _open_book_row(self, table, books, source, event=None):
+        if event is not None and getattr(event, 'state', 0) & 4:
+            return None  # Ctrl+Enter 继续交给全局下载快捷键。
+        iid = table.tree.focus() or next(iter(table.selected()), '')
+        book = books().get(iid)
+        if book is None:
+            self.toast('请先定位或勾选一本书', 'warning')
+            return 'break'
+        if table is self.queue_table:
+            task = self.ctx.downloads.queue.get(iid.removeprefix('task-'))
+            if task is not None and task.status == TaskStatus.FAILED.value and task.error:
+                self.show_task_error_details([task.id])
+                return 'break'
+        if source == 'history' or table is self.queue_table:
+            path = self._book_saved_path(table, iid, book)
+            if path:
+                if path.lower().endswith('.epub'):
+                    self.preview_epub(path, book.title)
+                else:
+                    self.open_path(path)
+                return 'break'
+        self.show_book_detail_dialog(book)
+        return 'break'
 
     def _book_saved_path(self, table, iid, book):
         if table is getattr(self, 'queue_table', None):
@@ -186,6 +214,48 @@ class BookActionsMixin:
             self.toast('这本书没有可用的本地下载记录。', 'warning')
             return
         self.reveal_file(path)
+
+    def find_send_to_kindle(self) -> str:
+        """本机 Send to Kindle 应用路径；未安装返回空串（按进程缓存）。"""
+        from ..kindle import find_send_to_kindle
+        return find_send_to_kindle()
+
+    def kindle_menu_entry(self, paths):
+        """“发送到 Kindle”菜单项：返回（文案, 状态, 待发送路径）；未安装返回 None。
+
+        状态只由本地文件决定：格式受支持才可点；本机没装应用时整项不出现。
+        """
+        from ..kindle import supported_file
+        if not self.find_send_to_kindle():
+            return None
+        local = [path for path in paths if path and os.path.isfile(path)]
+        sendable = [path for path in local if supported_file(path)]
+        if sendable:
+            return '发送到 Kindle', 'normal', local
+        if local:
+            return '发送到 Kindle（格式不支持）', 'disabled', local
+        return '发送到 Kindle', 'disabled', local
+
+    def send_downloaded_to_kindle(self, paths) -> bool:
+        """把本地已下载文件交给 Send to Kindle；没有可发送文件或未安装时用提示说明。"""
+        from ..kindle import send_to_kindle
+        ok, message = send_to_kindle(paths)
+        self.toast(message, 'success' if ok else 'warning')
+        if ok:
+            log.info('发送到 Kindle：%s', message)
+        return ok
+
+    def _saved_paths_for_rows(self, table, rows, books):
+        """所选行已存在的本地文件路径（用于“发送到 Kindle”等文件操作）。"""
+        paths = []
+        for row in rows:
+            book = books.get(row)
+            if book is None:
+                continue
+            path = self._book_saved_path(table, row, book)
+            if path and os.path.isfile(path):
+                paths.append(path)
+        return paths
 
     def _keyboard_book_menu(self, table, getter, source):
         from types import SimpleNamespace
@@ -245,11 +315,15 @@ class BookActionsMixin:
                     lambda: self.jump_queue_tasks(jumpable), state='normal' if jumpable else 'disabled')
             command('从队列移出', 'minus', lambda: self.remove_selected_tasks(ids))
         else:
-            command("加入下载队列", "queue", lambda: self.add_books_to_queue(chosen, source=source))
-            command('加入待开始队列', 'queue', lambda: self.add_books_to_queue(chosen, source=source, planned=True))
+            downloadable = all(not str(book.id).startswith("local:") for book in chosen)
+            command("开始下载（留在此页）", "download", lambda: self.add_books_to_queue(chosen, source=source),
+                    state="normal" if downloadable else "disabled")
+            command('加入待开始队列', 'queue', lambda: self.add_books_to_queue(chosen, source=source, planned=True),
+                    state="normal" if downloadable else "disabled")
         command('暂存到跨页清单', 'queue', lambda: self.stage_books(chosen))
         command("打开详情…", "book", lambda: self.show_book_detail_dialog(clicked))
-        command("打开书目链接", "external", lambda: self.open_book_page(clicked))
+        command("打开书目链接", "external", lambda: self.open_book_page(clicked),
+                state="disabled" if str(clicked.id).startswith("local:") else "normal")
         command('打开豆瓣链接', 'external', lambda: self.open_douban_page(clicked))
         command('按书名搜索', 'search', lambda: self.search_by_book_title(clicked),
                 state='normal' if (clicked.title or '').strip() else 'disabled')
@@ -264,8 +338,17 @@ class BookActionsMixin:
                 lambda: self.show_downloaded_files(clicked, records=related),
                 state='normal' if related else 'disabled')
         path = self._book_saved_path(table, iid, clicked)
+        local = bool(path) and os.path.isfile(path)
+        command('打开', 'book', lambda: self.open_path(path), state='normal' if local else 'disabled')
+        command('打开方式…', 'external', lambda: self.open_with_dialog(path),
+                state='normal' if local else 'disabled')
         command('打开所在目录并选中文件', 'folder',
                 lambda: self.reveal_file(path), state='normal' if path else 'disabled')
+        kindle = self.kindle_menu_entry(self._saved_paths_for_rows(table, chosen_rows, books))
+        if kindle:
+            kindle_label, kindle_state, kindle_paths = kindle
+            command(kindle_label, 'external',
+                    lambda: self.send_downloaded_to_kindle(kindle_paths), state=kindle_state)
         command("重新定位已下载文件", "folder", lambda: self._relink_downloaded_book(clicked))
         group = getattr(self, '_search_groups', {}).get(iid) if table is self.search_table else None
         if group:
@@ -387,7 +470,13 @@ class BookActionsMixin:
             size = os.path.getsize(path)
             if record.get("filesize") and size != record["filesize"]:
                 raise ValueError("选中文件大小与记录不一致，请选择原来下载的文件")
-            validate_download(path, path)
+            if str(book.id).startswith('local:'):
+                from ..services.library_files import fingerprint
+                info = fingerprint(path)
+                if record.get('content_sha256') and info['sha256'] != record['content_sha256']:
+                    raise ValueError('选中文件内容与原文件指纹不一致')
+            else:
+                validate_download(path, path)
             self.ctx.db.relink_download(record["id"], path)
 
         def done(_):

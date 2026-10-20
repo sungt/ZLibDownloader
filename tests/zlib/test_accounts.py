@@ -285,5 +285,25 @@ class SchedulingTest(AccountTestCase):
         self.assertEqual(remaining, 7)
 
 
+class ApplySettingsTest(AccountTestCase):
+    """设置变更（尤其代理）必须立刻生效并重建客户端。"""
+
+    def test_proxy_change_closes_clients_and_updates_domain_manager(self):
+        account = self.manager.add_account(name="A")
+        self.manager.client_for(account, domain="https://zlib.bz")
+        self.assertIsNotNone(account.client)
+        self.manager.apply_settings(Settings(proxy="http://127.0.0.1:7890", domain="https://zlib.bz"))
+        self.assertEqual(self.manager.settings.proxy, "http://127.0.0.1:7890")
+        self.assertIsNone(account.client, "代理变化后旧客户端必须销毁")
+        self.assertEqual(self.manager.domain_manager.proxy, "http://127.0.0.1:7890")
+
+    def test_preferred_domains_change_is_treated_as_network_change(self):
+        account = self.manager.add_account(name="A")
+        self.manager.client_for(account, domain="https://zlib.bz")
+        self.manager.apply_settings(Settings(preferred_domains=["https://zliba.ru"]))
+        self.assertIsNone(account.client)
+        self.assertEqual(self.manager.settings.preferred_domains, ["https://zliba.ru"])
+
+
 if __name__ == "__main__":
     unittest.main()

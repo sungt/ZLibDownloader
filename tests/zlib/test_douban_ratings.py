@@ -46,7 +46,7 @@ class FakeSession:
         self.proxies = {}
         self.calls = []
 
-    def get(self, url, params=None, timeout=None):
+    def get(self, url, params=None, timeout=None, **kwargs):
         self.calls.append((url, dict(params or {})))
         return FakeResponse(self.text, self.status_code)
 
@@ -425,7 +425,6 @@ class DoubanRatingGuiTest(unittest.TestCase):
         """一次网络抖动只退避那本书，不能把整页评分拖住两分钟。"""
         broken = Book(id="1", hash="a", title="查不到网络的书", author="某人", extension="epub")
         good = Book(id="2", hash="b", title="能查到的书", author="某人", extension="epub")
-        self.show_search([broken, good])
         loader = self.app.douban_loader
 
         def fake(title, author="", isbn="", year=""):
@@ -434,6 +433,7 @@ class DoubanRatingGuiTest(unittest.TestCase):
             return DoubanRating(value="9.1", status="found", subject_id="1")
 
         with mock.patch.object(self.ctx.douban, "lookup", side_effect=fake):
+            self.show_search([broken, good])  # 先隔离网络，再触发去抖查询。
             self.assertTrue(self.wait(lambda: self.app.search_table.tree.set("s-2-b", "douban_rating") == "9.1"),
                             "一本书失败不应阻塞其它书的评分")
         self.assertGreater(loader._failed_keys.get(rating_key(broken.title, broken.author), 0), time.time(),

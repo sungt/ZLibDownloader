@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import config
 from .logs import log
 from .models import HistoryEntry
+from .library_catalog import LibraryCatalogStore
 
 SCHEMA_VERSION = 3
 REFRESH_SUMMARY_KEEP_DAYS = 400   # “最近收录”刷新摘要保留天数（约一年）
@@ -62,7 +63,7 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-class DatabaseManager:
+class DatabaseManager(LibraryCatalogStore):
     def __init__(self, path: str) -> None:
         self.path = path
         # 损坏库被保留到的路径；正常启动为空。GUI 据此在启动后提示用户并可去恢复备份。
@@ -246,6 +247,11 @@ class DatabaseManager:
                     payload TEXT NOT NULL,
                     updated_at TEXT DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS book_lists (
+                    name TEXT PRIMARY KEY,
+                    books TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS douban_ratings (
                     key TEXT PRIMARY KEY,
                     value TEXT DEFAULT '',
@@ -266,9 +272,12 @@ class DatabaseManager:
             library_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(downloads)")}
             for column, sql_type in (("cover", "TEXT DEFAULT ''"), ("tags", "TEXT DEFAULT ''"),
                                      ("read_state", "TEXT DEFAULT '未读'"), ("favorite", "INTEGER DEFAULT 0"),
-                                     ("year", "TEXT DEFAULT ''"), ("isbn", "TEXT DEFAULT ''")):
+                                     ("year", "TEXT DEFAULT ''"), ("isbn", "TEXT DEFAULT ''"),
+                                     ("publisher", "TEXT DEFAULT ''")):
                 if column not in library_columns:
                     self._conn.execute("ALTER TABLE downloads ADD COLUMN %s %s" % (column, sql_type))
+            if "publisher" not in {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}:
+                self._conn.execute("ALTER TABLE history ADD COLUMN publisher TEXT DEFAULT ''")
             # 出版年份（v1.3.1）：只新增可空列，不改 schema 版本，旧版程序仍可打开同一数据库
             if "year" not in {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}:
                 self._conn.execute("ALTER TABLE history ADD COLUMN year TEXT DEFAULT ''")
@@ -279,6 +288,7 @@ class DatabaseManager:
             # 首页统计（history_stats）是高频读：覆盖索引让全表 COUNT 走索引扫描，5 万行从 9ms 降到 3ms。
             # 只新增索引，不改 schema 版本，旧版程序仍能打开同一数据库。
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_history_lang ON history(language_classified)")
+            self._migrate_library_catalog()
             self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                                (str(SCHEMA_VERSION),))
             self._conn.commit()
@@ -604,7 +614,7 @@ class DatabaseManager:
     def record_download(self, *, book_id: str, book_hash: str, extension: str, title: str, author: str,
                         language: str = "", filesize: int = 0, file_path: str = "",
                         account_id: str = "", account_name: str = "", event: str = "download", task_id: str = "", cover: str = "",
-                        year: str = "", language_classified: str = "", isbn: str = "") -> None:
+                        year: str = "", language_classified: str = "", isbn: str = "", publisher: str = "") -> None:
         stamp = _now()
         from .models import normalize_year
         year = normalize_year(year)
@@ -618,10 +628,15 @@ class DatabaseManager:
                     "SELECT year FROM downloads WHERE book_id=? AND book_hash=? AND year<>'' LIMIT 1",
                     (str(book_id), str(book_hash))).fetchone()
                 year = row[0] if row else ""
+            if not publisher:
+                row = self._conn.execute(
+                    "SELECT publisher FROM downloads WHERE book_id=? AND book_hash=? AND publisher<>'' ORDER BY id DESC LIMIT 1",
+                    (str(book_id), str(book_hash))).fetchone()
+                publisher = row[0] if row else ''
             self._conn.execute(
                 """INSERT INTO downloads(book_id, book_hash, extension, title, author, language, language_classified,
-                        filesize, file_path, account_id, account_name, downloaded_at, year, isbn)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        filesize, file_path, account_id, account_name, downloaded_at, year, isbn, publisher)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(book_id, book_hash, extension) DO UPDATE SET
                         title=excluded.title, author=excluded.author, language=excluded.language,
                         language_classified=CASE WHEN excluded.language_classified<>'' THEN excluded.language_classified
@@ -630,17 +645,18 @@ class DatabaseManager:
                         account_id=excluded.account_id, account_name=excluded.account_name,
                         downloaded_at=excluded.downloaded_at,
                         isbn=CASE WHEN excluded.isbn<>'' THEN excluded.isbn ELSE downloads.isbn END,
+                        publisher=CASE WHEN excluded.publisher<>'' THEN excluded.publisher ELSE downloads.publisher END,
                         year=CASE WHEN excluded.year<>'' THEN excluded.year ELSE downloads.year END""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
                  language or "", language_classified or "", int(filesize or 0), file_path or "", account_id or "",
-                 account_name or "", stamp, year, str(isbn or "")))
+                 account_name or "", stamp, year, str(isbn or ""), str(publisher or "")))
             self._conn.execute(
                 """INSERT OR IGNORE INTO history(book_id, book_hash, extension, title, author, language,
-                        language_classified, filesize, file_path, account_id, account_name, downloaded_at, event, task_id, year)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        language_classified, filesize, file_path, account_id, account_name, downloaded_at, event, task_id, year, publisher)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (str(book_id), str(book_hash), str(extension or "").strip().lstrip(".").lower(), title or "", author or "",
                  language or "", language_classified or "", int(filesize or 0), file_path or "", account_id or "",
-                 account_name or "", stamp, event or "download", task_id or "", year))
+                 account_name or "", stamp, event or "download", task_id or "", year, str(publisher or "")))
             if cover:
                 self._conn.execute("UPDATE downloads SET cover=? WHERE book_id=? AND book_hash=? AND lower(extension)=?",
                     (cover, str(book_id), str(book_hash), str(extension).lower().lstrip('.')))
@@ -704,6 +720,7 @@ class DatabaseManager:
             self._conn.execute("UPDATE history SET file_path=? WHERE book_id=? AND book_hash=? AND extension=? AND file_path=?",
                                (file_path, record["book_id"], record["book_hash"], record["extension"], record["file_path"]))
             self._conn.commit()
+            self._revision += 1
 
     def count_downloads(self) -> int:
         with self._lock:
@@ -798,14 +815,28 @@ class DatabaseManager:
 
     def library(self, *, query="", extension="", favorite=False, read_state="", year_state="",
                 isbn="", year_from="", year_to="", min_size=0, max_size=0, limit=100, offset=0,
-                sort="", descending=False):
+                sort="", descending=False, group_field="", group_value="", tag="", origin=""):
         """书库查询。除关键词/格式/阅读状态/年份三态外，还支持 ISBN、出版年区间与文件大小区间；
         点表头排序由 sort（列名白名单）/ descending 决定，默认仍按最新入库在前。"""
         clauses, params = [], []
+        if tag:
+            clauses.append('library_has_tag(tags,?)=1')
+            params.append(str(tag))
+        if origin:
+            if origin not in ('local', 'download'):
+                raise ValueError('无效的书目来源')
+            clauses.append("COALESCE(NULLIF(origin,''),'download')=?")
+            params.append(origin)
+        if group_field:
+            if group_field not in ('author', 'publisher', 'year', 'extension'):
+                raise ValueError('无效的书库分组字段')
+            clauses.append("TRIM(COALESCE(%s,''))=?" % group_field)
+            params.append(str(group_value or '').strip())
         if query:
             clauses.append("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'"
                            " OR isbn LIKE ? ESCAPE '\\')")
-            params.extend([_like(query)] * 4)
+            clauses[-1] = clauses[-1][:-1] + " OR EXISTS (SELECT 1 FROM library_members m JOIN library_editions e ON e.id=m.edition_id JOIN library_works w ON w.id=e.work_id WHERE m.record_id=downloads.id AND (w.title LIKE ? ESCAPE '\\' OR e.title LIKE ? ESCAPE '\\' OR e.label LIKE ? ESCAPE '\\')))"
+            params.extend([_like(query)] * 7)
         if extension:
             clauses.append("lower(extension)=?")
             params.append(extension.lower())
@@ -841,6 +872,112 @@ class DatabaseManager:
                 + _order_clause(sort, descending, LIBRARY_SORT_COLUMNS) + " LIMIT ? OFFSET ?",
                 (*params, max(1, int(limit)), max(0, int(offset)))).fetchall()
         return [dict(row) for row in rows], count
+
+    def backfill_publishers(self, items) -> int:
+        """只填出版社空值。来源为同一 ID/Hash 的本地任务和缓存，不推测出版社。"""
+        rows = {}
+        for book_id, book_hash, publisher in items:
+            if book_id and str(publisher or '').strip():
+                rows.setdefault((str(book_id), str(book_hash or '')), str(publisher).strip())
+        changed = 0
+        with self._lock, self._conn:
+            for (book_id, book_hash), publisher in rows.items():
+                for table in ('downloads', 'history'):
+                    cursor = self._conn.execute(
+                        "UPDATE %s SET publisher=? WHERE book_id=? AND book_hash=? "
+                        "AND TRIM(COALESCE(publisher,''))=''" % table, (publisher, book_id, book_hash))
+                    changed += cursor.rowcount
+            if changed:
+                self._revision += 1
+        return changed
+
+    def edit_library_annotations(self, record_ids, *, tags=None, tag_mode='append', read_state=None):
+        """事务内批量编辑；None 表示不修改。返回变更前后值用于有条件撤销。"""
+        import re
+        if tag_mode not in ('append', 'remove', 'replace'):
+            raise ValueError('无效的标签操作')
+        if read_state is not None and read_state not in ('未读', '在读', '已读'):
+            raise ValueError('无效的阅读状态')
+        def split(value):
+            return list(dict.fromkeys(t.strip() for t in re.split(r'[,，;；\n、]+', str(value or '')) if t.strip()))
+        edits = []
+        with self._lock, self._conn:
+            for record_id in dict.fromkeys(int(i) for i in record_ids):
+                row = self._conn.execute('SELECT id,tags,read_state FROM downloads WHERE id=?', (record_id,)).fetchone()
+                if row is None:
+                    continue
+                before = {'tags': row['tags'] or '', 'read_state': row['read_state']}
+                after = dict(before)
+                if tags is not None:
+                    old, new = split(before['tags']), split(tags)
+                    merged = list(dict.fromkeys(old + new)) if tag_mode == 'append' else \
+                             [t for t in old if t not in new] if tag_mode == 'remove' else new
+                    if not new and tag_mode != 'replace':
+                        after['tags'] = before['tags']
+                    else:
+                        after['tags'] = ', '.join(merged)
+                if read_state is not None:
+                    after['read_state'] = read_state
+                if after != before:
+                    self._conn.execute('UPDATE downloads SET tags=?,read_state=? WHERE id=?',
+                                       (after['tags'], after['read_state'], record_id))
+                    edits.append({'id': record_id, 'before': before, 'after': after})
+            if edits:
+                self._revision += 1
+        return edits
+
+    def undo_library_annotations(self, edits) -> int:
+        """仅撤销仍为本次编辑结果的记录，保留之后发生的人工修改。"""
+        restored = 0
+        with self._lock, self._conn:
+            for item in edits:
+                before, after = item['before'], item['after']
+                cursor = self._conn.execute(
+                    'UPDATE downloads SET tags=?,read_state=? WHERE id=? AND tags=? AND read_state=?',
+                    (before['tags'], before['read_state'], item['id'], after['tags'], after['read_state']))
+                restored += cursor.rowcount
+            if restored:
+                self._revision += 1
+        return restored
+
+    def save_book_list(self, name, books) -> None:
+        """持久化公开书目快照；不保存临时下载地址和任何登录信息。"""
+        from .data_tools import public_book
+        name = str(name or '').strip()
+        if not name or len(name) > 120:
+            raise ValueError('书单名称须为 1–120 个字符')
+        rows, seen = [], set()
+        for book in books:
+            key = (book.id, book.hash, book.extension.lower())
+            if not book.id or key in seen:
+                continue
+            seen.add(key)
+            rows.append({**public_book(book), 'cover': book.cover})
+        if len(rows) > 10000:
+            raise ValueError('一份书单最多保存 10000 个版本')
+        with self._lock, self._conn:
+            self._conn.execute('INSERT INTO book_lists(name,books,updated_at) VALUES(?,?,?) '
+                               'ON CONFLICT(name) DO UPDATE SET books=excluded.books,updated_at=excluded.updated_at',
+                               (name, json.dumps(rows, ensure_ascii=False), _now()))
+
+    def load_book_list(self, name):
+        from .models import Book
+        with self._lock:
+            row = self._conn.execute('SELECT books FROM book_lists WHERE name=?', (name,)).fetchone()
+        if row is None:
+            return []
+        payload = json.loads(row[0])
+        if not isinstance(payload, list):
+            raise ValueError('书单数据格式无效')
+        return [Book.from_dict(item) for item in payload if isinstance(item, dict) and item.get('id')]
+
+    def book_list_names(self):
+        with self._lock:
+            return [r[0] for r in self._conn.execute("SELECT name FROM book_lists WHERE name<>'__basket__' ORDER BY updated_at DESC,name")]
+
+    def delete_book_list(self, name) -> None:
+        with self._lock, self._conn:
+            self._conn.execute('DELETE FROM book_lists WHERE name=?', (name,))
 
     def library_groups(self, field: str, *, limit: int = 500) -> List[Dict[str, Any]]:
         """按作者或出版年分组统计书库（评审 §4.3：图书管理工具最常被要求的维度）。

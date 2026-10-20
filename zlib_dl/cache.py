@@ -134,6 +134,7 @@ class CoverCache:
         self.max_bytes = 100 * 1024 * 1024
         self.max_age = 30 * 86400
         self.proxy = ''
+        self.douban_fetcher = None
         self._last_trim = 0.0
 
     # 未完成下载的 .part 最长保留时间；封面下载失败后不应永久占位。
@@ -230,6 +231,8 @@ class CoverCache:
         return None
 
     def _download(self, url: str, path: str) -> bool:
+        from .services.douban import DoubanError
+        from .services.douban_browser import is_douban_image
         session = self._session or requests
         headers = {"User-Agent": self.user_agent} if self.user_agent else None
         tmp = path + ".part"
@@ -239,8 +242,9 @@ class CoverCache:
                 kwargs = dict(headers=headers, timeout=(5, 20), stream=True)
                 if self.proxy:
                     kwargs['proxies'] = {'http': self.proxy, 'https': self.proxy}
-                response = session.get(url, **kwargs)
-            except requests.RequestException as exc:
+                response = (self.douban_fetcher(url) if self.douban_fetcher is not None and is_douban_image(url)
+                            else session.get(url, **kwargs))
+            except (requests.RequestException, DoubanError) as exc:
                 log.debug("封面下载失败（%s）：%s", url, exc)
                 return False
             if response.status_code != 200:

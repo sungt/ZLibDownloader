@@ -167,7 +167,7 @@ class UsabilityGuiTest(unittest.TestCase):
         self.assertEqual(table.tree.get_children(), ())
 
     def test_delete_key_accepts_clicked_row_without_checkbox(self):
-        """默认复选框模式下，点击一行只移动焦点；不勾选也能按 Del 删除。"""
+        """点击一行只移动焦点（不要求先勾选）；不勾选也能按 Del 删除。"""
         for number in (1, 2):
             self.ctx.db.record_download(book_id=str(number), book_hash="a%d" % number, extension="epub",
                                         title="书%d" % number, author="作者")
@@ -328,12 +328,15 @@ class UsabilityGuiTest(unittest.TestCase):
         self.app.queue_scroll_bottom()
         self.assertAlmostEqual(table.tree.yview()[1], 1.0, places=2)
 
-    def test_home_cards_form_two_aligned_rows_of_four(self):
-        """去掉“正在下载”卡片后，上下各 4 张卡片，左右对齐。"""
+    def test_home_cards_align_when_extra_statistics_are_expanded(self):
+        """默认一排核心统计；展开后保留两排各四张卡片。"""
         self.show("home")
+        self.assertFalse(self.app.home_extra_stats.winfo_ismapped())
+        self.app.home_stats_toggle.invoke()
+        self._pump(.05)
         self.assertNotIn("downloading", self.app.home_card_frames)
-        rows = [("accounts_total", "accounts_usable", "remaining", "today_downloads"),
-                ("today_new_books", "total_downloads", "hans_downloads", "hant_downloads")]
+        rows = [("accounts_usable", "remaining", "today_downloads", "total_downloads"),
+                ("accounts_total", "today_new_books", "hans_downloads", "hant_downloads")]
         geometry = []
         for row in rows:
             frames = [self.app.home_card_frames[key] for key in row]
@@ -349,6 +352,8 @@ class UsabilityGuiTest(unittest.TestCase):
 
     def test_home_account_cards_jump_to_accounts_page(self):
         self.show("home")
+        self.app.home_stats_toggle.invoke()
+        self._pump(.05)
         for key in ("accounts_total", "accounts_usable", "remaining"):
             with self.subTest(card=key):
                 self.app.show_page("home")
@@ -474,7 +479,10 @@ class UsabilityGuiTest(unittest.TestCase):
 
     def test_main_window_geometry_is_saved_when_closing_to_tray(self):
         self.show("home")
-        self.root.geometry("1030x690+45+35")
+        # 取不小于最小窗口的尺寸：高 DPI 的测试显示器上最小宽度会超过 1030，窗口会被放大
+        min_w, min_h = self.root.minsize()
+        geometry = "%dx%d+45+35" % (max(1030, min_w + 2), max(690, min_h + 2))
+        self.root.geometry(geometry)
         self._pump(0.1)
         task = self.task(1)
         self.ctx.downloads.queue.update(task.id, status=TaskStatus.DOWNLOADING.value)
@@ -483,7 +491,7 @@ class UsabilityGuiTest(unittest.TestCase):
         self.assertEqual(self.root.state(), "withdrawn")
         self.assertFalse(self.app._closing, "关闭窗口并未退出程序，而是收进托盘")
         self.assertTrue(self.app.tray.notifications, "首次收进托盘应有气泡说明")
-        self.assertEqual(self.ctx.settings.window_geometry, "1030x690+45+35")
+        self.assertEqual(self.ctx.settings.window_geometry, geometry)
         self.app.restore_from_tray()
         self._pump(0.05)
         self.assertNotEqual(self.root.state(), "withdrawn")
@@ -744,6 +752,8 @@ class InteractionPersistenceTest(unittest.TestCase):
         self.assertEqual(self.app.current_page, "queue")
 
     def test_stats_sums_speed_of_active_downloads_only(self):
+        # 先停下真实下载线程：否则它会立刻把任务改成“等待账户”并清零速度，结果随线程先后变化
+        self.ctx.downloads.stop(timeout=1)
         tasks = []
         for number in (1, 2, 3):
             task = self.ctx.downloads.prepare_task(
@@ -990,8 +1000,8 @@ class QueueToolbarClarityTest(unittest.TestCase):
         self.app.show_page("queue")
         self._pump(0.2)
         texts = self.toolbar_texts()
-        self.assertIn("全部：暂停", texts)
-        self.assertIn("全部：继续", texts)
+        self.assertIn("全部：暂停 0", texts)
+        self.assertIn("全部：继续 0", texts)
         self.assertTrue(any(text.startswith("暂停选中") or text.startswith("开始 / 继续选中") for text in texts),
                         "选中操作应只有一个变义按钮：%s" % texts)
         self.assertNotIn("继续全部", texts, "“继续全部”与“开始 / 继续选中”容易混淆，已改名")
@@ -1038,11 +1048,14 @@ class HomePageFitsMinimumWindowTest(unittest.TestCase):
     _pump = gui_fixture.GuiSmokeTest._pump
 
     def rows_visible(self, table):
+        self.app.home_activity_tabs.select(1 if table is self.app.home_new_table else 0)
+        self._pump(.08)
+        self.assertTrue(table.tree.winfo_ismapped(), "选中的书目标签页必须可见")
         rowheight = int(self.app.style.lookup("Treeview", "rowheight") or 32)
         return table.tree.winfo_height() // max(1, rowheight)
 
     def test_tables_keep_at_least_one_row_without_accounts(self):
-        """首次使用时引导条可见（页面最挤的情形），两张表仍要留出一行。"""
+        """首次引导可见时，切换到任一书目标签页仍应显示一行。"""
         self.root.geometry("1024x640")
         self.root.deiconify()
         self._pump(0.3)
@@ -1055,7 +1068,7 @@ class HomePageFitsMinimumWindowTest(unittest.TestCase):
                                         "%s 在最小窗口下应至少能显示一行数据" % name)
 
     def test_tables_keep_several_rows_with_accounts(self):
-        """有账户时引导条收起，两张表要能看到多行。"""
+        """有账户时引导条收起，任一书目标签页应显示多行。"""
         # 用真实（离线）账户：mock 一个空对象会让 ctx.stats() 取 record 时报错，
         # _refresh_home_cards 把异常吞掉后引导条不会收起，用例会假失败。
         self.ctx.accounts.add_account(name="测试账户")

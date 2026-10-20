@@ -44,7 +44,7 @@ class DataActionsMixin:
         text.pack(fill='x', padx=12)
         table = DataTable(dialog, [('checked', '选择', 44), ('id', 'Book ID', 90), ('title', '书目', 220), ('link', '链接', 420)], height=10)
         table.frame.pack(fill='both', expand=True, padx=12, pady=8)
-        checks = CheckSelection(table)
+        checks = CheckSelection(table, mode=lambda: self.ctx.settings.selection_click_mode)
         mapping = {}
         table.configure_layout(['checked', 'id', 'title', 'link'],
             saved=self.ctx.settings.table_layouts.get('link_import'),
@@ -99,7 +99,7 @@ class DataActionsMixin:
                           height=10, show_tree=False)
         table.set_empty_state('粘贴 ISBN 后点击“开始查找”。', action_text='粘贴并聚焦输入框',
                               command=lambda: text.focus_set(), icon='file')
-        checks = CheckSelection(table)
+        checks = CheckSelection(table, mode=lambda: self.ctx.settings.selection_click_mode)
         mapping = {}
         self.bind_book_table_actions(table, lambda: mapping, source='manual')
         status = tk.StringVar(master=dialog, value='')
@@ -244,6 +244,13 @@ class DataActionsMixin:
     def _restore_done(self, backup):
         self._hook_download_events()
         self._sync_settings_controls()
+        self._book_basket = self.load_book_basket()
+        self.basket_count_var.set('跨页清单 %d 本' % len(self._book_basket))
+        if getattr(self, '_basket_dialog', None) is not None and self._basket_dialog.winfo_exists():
+            self._basket_refresh()
+        self.queue_view_var.set(self.ctx.settings.queue_view)
+        self.queue_status_filter.set(self.ctx.settings.queue_status_filter)
+        self.queue_year_filter.set(self.ctx.settings.queue_year_filter)
         self._reload_queue_table()
         self.refresh_history()
         self.refresh_library()

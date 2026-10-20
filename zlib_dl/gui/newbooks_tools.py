@@ -28,60 +28,122 @@ def set_sort(host, choice):
 
 
 def build_tools(host, parent, before):
-    frame = ttk.Frame(parent)
-    frame.pack(fill='x', before=before, pady=(0, 6))
-    ttk.Label(frame, text='本页查找：').pack(side='left')
+    from .flow_toolbar import FlowToolbar
+    frame = FlowToolbar(parent)
+    frame.pack(fill='x', before=before, pady=(0, 4))
+    search = frame.group()
+    ttk.Label(search, text='本页查找：').pack(side='left')
     host.newbooks_keyword = tk.StringVar(master=host.root)
-    entry = ttk.Entry(frame, textvariable=host.newbooks_keyword, width=10)
+    entry = ttk.Entry(search, textvariable=host.newbooks_keyword, width=10)
     entry.pack(side='left')
-    entry.bind('<Return>', lambda e: apply_local(host))
+    entry.bind('<Return>', lambda event: apply_local(host))
     host.newbooks_format = tk.StringVar(master=host.root, value='全部格式')
-    saved_sort = getattr(host.ctx.settings, 'newbooks_sort', '默认')
+    saved_sort = host.ctx.settings.newbooks_sort
     host.newbooks_sort = tk.StringVar(master=host.root, value=saved_sort if saved_sort in SORT_CHOICES else '默认')
-    for var, values, width in ((host.newbooks_format, ['全部格式', 'EPUB', 'PDF', 'MOBI', 'AZW3', 'TXT'], 7),
-                               (host.newbooks_sort, SORT_CHOICES, 8)):
-        combo = ttk.Combobox(frame, textvariable=var, values=values, width=width, state='readonly')
-        combo.pack(side='left', padx=3)
-        combo.bind('<<ComboboxSelected>>', lambda e: apply_local(host))
+    for var, values, width in ((host.newbooks_format, ['全部格式', *config.SUPPORTED_EXTENSIONS], 8),
+                               (host.newbooks_sort, SORT_CHOICES, 9)):
+        combo = frame.add(ttk.Combobox(frame, textvariable=var, values=values, width=width, state='readonly'))
+        combo.bind('<<ComboboxSelected>>', lambda event: apply_local(host))
     host.newbooks_sort_combo = combo
-    ttk.Label(frame, text='MiB：').pack(side='left', padx=4)
     host.newbooks_min_size, host.newbooks_max_size = tk.StringVar(master=host.root), tk.StringVar(master=host.root)
-    for var in (host.newbooks_min_size, host.newbooks_max_size):
-        entry = ttk.Entry(frame, textvariable=var, width=3)
-        entry.pack(side='left', padx=2)
-        entry.bind('<Return>', lambda e: apply_local(host))
-    host.newbooks_hide_downloaded = tk.BooleanVar(master=host.root, value=False)
-    ttk.Checkbutton(frame, text='隐藏本地已有', variable=host.newbooks_hide_downloaded, command=lambda: apply_local(host)).pack(side='left', padx=4)
-    ttk.Label(frame, text='年份：').pack(side='left', padx=(8, 0))
     host.newbooks_year_filter = tk.StringVar(master=host.root, value='全部')
-    newbooks_year = ttk.Combobox(frame, textvariable=host.newbooks_year_filter, values=list(YEAR_FILTER_LABELS),
-                                 width=10, state='readonly')
-    newbooks_year.pack(side='left', padx=3)
-    newbooks_year.bind('<<ComboboxSelected>>', lambda e: apply_local(host))
-    action_button(frame, text='应用本页', icon='search', command=lambda: apply_local(host)).pack(side='left')
-    selection = ttk.Frame(parent)
-    selection.pack(fill='x', before=host.newbooks_table.frame, pady=(0, 6))
+    host.newbooks_hide_downloaded = tk.BooleanVar(master=host.root, value=False)
+    frame.add(ttk.Checkbutton(frame, text='隐藏本地可用', variable=host.newbooks_hide_downloaded, command=lambda: apply_local(host)))
+    frame.add(action_button(frame, text='更多筛选', command=lambda: show_local_filters(host)))
+    frame.add(action_button(frame, text='应用本页', icon='search', command=lambda: apply_local(host)))
+    selection = FlowToolbar(parent)
+    selection.pack(fill='x', before=host.newbooks_table.frame, pady=(0, 4))
     def make(text, command, **kwargs):
-        button = action_button(selection, text=text, command=command, **kwargs)
-        button.pack(side='left', padx=2)
-        return button
+        return selection.add(action_button(selection, text=text, command=command, **kwargs))
     make('全选本页', lambda: host.newbooks_checks.select_all())
-    # 没有勾选时保持灰色，避免多次无意义点击
     host.newbooks_clear_button = make('取消选择', lambda: host.newbooks_checks.clear(), state='disabled')
-    make('全选 PDF', lambda: select_format(host, 'pdf'))
-    make('全选 EPUB', lambda: select_format(host, 'epub'))
-    host.newbooks_selection_var = tk.StringVar(master=host.root, value='已选 0 本')
-    ttk.Label(selection, textvariable=host.newbooks_selection_var).pack(side='left', padx=8)
+    select_menu = host.newbooks_selection_menu = tk.Menu(host.root, tearoff=False)
+    select_menu.add_command(label='全选 PDF', command=lambda: select_format(host, 'pdf'))
+    select_menu.add_command(label='全选 EPUB', command=lambda: select_format(host, 'epub'))
+    def popup_selection():
+        try:
+            select_menu.tk_popup(select_button.winfo_rootx(), select_button.winfo_rooty()+select_button.winfo_height())
+        finally:
+            select_menu.grab_release()
+    select_button = make('选择格式 ▾', popup_selection)
+    host.newbooks_selection_var = tk.StringVar(master=host.root, value='本页已选 0 本')
+    selection.add(ttk.Label(selection, textvariable=host.newbooks_selection_var))
+    host.newbooks_detail_button = make('详情', host._newbooks_detail)
+    make('暂存清单', lambda: host.stage_books(host._selected_newbooks()))
     def changed():
         count = len(host.newbooks_table.selected())
-        host.newbooks_selection_var.set('已选 %d 本' % count)
+        host.newbooks_selection_var.set('本页已选 %d 本' % count)
         host.newbooks_clear_button.configure(state='normal' if count else 'disabled')
-        host.newbooks_download_button.configure(text='立即下载 %d 本' % count, state='normal' if count else 'disabled')
-        host.newbooks_plan_button.configure(state='normal' if count else 'disabled')
+        host.newbooks_download_actions.set_count(count)
+        host.newbooks_detail_button.configure(state='normal' if count or host.newbooks_table.tree.focus() in host._newbooks_books else 'disabled')
+        selection.refresh()
     host.newbooks_checks = CheckSelection(host.newbooks_table, mode=lambda: host.ctx.settings.selection_click_mode, changed=changed)
     host._newbooks_raw_page = None
     host._newbooks_filter_id = 0
     host._newbooks_languages = list(host.ctx.settings.newbooks_filter.get('languages', []))
+
+
+def show_local_filters(host):
+    from .flow_toolbar import FlowToolbar
+    previous = getattr(host, '_newbooks_local_dialog', None)
+    if previous is not None and previous.winfo_exists():
+        previous.deiconify()
+        previous.lift()
+        return
+    dialog = host._newbooks_local_dialog = tk.Toplevel(host.root)
+    dialog.title('最近收录：本页筛选')
+    dialog.transient(host.root)
+    body = ttk.Frame(dialog, padding=16)
+    body.pack(fill='both', expand=True)
+    body.columnconfigure(1, weight=1)
+    for row, (text, var) in enumerate([('年份三态', host.newbooks_year_filter),
+                                      ('最小 MiB', host.newbooks_min_size), ('最大 MiB', host.newbooks_max_size)]):
+        ttk.Label(body, text=text).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=6)
+        widget = ttk.Combobox(body, textvariable=var, values=list(YEAR_FILTER_LABELS), state='readonly') if row == 0 else ttk.Entry(body, textvariable=var)
+        widget.grid(row=row, column=1, sticky='ew', pady=6)
+    ttk.Label(body, text='这些条件只筛选已取回的当前页，不改变服务器总数。', style='Muted.TLabel',
+              wraplength=420).grid(row=3, column=0, columnspan=2, sticky='w', pady=8)
+    controls = FlowToolbar(body)
+    controls.grid(row=4, column=0, columnspan=2, sticky='ew')
+    def apply():
+        apply_local(host)
+        dialog.withdraw()
+    controls.add(action_button(controls, text='清除本页筛选', command=lambda: clear_local_filters(host)))
+    controls.add(action_button(controls, text='应用本页', role='primary', command=apply))
+    controls.add(action_button(controls, text='关闭', command=dialog.withdraw))
+    dialog.protocol('WM_DELETE_WINDOW', dialog.withdraw)
+    dialog.bind('<Escape>', lambda event: dialog.withdraw())
+
+
+def clear_local_filters(host, *, apply=True):
+    for var in (host.newbooks_keyword, host.newbooks_min_size, host.newbooks_max_size):
+        var.set('')
+    host.newbooks_format.set('全部格式')
+    host.newbooks_year_filter.set('全部')
+    host.newbooks_hide_downloaded.set(False)
+    host.newbooks_sort.set('默认')
+    if apply:
+        apply_local(host)
+
+
+def filter_summary(host):
+    from datetime import date
+    parts = []
+    years = (host.newbooks_year_from.get(), host.newbooks_year_to.get())
+    if years != (str(date.today().year-1), str(date.today().year)):
+        parts.append('出版年 %s–%s' % years)
+    if host.newbooks_language_var.get() != '简繁中文':
+        parts.append('语言 ' + host.newbooks_language_var.get())
+    for label, var in [('本页查找', host.newbooks_keyword), ('最小 MiB', host.newbooks_min_size), ('最大 MiB', host.newbooks_max_size)]:
+        if var.get().strip():
+            parts.append(label + ' ' + var.get().strip())
+    if host.newbooks_format.get() != '全部格式':
+        parts.append('本页格式 ' + host.newbooks_format.get())
+    if host.newbooks_year_filter.get() != '全部':
+        parts.append('本页 ' + host.newbooks_year_filter.get())
+    if host.newbooks_hide_downloaded.get():
+        parts.append('本页隐藏本地可用')
+    host.newbooks_filter_summary.set(parts)
 
 
 def select_format(host, fmt):
@@ -140,7 +202,10 @@ def apply_local(host):
         host._render_newbooks(replace(page, books=books))
         host.newbooks_table.tree.selection_set([iid for iid in selected if host.newbooks_table.exists(iid)])
         host.newbooks_checks.sync()
-        host.newbooks_status_var.set(host.newbooks_status_var.get() + '（本页筛选 %d / %d）' % (len(books), len(page.books)))
+        host.newbooks_status_var.set('服务器 %s 条 / %s 页 · 本页 %d 个文件 → 筛选后 %d 本 · 第 %d 页%s' %
+            (page.total_items if page.total_items else (0 if not page.books else '未知'), page.total_pages or 1,
+             page.received_count or len(page.books), len(books), page.page, '（当天缓存）' if page.from_cache else ''))
+        filter_summary(host)
     host.run_async(work, on_done=done, name='收录本页筛选', silent_error=True)
 
 

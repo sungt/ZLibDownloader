@@ -96,7 +96,7 @@ class BookFeaturesTest(unittest.TestCase):
         self.assertEqual(tree.selection(), ("s-1-a",))
         self.click("search", "全选 EPUB")
         self.assertEqual(set(tree.selection()), {"s-2-b", "s-3-c"})
-        self.assertEqual(self.app.search_selection_var.get(), "已选 2 本")
+        self.assertEqual(self.app.search_selection_var.get(), "本页已选 2 本")
         self.click("search", "取消选择")
         self.assertFalse(tree.selection())
         self.assertTrue(all(tree.set(iid, "checked") == "☐" for iid in tree.get_children()))
@@ -123,7 +123,7 @@ class BookFeaturesTest(unittest.TestCase):
         self.clipboard.assert_called_with("书一\n书二")
         menu.invoke('取消选择')
         self.assertFalse(table.tree.selection())
-        self.assertEqual(self.app.search_selection_var.get(), "已选 0 本")
+        self.assertEqual(self.app.search_selection_var.get(), "本页已选 0 本")
         menu = self.right_click(table, "s-3-c")
         menu.invoke('打开豆瓣链接')
         self.assertEqual(parse_qs(urlsplit(self.browser.call_args.args[0]).query)['search_text'], ['书三'])
@@ -158,6 +158,9 @@ class BookFeaturesTest(unittest.TestCase):
                 with self.subTest(page=page, table=str(table.tree)):
                     self.assertTrue(table.tree.get_children())
                     iid = table.tree.get_children()[0]
+                    if page == 'home':   # 首页两张表在不同标签页里，先切到对应标签才可见
+                        self.app.home_activity_tabs.select(1 if table is self.app.home_new_table else 0)
+                        self._pump(0.05)
                     menu = self.right_click(table, iid)
                     if table is self.app.queue_table:
                         labels = [menu.entrycget(index, 'label') for index in range(menu.index('end') + 1) if menu.type(index) == 'command']

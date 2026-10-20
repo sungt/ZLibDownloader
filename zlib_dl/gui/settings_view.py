@@ -88,6 +88,7 @@ class SettingsMixin:
         self._sync_settings_controls()
         from .widgets import setup_theme
         setup_theme(self.root, self.ctx.settings)
+        self.refresh_window_minimum()
         self.search_download_mode_var.set(config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
         self.newbooks_download_mode_var.set(config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
         self.nav_panel.apply_width(self.nav_width())
@@ -106,7 +107,8 @@ class SettingsMixin:
         self.setting_language.set(config.LANGUAGE_LABELS.get(settings.language_filter, config.LANGUAGE_LABELS[config.LANGUAGE_ALL]))
         fields = {"max_concurrent": "max_concurrent", "timeout": "network_timeout", "retries": "max_retries",
                   "cache_ttl": "search_cache_ttl", "proxy": "proxy", "domain": "domain",
-                  "auto_domain": "auto_detect_domain", "refresh_quota": "refresh_quota_on_start",
+                  "auto_domain": "auto_detect_domain", "auto_failover": "auto_failover",
+                  "refresh_quota": "refresh_quota_on_start",
                   "notify": "notify_on_complete", "cache": "cache_enabled", "resume": "resume_enabled",
                   "auto_resume": "auto_resume"}
         for var_name, field in fields.items():
@@ -114,6 +116,8 @@ class SettingsMixin:
             if var_name == "timeout":
                 value = int(value)
             getattr(self, "setting_" + var_name).set(value)
+        if hasattr(self, "setting_preferred_domains"):
+            self.setting_preferred_domains.set(" ".join(getattr(settings, "preferred_domains", ()) or ()))
 
         from .settings_tools import finish_sync
         finish_sync(self)

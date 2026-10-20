@@ -1,7 +1,7 @@
 {
   "application": "ZLibraryDownloader",
-  "version": "1.18.1",
-  "build_date": "2026-10-15",
+  "version": "1.24.0",
+  "build_date": "2026-10-20",
   "platform": "Windows x64",
   "data_schema_version": 3,
   "python_version": "3.14.5",

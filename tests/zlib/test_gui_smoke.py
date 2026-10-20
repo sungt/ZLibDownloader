@@ -101,11 +101,51 @@ class GuiSmokeTest(unittest.TestCase):
             self.assertEqual(len(table.tree.get_children()), count)
 
     def test_all_pages_can_show(self):
-        for page in ("home", "search", "newbooks", "queue", "history", "library", "notices", "accounts", "settings", "logs", "about"):
+        for page in ("home", "search", "newbooks", "queue", "history", "library", "notices", "accounts", "settings", "network", "logs", "about"):
             self.app.show_page(page)
             self._pump(0.05)
         self.assertIn("accounts", self.app.status_vars)
         self.assertTrue(self.app.status_vars["domain"].get().startswith("当前 API 域名"))
+
+    def test_network_page_snapshot_and_probe(self):
+        from unittest import mock
+
+        from zlib_dl.domains import DomainProbe, LayerResult, SearchProbe
+
+        self.app.show_page("network")
+        self._pump(0.1)
+        self.assertGreaterEqual(len(self.app.network_summary_table.tree.get_children()), 5)
+        probe = DomainProbe(
+            domain="https://zlib.bz",
+            layers=[LayerResult("L1", "网络与代理", True, "ok", "", 10),
+                    LayerResult("L2", "TLS 安全连接", True, "ok", "", 20),
+                    LayerResult("L3", "网站可达性", True, "ok", "HTTP 200", 25)],
+            search=SearchProbe(domain="https://zlib.bz", ok=True, kind="ok", detail="搜索正常"),
+            checked_at=time.time())
+        with mock.patch.object(self.ctx.domain_manager, "probe_all", return_value=[probe]):
+            self.app.probe_all_domains()
+            self.assertTrue(self._wait_until(lambda: not self.app._probe_running))
+        rows = self.app.network_domain_table.tree.get_children()
+        self.assertEqual(len(rows), 1)
+        values = self.app.network_domain_table.tree.item(rows[0], "values")
+        self.assertEqual(values[0], "https://zlib.bz")
+        self.assertIn("搜索正常", values[4])
+        self.assertIn("搜索可用 1 / 1", self.app.network_status.get())
+
+    def test_network_page_proxy_detection_offline(self):
+        from unittest import mock
+
+        from zlib_dl.proxy_tools import ProxyCandidate
+
+        self.app.show_page("network")
+        self._pump(0.05)
+        candidate = ProxyCandidate(url="http://127.0.0.1:10809", source="scan", detail="测试候选")
+        with mock.patch("zlib_dl.gui.network_view.detect_proxy_candidates", return_value=[candidate]) as detect:
+            self.app.detect_local_proxies()
+            self.assertTrue(self._wait_until(
+                lambda: len(self.app.network_proxy_table.tree.get_children()) == 1))
+        self.assertTrue(detect.called)
+        self.assertIn("候选代理", self.app.network_proxy_hint.get())
 
     def test_queue_table_starts_empty_and_cookie_parse(self):
         self.app.show_page("queue")

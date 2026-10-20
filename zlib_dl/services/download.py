@@ -361,6 +361,8 @@ class DownloadManager(DownloadControlsMixin):
     # —— 任务创建 ——
 
     def prepare_task(self, book: Book, *, source: str = "search") -> DownloadTask:
+        if str(book.id).startswith('local:'):
+            raise ValueError('本地导入书目没有网站下载版本；请使用打开文件或预览')
         task = DownloadTask(
             id=uuid.uuid4().hex[:12],
             book_id=book.id,
@@ -519,7 +521,7 @@ class DownloadManager(DownloadControlsMixin):
             language_classified=getattr(task, "language_classified", ""),
             filesize=task.downloaded or task.filesize, file_path=task.file_path,
             account_id=task.account_id, account_name=task.account_name, task_id=task.id, cover=task.cover,
-            isbn=getattr(task, "isbn", ""),
+            isbn=getattr(task, "isbn", ""), publisher=getattr(task, "publisher", ""),
             year=getattr(task, "year", ""))
 
     def repair_records(self, task_ids=None):
@@ -686,6 +688,7 @@ class DownloadManager(DownloadControlsMixin):
 
     def _run_with_account(self, task, account):
         settings = self.settings
+        transfer_started = False
         with self.queue._cond:
             if self.queue.get(task.id) is not task:
                 return
@@ -751,6 +754,7 @@ class DownloadManager(DownloadControlsMixin):
             if self.queue.get(task.id) is not task:
                 return
             target_dir, filename = self._target_location(task, book, settings)
+            transfer_started = True
             result = client.download(
                 book, target_dir, filename=filename,
                 progress=self._progress_callback(task),
@@ -779,7 +783,7 @@ class DownloadManager(DownloadControlsMixin):
                     self.queue.update(task.id, status=TaskStatus.WAITING.value, speed=0.0)
             return
         except ZlibError as exc:
-            self._handle_task_error(task, account, exc)
+            self._handle_task_error(task, account, exc, transfer_started=transfer_started)
             return
 
         file_path = result.path
@@ -868,7 +872,8 @@ class DownloadManager(DownloadControlsMixin):
             return base, ""
         return os.path.join(base, *folders), stem
 
-    def _handle_task_error(self, task: DownloadTask, account, exc: ZlibError) -> None:
+    def _handle_task_error(self, task: DownloadTask, account, exc: ZlibError,
+                           *, transfer_started: bool = False) -> None:
         with self.queue._cond:
             if self.queue.get(task.id) is not task:
                 return
@@ -887,6 +892,9 @@ class DownloadManager(DownloadControlsMixin):
         task.error_kind = kind
         task.error = message
         log.warning("任务「%s」出错（%s）：%s", task.title or task.id, kind, message)
+        if transfer_started or task.downloaded > 0 or task.part_path:
+            # 传输阶段真实失败：回写该域名的下载能力健康（代理故障只记诊断）。
+            self.accounts.mark_download_failure(account, exc)
 
         if kind in ("network", "incomplete"):
             # 网站端临时故障（Cloudflare 52x、网关错误、限流）往往持续几分钟：间隔拉长、至少重试 5 次
@@ -925,19 +933,21 @@ class DownloadManager(DownloadControlsMixin):
         if kind == "domain":
             account.set_status(AccountStatus.DOMAIN_ERROR, str(exc))
             old_domain = account.record.domain
-            try:
-                account.close_client()
-                new_domain = self.accounts.resolve_domain(account, force=True)
-            except Exception:
-                new_domain = old_domain
-            if new_domain and new_domain != old_domain and task.retries < settings.max_retries:
-                task.retries += 1
-                account.record.domain = new_domain
-                self.accounts.save()
-                log.info("账户 %s 域名切换为 %s，重试任务", account.display_name, new_domain)
-                self.queue.update(task.id, status=TaskStatus.WAITING.value, error=message, speed=0.0)
-                sleep_cancelable(1.0, self._stop)
-                return
+            if task.retries < settings.max_retries:
+                try:
+                    # 验证通过才切换：新域名必须先通过匿名搜索探测，避免把任务送上又一个坏域名
+                    new_domain = self.accounts.switch_domain(
+                        account, reason=str(exc)[:120], exclude=[old_domain])
+                except Exception as switch_error:  # noqa: BLE001 - 切换失败保留原配置
+                    log.warning("自动切换域名失败：%s", switch_error)
+                    new_domain = ""
+                if new_domain:
+                    task.retries += 1
+                    account.set_status(AccountStatus.OK if account.has_session else AccountStatus.NOT_LOGGED_IN)
+                    log.info("账户 %s 域名切换为 %s（已验证），重试任务", account.display_name, new_domain)
+                    self.queue.update(task.id, status=TaskStatus.WAITING.value, error=message, speed=0.0)
+                    sleep_cancelable(1.0, self._stop)
+                    return
             self.queue.update(task.id, status=TaskStatus.FAILED.value, error=message, speed=0.0)
             return
 

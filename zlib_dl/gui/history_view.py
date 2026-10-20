@@ -14,60 +14,69 @@ from ..models import Book, HistoryEntry
 from ..netutil import human_size
 from ..services.douban import text_for
 from .pager import PagerBar
-from .widgets import action_button, DataTable, YEAR_FILTER_LABELS, year_filter_state
+from .widgets import action_button, DataTable, friendly_time, YEAR_FILTER_LABELS, year_filter_state
 from .table_tools import deletion_rows
 
 
 class HistoryMixin:
     def _build_history_page(self, parent) -> None:
-        header = ttk.Frame(parent)
-        header.pack(fill="x", pady=(0, 10))
-        ttk.Label(header, text="下载历史", style="Heading.TLabel").pack(side="left")
-        action_button(header, text="显示列", command=lambda: self.history_table.show_columns_menu()).pack(side="right")
-        filters = ttk.Frame(parent)
-        filters.pack(fill="x", pady=(0, 4))
-        ttk.Label(filters, text="书名/ID：").pack(side="left")
+        from .flow_toolbar import FlowToolbar, FilterSummary
+        header = FlowToolbar(parent)
+        header.pack(fill='x', pady=(0, 6))
+        header.add(ttk.Label(header, text='下载历史', style='Heading.TLabel'))
+        header.add(action_button(header, text='显示列', command=lambda: self.history_table.show_columns_menu()))
+        filters = FlowToolbar(parent)
+        filters.pack(fill='x', pady=(0, 5))
         self.history_query_var = tk.StringVar(master=self.root)
-        ttk.Entry(filters, textvariable=self.history_query_var, width=18).pack(side="left")
-        ttk.Label(filters, text="作者：").pack(side="left", padx=(6, 0))
         self.history_author_var = tk.StringVar(master=self.root)
-        ttk.Entry(filters, textvariable=self.history_author_var, width=12).pack(side="left")
-        extra_filters = ttk.Frame(parent)
-        extra_filters.pack(fill="x", pady=(4, 10))
-        ttk.Label(extra_filters, text="账户：").pack(side="left")
+        self.history_year_filter = tk.StringVar(master=self.root, value='全部')
+        for label, var, width in [('书名/ID：', self.history_query_var, 18), ('作者：', self.history_author_var, 12)]:
+            group = filters.group()
+            ttk.Label(group, text=label).pack(side='left')
+            entry = ttk.Entry(group, textvariable=var, width=width)
+            entry.pack(side='left')
+            entry.bind('<Return>', lambda event: self.refresh_history())
+        year_group = filters.group()
+        ttk.Label(year_group, text='年份：').pack(side='left')
+        year = ttk.Combobox(year_group, textvariable=self.history_year_filter, values=list(YEAR_FILTER_LABELS), width=10, state='readonly')
+        year.pack(side='left')
+        year.bind('<<ComboboxSelected>>', lambda event: self.refresh_history())
+        filters.add(action_button(filters, text='查询', command=self.refresh_history))
+        filters.add(action_button(filters, text='重置', command=self._reset_history_filters))
+        extra = FlowToolbar(parent)
+        extra.pack(fill='x', pady=(0, 5))
+        account = extra.group()
+        ttk.Label(account, text='账户：').pack(side='left')
         self.history_account_var = tk.StringVar(master=self.root)
-        self.history_account_combo = ttk.Combobox(extra_filters, textvariable=self.history_account_var, width=10)
+        self.history_account_combo = ttk.Combobox(account, textvariable=self.history_account_var, width=10)
         self.history_account_combo.pack(side='left')
-        ttk.Label(extra_filters, text="格式：").pack(side="left", padx=(12, 0))
-        self.history_format_var = tk.StringVar(master=self.root, value="全部")
-        ttk.Combobox(extra_filters, textvariable=self.history_format_var, width=7, state="readonly",
-                     values=["全部", "EPUB", "PDF", "MOBI", "AZW3", "TXT"]).pack(side="left")
-        ttk.Label(extra_filters, text="YYYY-MM-DD：").pack(side="left", padx=(12, 0))
-        self.history_from_var = tk.StringVar(master=self.root)
-        ttk.Entry(extra_filters, textvariable=self.history_from_var, width=11).pack(side="left")
-        ttk.Label(extra_filters, text="至").pack(side="left", padx=4)
-        self.history_to_var = tk.StringVar(master=self.root)
-        ttk.Entry(extra_filters, textvariable=self.history_to_var, width=11).pack(side="left")
-        action_button(filters, text="查询", command=self.refresh_history).pack(side="left", padx=4)
-        action_button(filters, text="重置", command=self._reset_history_filters).pack(side="left")
-        ttk.Label(filters, text="年份：").pack(side="left", padx=(8, 0))
-        self.history_year_filter = tk.StringVar(master=self.root, value="全部")
-        history_year = ttk.Combobox(filters, textvariable=self.history_year_filter, values=list(YEAR_FILTER_LABELS),
-                                    width=10, state="readonly")
-        history_year.pack(side="left", padx=3)
-        history_year.bind("<<ComboboxSelected>>", lambda e: self.refresh_history())
-
-        actions = ttk.Frame(parent)
-        actions.pack(fill="x", pady=(0, 4))
+        self.history_account_combo.bind('<Return>', lambda event: self.refresh_history())
+        formats = extra.group()
+        ttk.Label(formats, text='格式：').pack(side='left')
+        self.history_format_var = tk.StringVar(master=self.root, value='全部')
+        fmt = ttk.Combobox(formats, textvariable=self.history_format_var, values=['全部', *config.SUPPORTED_EXTENSIONS], width=7, state='readonly')
+        fmt.pack(side='left')
+        fmt.bind('<<ComboboxSelected>>', lambda event: self.refresh_history())
+        dates = extra.group()
+        ttk.Label(dates, text='下载日期：').pack(side='left')
+        self.history_from_var, self.history_to_var = tk.StringVar(master=self.root), tk.StringVar(master=self.root)
+        for index, var in enumerate((self.history_from_var, self.history_to_var)):
+            if index:
+                ttk.Label(dates, text='至').pack(side='left', padx=4)
+            entry = ttk.Entry(dates, textvariable=var, width=11)
+            entry.pack(side='left')
+            entry.bind('<Return>', lambda event: self.refresh_history())
+        actions = FlowToolbar(parent)
+        actions.pack(fill='x', pady=(0, 5))
         self.history_action_buttons = {}
         for label, callback in [('预览', self._history_preview), ('打开文件', self._history_open_file),
-                ('打开目录', self._history_open_dir),
-                ('重新下载', self._history_redownload), ('删除历史记录', self._history_delete)]:
-            button = action_button(actions, text=label, command=callback)
-            button.pack(side='left', padx=2)
-            self.history_action_buttons[label] = button
-        action_button(actions, text="清空历史", command=self._history_clear).pack(side="left", padx=2)
-        action_button(actions, text='导出历史', icon='save', command=self.export_history).pack(side='left', padx=2)
+                                ('打开目录', self._history_open_dir), ('重新下载', self._history_redownload),
+                                ('删除历史记录', self._history_delete)]:
+            self.history_action_buttons[label] = actions.add(action_button(actions, text=label, command=callback))
+        actions.add(action_button(actions, text='清空历史', command=self._history_clear))
+        actions.add(action_button(actions, text='导出历史', icon='save', command=self.export_history))
+        self.history_filter_summary = FilterSummary(parent, command=self._reset_history_filters)
+        self.history_filter_summary.pack(fill='x', pady=(0, 4))
 
         self.history_table = DataTable(parent, columns=[('checked', '选择', 44),
             ("time", "下载时间", 140), ("title", "书名", 240), ("author", "作者", 130),
@@ -87,7 +96,8 @@ class HistoryMixin:
         self.history_table.set_sort_indicator(*self._history_sort)
         self._history_entries: Dict[str, HistoryEntry] = {}
         from .table_tools import CheckSelection
-        self.history_checks = CheckSelection(self.history_table, changed=self.sync_history_actions)
+        self.history_checks = CheckSelection(self.history_table, mode=lambda: self.ctx.settings.selection_click_mode,
+                                             changed=self.sync_history_actions)
         self._history_page = 1
         self._history_filters = None
         self.history_pager = PagerBar(parent, on_page=self.refresh_history, on_size=self._history_size_changed,
@@ -183,16 +193,27 @@ class HistoryMixin:
             self._history_entries[iid] = entry
             tags = ("odd",) if index % 2 else ()
             self.history_table.add((
-                entry.downloaded_at, entry.title, entry.author, text_for(entry.title, entry.author), entry.year,
+                friendly_time(entry.downloaded_at), entry.title, entry.author, text_for(entry.title, entry.author), entry.year,
                 (entry.extension or "").upper(), human_size(entry.filesize),
                 entry.account_name or entry.account_id, entry.file_path,
-            ), iid=iid, tags=tags, text="书")
+            ), iid=iid, tags=tags)
         self.history_table.tree.selection_set([iid for iid in selected if self.history_table.exists(iid)])
         self.history_checks.sync()
         if scroll:
             self.history_table.tree.yview_moveto(scroll[0])
-        self.history_status_var.set('共 %d 条 · 第 %d / %d 页 · 本页 %d 条' % (count, self._history_page, pages, len(entries)))
+        self.history_status_var.set('共 %d 条 · 第 %d / %d 页 · 本页 %d 条；Del 仅删除记录，保留文件' % (count, self._history_page, pages, len(entries)))
         self.history_pager.set_page(self._history_page, pages)
+        filters = self._history_filters or {}
+        names = {'query': '书名/ID', 'author': '作者', 'account': '账户', 'extension': '格式', 'date_from': '下载起日', 'date_to': '下载止日'}
+        parts = ['%s %s' % (label, filters[key]) for key, label in names.items() if filters.get(key)]
+        if filters.get('year_state'):
+            parts.append('只看无年份' if filters['year_state'] == 'none' else '只看有年份')
+        self.history_filter_summary.set(parts)
+        if not entries:
+            if parts:
+                self.history_table.set_empty_state('没有符合当前筛选的下载记录。', action_text='清除筛选', command=self._reset_history_filters)
+            else:
+                self.history_table.set_empty_state('下载完成后，会在这里保留记录。', action_text='去搜索', command=lambda: self.show_page('search'))
 
     def _history_size_changed(self, size) -> None:
         if int(size) == self.page_size('history'):
@@ -261,7 +282,7 @@ class HistoryMixin:
                 continue
             books.append(Book(id=entry.book_id, hash=entry.book_hash, title=entry.title,
                               author=entry.author, language=entry.language, extension=entry.extension,
-                              filesize=entry.filesize))
+                              filesize=entry.filesize, publisher=entry.publisher, year=entry.year))
         if not books:
             messagebox.showwarning("重新下载", "选中的记录缺少 Book ID/Hash，无法重新下载。可先打开网页手动下载。",
                                    parent=self.root)

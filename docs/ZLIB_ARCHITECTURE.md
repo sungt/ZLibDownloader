@@ -273,3 +273,68 @@ logs/zlibrary.log
   仅在 MD5/大小校验已通过的 `.part` 上执行，避免把截断下载修成“短版 EPUB”。
 - `services/download.py`：内容错误（`DownloadContentError`）会删除 `.part`，失败时与加载旧失败任务时把
   `downloaded` 归零，队列不再出现“失败却 100%”的误导显示。
+
+## 19. v1.22.0 新增：长期书库（2026-10-19）
+
+书库继续使用 `downloads.id` 作为文件记录 ID。`history` 仅记录真实下载；本地导入以
+`local:` 书目 ID 和 `origin=local` 区分，另存 `added_at`、内容 SHA-256、文件修改时间及元数据来源。
+网站下载保留 `origin=download`，不把本地登记时间或文件名来源当作网站元数据。
+这些都是附加列、表和索引，`SCHEMA_VERSION` 保持 3。
+
+| 模块 | 职责 |
+|---|---|
+| `library_catalog.py` / `LibraryCatalogStore` | `DatabaseManager` 的附加存储：来源、智能分类、作品关系、维护日志和事务变更 |
+| `services/library_files.py` | 文件指纹、根目录映射预览、提交重核、活动任务保护和撤销同步 |
+| `services/library_import.py` | 只读发现文件、有限 EPUB 元数据、查重、预览及事务导入 |
+| `services/library_relations.py` | ISBN、指纹、规范书名作者的关联建议与出版信息冲突说明 |
+| `gui/catalog_dialog.py` | 弹窗任务的后台执行、进度、取消和退出生命周期 |
+| `gui/library_import.py`、`library_paths.py`、`library_categories.py`、`library_relations.py` | 四个书库维护入口 |
+| `gui/library_catalog.py` | 主书库接入、本地详情、维护记录与撤销 |
+
+数据关系是 `library_works → library_editions → library_members → downloads`。
+一个作品有多个版次，一个版次可关联多种格式或副本的文件。
+首次导入或登记先建立独立层级，关联建议不自动合并；用户明确选目标后才改关系。
+版次信息可以修订，本地成员的书目会同步修订，网站下载成员保留原始下载元数据。
+
+`library_operations` 只记录路径、标签和关系的变更及撤销时间。
+路径日志保存受影响的历史 / 任务 ID，不复制临时下载 URL。
+撤销按当前值核对：后续人工修改的字段或关系会跳过，不覆盖后续改动。
+标签重命名按完整标签匹配，智能分类只接受条件白名单并动态查询当前书库。
+
+文件服务不移动、重写或删除电子书。导入与登记前重新核对大小、mtime 和 SHA-256；
+未知原指纹的路径映射需要用户明确确认弱匹配，已知指纹冲突不能登记。
+路径提交和撤销在下载队列条件锁内排除新任务，再按数据库锁完成事务，最后同步内存队列。
+不要反向持有数据库锁并等待队列锁。
+
+Tk 主线程拥有窗口、变量和进度控件。`CatalogDialog` 用取消事件控制工作线程，窗口关闭后不再回调控件；
+程序退出会先取消并等待书库任务结束，再销毁 Tk。数据库与文件核对不放入周期性主线程刷新。
+新增核心及真实 Tk 回归在 `tests/zlib/test_review_c.py`，核心部分已加入快速子集。
+
+## 20. v1.23.0 新增：豆瓣 PoW 浏览器恢复（2026-10-19）
+
+`services/douban.py` 是搜索与豆瓣图床共用的串行 HTTP 通道；`services/douban_access.py`
+保存短期匿名通行 Cookie、合并并发恢复并控制失败冷却；`services/douban_browser.py`
+负责独立 Chrome / Chromium 的启动、CDP、PoW 页面识别与资源清理。浏览器仅在疑似验证时启动，
+运行正常时继续读取评分缓存和 HTTP 搜索页。`websocket-client` 随 EXE 打包，本机只需浏览器，不需要 Node.js。
+
+浏览器使用 `--headless=new --incognito`、独立 ASCII 临时 profile 和回环动态端口，
+stdout / stderr 保持管道并由后台线程读取。CDP 只操作本次启动的实例，不连接或关闭用户的普通浏览器。
+导航和子资源限制在豆瓣域名；只有 sec.douban.com 同时出现 sub / tok / cha / sol 才点击验证按钮。
+浏览器执行原页面脚本，不实现滑块、验证码或登录处理；有全局超时与有限点击次数。
+
+`dbsawcv1`、`bid` 等通行信息只由恢复器在内存保存，不进入配置、评分缓存、日志或备份。
+有效期不超过 90 秒，并受 Cookie 实际到期时间约束；代理改变时清除旧通行信息。
+搜索与浏览器使用相同 UA / 代理 / 可信 Referer；豆瓣图床只接收 bid、dbsawcv1，其他封面站点仍走原通道。
+HTTP 手动校验每次重定向，不能将 Cookie 发送到非豆瓣域名；图床入口只接受 HTTPS 的 *.doubanio.com。
+
+一次 HTTP 请求最多自动恢复并重试一次，仍被拦就交回 GUI 的 10–60 分钟退避。
+HTTP 至少间隔 1.6 秒，GUI 每本仍间隔 4 秒；不能把带 __DATA__ 的正常短结果误判为验证。
+纯限流、其他验证码和异常页面不写成“没找到”缓存。
+
+设置中的 `douban_browser_recovery` 默认开启，可关闭并中止正在进行的浏览器恢复。
+界面只在主线程显示查询状态；文件、Cookie、浏览器、WebSocket 均在工作线程处理。
+退出时取消恢复并只终止自身拥有的浏览器，回收输出线程与临时资料目录。
+`tests/zlib/test_douban_recovery.py` 使用假 HTTP / CDP 和真实 Tk 测试；真实 Chrome 另用本地拦截页面验收。
+
+这不是免封方案。仅支持该 PoW 形态，仍须遵守站点 robots、使用规则与频率限制；
+缺少 Chrome / Chromium 或浏览器代理包含认证时，显示原因并保持退避。

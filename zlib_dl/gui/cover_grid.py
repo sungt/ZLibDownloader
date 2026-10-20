@@ -61,7 +61,21 @@ class CoverGridMixin:
         inner = ttk.Frame(canvas)
         window = canvas.create_window(0, 0, anchor="nw", window=inner)
 
-        state: Dict[str, Any] = {"refs": {}, "items": {}}
+        state: Dict[str, Any] = {"refs": {}, "items": {}, "columns": 0, "cells": []}
+        grid_status = self.grid_status  # 每个弹窗使用自己的状态，允许同时打开多个封面墙。
+
+        def reflow(width):
+            tile_width = max(TILE_WIDTH, round(132 * getattr(self, '_ui_scale', 1))) + TILE_PAD + 8
+            columns = max(1, int(width) // tile_width)
+            if columns == state["columns"]:
+                return
+            position = canvas.yview()[0]
+            state["columns"] = columns
+            for index, cell in enumerate(state["cells"]):
+                row, column = divmod(index, columns)
+                cell.grid_configure(row=row, column=column)
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.yview_moveto(position)
 
         def on_inner_configure(event=None):
             canvas.configure(scrollregion=canvas.bbox("all"))
@@ -69,6 +83,7 @@ class CoverGridMixin:
 
         def on_canvas_configure(event):
             canvas.itemconfigure(window, width=event.width)
+            reflow(event.width)
             _sync_scrollbar()
 
         def _sync_scrollbar():
@@ -97,12 +112,13 @@ class CoverGridMixin:
             canvas.bind(sequence, on_wheel, add="+")
             inner.bind(sequence, on_wheel, add="+")
 
-        # 先放占位格，封面异步替换
-        columns = max(1, (canvas.winfo_width() or 900) // (TILE_WIDTH + TILE_PAD))
+        # 初始列数使用期望宽度；收到 Configure 后按画布实际宽度重排。
+        columns = max(1, 900 // (TILE_WIDTH + TILE_PAD + 8))
         tiles: List[Tuple[str, tk.Label, tk.Label]] = []
         for index, (iid, book) in enumerate(entries):
             row, column = divmod(index, columns)
             cell = ttk.Frame(inner, padding=4)
+            state["cells"].append(cell)
             cell.grid(row=row, column=column, padx=TILE_PAD // 2, pady=TILE_PAD // 2, sticky="n")
             placeholder = tk.Label(cell, text="无封面", width=16, height=8, anchor="center",
                                    relief="solid", borderwidth=1)
@@ -171,7 +187,7 @@ class CoverGridMixin:
                 if target.winfo_exists():
                     target.configure(image=photo, text="", width=0, height=0)
                     applied += 1
-            self.grid_status.set("共 %d 本，%d 本有封面；单击选中、双击打开详情" % (len(entries), applied))
+            grid_status.set("共 %d 本，%d 本有封面；单击选中、双击打开详情" % (len(entries), applied))
 
         self.run_async(work, on_done=done, name="加载封面", silent_error=True)
 

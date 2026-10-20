@@ -2,6 +2,7 @@
 """托盘界面集成：最小化/关闭收进托盘、菜单事件、新书与下载完成的托盘提示。"""
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -30,7 +31,11 @@ class TrayUiTest(unittest.TestCase):
         self.root.deiconify()
         self._pump(0.2)
         self.root.iconify()
-        self.assertTrue(self._wait_for(lambda: self.root.state() == "withdrawn"), "最小化应收进托盘")
+        hidden = self._wait_for(lambda: self.root.state() == "withdrawn")
+        if not hidden and os.name != "nt" and self.root.state() != "iconic":
+            # 无窗口管理器的虚拟显示（xvfb）不会真正最小化，也就收不到 <Unmap>
+            self.skipTest("当前显示环境没有窗口管理器，无法模拟最小化")
+        self.assertTrue(hidden, "最小化应收进托盘")
         self.assertFalse(self.app._closing)
         self.assertTrue(self.app.tray.notifications, "首次收进托盘应有气泡说明")
         self.app.restore_from_tray()
