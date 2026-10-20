@@ -194,6 +194,40 @@ class V125GuiTest(unittest.TestCase):
             self.assertEqual(self.ctx.settings.watches, [])
             dialog.destroy()
 
+    # —— 代理测试弹窗 ——
+
+    def test_proxy_report_dialog_shows_all_layers_note_and_close_button(self):
+        from zlib_dl.domains import CHALLENGE_NOTE, LayerResult
+        from zlib_dl.proxy_tools import ProxyTestReport
+        report = ProxyTestReport(proxy="http://127.0.0.1:7890", using_proxy=True, domain="https://z-lib.gd", layers=[
+            LayerResult("L1", "", True, "ok", "已建立 TCP 连接"), LayerResult("L2", "", True, "ok", "ok"),
+            LayerResult("L3", "", True, "challenge", CHALLENGE_NOTE), LayerResult("L4", "", True, "challenge", CHALLENGE_NOTE)])
+        self.root.deiconify()
+        self.app._show_proxy_report(report)
+        self._pump(0.3)
+        state = self.app._proxy_report_dialog
+        dialog, table = state["dialog"], state["table"]
+        rows = table.tree.get_children()
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(table.tree.bbox(row) for row in rows), "四层结果都应完整可见")
+        self.assertEqual(table.tree.set(rows[3], "state"), "需验证")
+        bottom = dialog.winfo_rooty() + dialog.winfo_height()
+        note = state["note"]
+        self.assertLessEqual(note.winfo_rooty() + note.winfo_height(), bottom)
+        close = next(w for w in self._buttons(dialog) if w.cget("text") == "关闭")
+        self.assertTrue(close.winfo_ismapped())
+        self.assertLessEqual(close.winfo_rooty() + close.winfo_height(), bottom, "“关闭”按钮不能被挤出窗口")
+        close.invoke()
+        self.assertFalse(dialog.winfo_exists())
+
+    def _buttons(self, parent):
+        found = []
+        for child in parent.winfo_children():
+            if child.winfo_class() == "TButton":
+                found.append(child)
+            found.extend(self._buttons(child))
+        return found
+
     # —— C2 书名清单 ——
 
     def test_title_list_dialog_matches_and_checks_exact_results(self):

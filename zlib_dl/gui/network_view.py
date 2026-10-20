@@ -392,26 +392,49 @@ class NetworkMixin:
         self.run_async(work, on_done=done, on_error=failed, name="代理测试", silent_error=True)
 
     def _show_proxy_report(self, report) -> None:
+        """代理测试结果弹窗。
+
+        尺寸按内容和界面缩放计算：以前固定 620×300，高 DPI 下只能看到两行、说明文字被截断、
+        “关闭”按钮也被挤出窗口。现在先放底部按钮与说明，再让表格占剩余空间，四层结果全部可见。
+        """
         dialog = tk.Toplevel(self.root)
         dialog.title("代理测试结果")
         dialog.transient(self.root)
-        dialog.geometry("620x300")
-        frame = ttk.Frame(dialog, padding=10)
+        scale = float(getattr(self, "_ui_scale", 1.0) or 1.0)
+        frame = ttk.Frame(dialog, padding=(16, 14, 16, 14))
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="对象：%s　　目标域名：%s" % (
             redact(report.proxy) if report.proxy else "直连（未使用显式代理）", report.domain),
-            style="Info.TLabel").pack(anchor="w")
-        table = DataTable(frame, columns=[("layer", "层", 150), ("state", "结果", 70),
-                                          ("detail", "详情", 360)], height=5, show_tree=False)
-        table.frame.pack(fill="both", expand=True, pady=6)
-        for name, layer in report.lines():
+            style="Info.TLabel").pack(side="top", anchor="w")
+        bottom = ttk.Frame(frame)
+        bottom.pack(side="bottom", fill="x", pady=(10, 0))
+        action_button(bottom, text="关闭", command=dialog.destroy).pack(side="right")
+        note = ttk.Label(frame, text="整链路以“搜索 API”层为准：只有它通过，代理才真正可用于搜索与下载。"
+                                     "“需验证”表示网站先返回了 JS 挑战页，程序搜索和下载时会自动求解，不算失败。",
+                         style="Muted.TLabel", wraplength=round(680 * scale), justify="left")
+        note.pack(side="bottom", anchor="w", fill="x")
+        frame.bind("<Configure>", lambda event: note.configure(wraplength=max(240, event.width - 36)), add="+")
+        lines = report.lines()
+        table = DataTable(frame, columns=[("layer", "层", 120), ("state", "结果", 80),
+                                          ("detail", "详情", 420)], height=max(4, len(lines)), show_tree=False)
+        table.frame.pack(side="top", fill="both", expand=True, pady=8)
+        for name, layer in lines:
             table.add((name, report.state_text(layer), layer.detail or layer.status),
                       tags=() if layer.ok and layer.status != "challenge" else
                       (("paused",) if layer.ok else ("failed",)))
-        ttk.Label(frame, text="整链路以“搜索 API”层为准：只有它通过，代理才真正可用于搜索与下载。"
-                              "“需验证”表示网站先返回了 JS 挑战页，程序搜索和下载时会自动求解，不算失败。",
-                  style="Muted.TLabel", wraplength=560, justify="left").pack(anchor="w")
-        action_button(frame, text="关闭", command=dialog.destroy).pack(anchor="e", pady=(6, 0))
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        # 按内容定尺寸：宽度至少 720（随缩放放大），高度取实际需要，并限制在屏幕内、居中于主窗口
+        dialog.update_idletasks()
+        width = min(max(round(720 * scale), frame.winfo_reqwidth()), dialog.winfo_screenwidth() - 80)
+        height = min(frame.winfo_reqheight() + round(12 * scale), dialog.winfo_screenheight() - 120)
+        try:
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 3)
+            dialog.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        except tk.TclError:
+            dialog.geometry("%dx%d" % (width, height))
+        dialog.minsize(min(width, round(560 * scale)), height)
+        self._proxy_report_dialog = {"dialog": dialog, "table": table, "note": note}
         dialog.grab_set()
 
     def adopt_network_proxy(self) -> None:

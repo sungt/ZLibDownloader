@@ -304,7 +304,10 @@ class UsabilityGuiTest(unittest.TestCase):
         self.app.newbooks_auto_var.set(True)
         self.app._apply_newbooks_auto_refresh()
         self.app._newbooks_loaded = True
-        self.app._newbooks_last_refresh = 0.0
+        # 进入页面时触发的首次加载可能仍在后台进行（_newbooks_inflight），会让“过期即刷新”被跳过；
+        # 上次刷新时间也不用 0：开机不久的机器上 time.monotonic() 本身就小于刷新间隔。
+        self.app._newbooks_inflight = False
+        self.app._newbooks_last_refresh = time.monotonic() - 10 ** 6
         with mock.patch.object(self.app, "refresh_newbooks") as refresh:
             self.app._on_show_newbooks()
             refresh.assert_called_once_with(force=True, source='auto')
