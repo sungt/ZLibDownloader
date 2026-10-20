@@ -1019,6 +1019,32 @@ class DatabaseManager(LibraryCatalogStore):
             self._conn.commit()
             self._revision += 1
 
+    def history_rows(self, entry_ids) -> List[Dict[str, Any]]:
+        """取出历史记录的完整原始行（含 id），供“撤销删除”原样写回。"""
+        ids = [int(i) for i in entry_ids]
+        if not ids:
+            return []
+        with self._lock:
+            cursor = self._conn.execute("SELECT * FROM history WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+            names = [column[0] for column in cursor.description]
+            return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+    def restore_history(self, rows) -> int:
+        """把 history_rows 取出的行原样写回（同一 id 已存在时跳过）。"""
+        rows = [dict(row) for row in rows or [] if row]
+        if not rows:
+            return 0
+        restored = 0
+        with self._lock:
+            for row in rows:
+                names = list(row)
+                cursor = self._conn.execute("INSERT OR IGNORE INTO history(%s) VALUES(%s)" % (
+                    ",".join(names), ",".join("?" * len(names))), [row[name] for name in names])
+                restored += cursor.rowcount or 0
+            self._conn.commit()
+            self._revision += 1
+        return restored
+
     def clear_history(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM history")

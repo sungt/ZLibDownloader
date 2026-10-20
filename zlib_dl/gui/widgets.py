@@ -291,6 +291,21 @@ def _configure_styles(root, style, size, compact):
         style.map(prefix + ".TCheckbutton", background=[("active", bg)])
         style.configure(prefix + "Count.TLabel", background=bg, foreground=P["accent"] if prefix == "BarActive" else P["muted"],
                         font=bold)
+        style.configure(prefix + "Label.TLabel", background=bg, foreground=P["text"])
+    # 图书详情
+    style.configure("DetailTitle.TLabel", font=(FONT, size + 7, "bold"), foreground=P["ink"])
+    style.configure("DetailAuthor.TLabel", font=(FONT, size + 2), foreground=P["accent"])
+    style.configure("DetailKey.TLabel", foreground=P["faint"], font=small)
+    style.configure("DetailValue.TLabel", foreground=P["text"])
+    style.configure("Chip.TLabel", background=P["subtle"], foreground=P["text"], font=small)
+    style.configure("ChipOk.TLabel", background=P["accent_soft"], foreground=P["accent"], font=small)
+    style.configure("ChipWarn.TLabel", background=P["ochre_soft"], foreground=P["ochre"], font=small)
+    # 折叠面板（最近收录“筛选与设置”等）：卡片底 + 细边框
+    style.configure("Panel.TFrame", background=P["surface"], bordercolor=P["border"], lightcolor=P["surface"],
+                    darkcolor=P["surface"], relief="solid", borderwidth=1)
+    style.configure("Panel.TLabel", background=P["surface"], foreground=P["text"])
+    style.configure("Panel.TCheckbutton", background=P["surface"])
+    style.map("Panel.TCheckbutton", background=[("active", P["surface"])])
     style.configure("BarHint.TLabel", background=P["surface"], foreground=P["faint"], font=small)
     style.configure("Empty.TFrame", background=P["surface"])
     style.configure("Empty.TLabel", background=P["surface"], foreground=P["muted"], font=(FONT, size + 1))

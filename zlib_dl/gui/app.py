@@ -40,6 +40,7 @@ from .cover_grid import CoverGridMixin
 from .epub_preview import EpubPreviewMixin
 from .about_view import AboutMixin
 from .settings_view import SettingsMixin
+from .watch_view import WatchMixin
 from .widgets import action_button, set_button_role, setup_theme, show_busy, install_input_context_menu
 from .theme import brand_mark, current_mode, THEME_LABELS
 
@@ -53,7 +54,8 @@ from .tray import TrayIcon, newbook_notice, play_notice_sound
 
 
 class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
-                   EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, NetworkMixin, LogsMixin, AboutMixin):
+                   EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, NetworkMixin, LogsMixin, AboutMixin,
+                   WatchMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         self.root = root
         self.ctx = context
@@ -114,6 +116,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         # 用本机已有数据为旧记录回补出版年份（不联网）
         self._after_startup.append(self.root.after(1500, lambda: self.run_async(
             self.ctx.backfill_years, on_done=self._after_year_backfill, name="回补出版年份", silent_error=True)))
+        # 定时维护：自动归档已完成任务、检查关注条件（启动 5 秒后第一次，之后每 10 分钟看一次是否到期）
+        self._after_maintenance = self.root.after(5000, self._maintenance_tick)
         # 为旧记录补简繁/语言归类（只读本地文本，不联网）
         self._after_startup.append(self.root.after(1800, lambda: self.run_async(
             self.ctx.db.backfill_language_classified, on_done=self._after_language_backfill,
@@ -361,6 +365,28 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         self._update_notice_badge()
         self.status_vars = self.statusbar.vars
         self.page_container.pack(fill="both", expand=True, padx=22, pady=(18, 12))
+
+    MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000
+
+    def _maintenance_tick(self) -> None:
+        """低频后台维护：归档队列里过期的已完成任务；到期的关注条件检查新书。各自出错互不影响。"""
+        self._after_maintenance = None
+        if self._closing:
+            return
+        try:
+            self.archive_finished_tasks()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("自动归档失败：%s", exc)
+        try:
+            check = getattr(self, "check_due_watches", None)
+            if check is not None:
+                check()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("关注检查失败：%s", exc)
+        try:
+            self._after_maintenance = self.root.after(self.MAINTENANCE_INTERVAL_MS, self._maintenance_tick)
+        except tk.TclError:
+            self._after_maintenance = None
 
     def toast(self, message: str, kind: str = "info", action=None) -> None:
         """不打断操作的浮动提示；需要阅读细节或做决定时仍使用对话框。action=(文字, 回调) 加一个链接。"""
@@ -1300,7 +1326,8 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self._toast.hide()   # 取消自动隐藏计时，避免窗口销毁后回调报错
         for after_id in [self._after_poll, self._after_status, self._after_tray,
                          getattr(self, '_after_newbooks_refresh', None),
-                         getattr(self, '_marker_after', None), *self._after_startup]:
+                         getattr(self, '_marker_after', None), getattr(self, '_after_maintenance', None),
+                         *self._after_startup]:
             if after_id:
                 try:
                     self.root.after_cancel(after_id)

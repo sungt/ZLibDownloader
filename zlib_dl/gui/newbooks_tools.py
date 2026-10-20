@@ -27,12 +27,18 @@ def set_sort(host, choice):
     apply_local(host)
 
 
-def build_tools(host, parent, before):
+def build_tools(host, parent, before, panel=None):
+    """本页筛选控件放进 panel（“筛选与设置”折叠面板）；选择相关按钮并入下载那一行（before）。"""
     from .flow_toolbar import FlowToolbar
-    frame = FlowToolbar(parent)
-    frame.pack(fill='x', before=before, pady=(0, 4))
-    search = frame.group()
-    ttk.Label(search, text='本页查找：').pack(side='left')
+    if panel is None:
+        frame = FlowToolbar(parent)
+        frame.pack(fill='x', before=before, pady=(0, 4))
+        group_style = {}
+    else:
+        frame = panel
+        group_style = {'style': 'Panel.TFrame'}
+    search = frame.group(**group_style)
+    ttk.Label(search, text='本页查找', style='Panel.TLabel' if panel is not None else 'TLabel').pack(side='left', padx=(6, 4))
     host.newbooks_keyword = tk.StringVar(master=host.root)
     entry = ttk.Entry(search, textvariable=host.newbooks_keyword, width=10)
     entry.pack(side='left')
@@ -48,15 +54,18 @@ def build_tools(host, parent, before):
     host.newbooks_min_size, host.newbooks_max_size = tk.StringVar(master=host.root), tk.StringVar(master=host.root)
     host.newbooks_year_filter = tk.StringVar(master=host.root, value='全部')
     host.newbooks_hide_downloaded = tk.BooleanVar(master=host.root, value=False)
-    frame.add(ttk.Checkbutton(frame, text='隐藏本地可用', variable=host.newbooks_hide_downloaded, command=lambda: apply_local(host)))
+    frame.add(ttk.Checkbutton(frame, text='隐藏本地可用', variable=host.newbooks_hide_downloaded, command=lambda: apply_local(host),
+                              style='Panel.TCheckbutton' if panel is not None else 'TCheckbutton'))
     frame.add(action_button(frame, text='更多筛选', command=lambda: show_local_filters(host)))
     frame.add(action_button(frame, text='应用本页', icon='search', command=lambda: apply_local(host)))
-    selection = FlowToolbar(parent)
-    selection.pack(fill='x', before=host.newbooks_table.frame, pady=(0, 4))
+    if panel is None:
+        selection = FlowToolbar(parent)
+        selection.pack(fill='x', before=host.newbooks_table.frame, pady=(0, 4))
+    else:
+        selection = before   # 与“开始下载 / 版本”同一行
     def make(text, command, **kwargs):
         return selection.add(action_button(selection, text=text, command=command, **kwargs))
     make('全选本页', lambda: host.newbooks_checks.select_all())
-    host.newbooks_clear_button = make('取消选择', lambda: host.newbooks_checks.clear(), state='disabled')
     select_menu = host.newbooks_selection_menu = tk.Menu(host.root, tearoff=False)
     select_menu.add_command(label='全选 PDF', command=lambda: select_format(host, 'pdf'))
     select_menu.add_command(label='全选 EPUB', command=lambda: select_format(host, 'epub'))
@@ -67,15 +76,24 @@ def build_tools(host, parent, before):
             select_menu.grab_release()
     select_button = make('选择格式 ▾', popup_selection)
     host.newbooks_selection_var = tk.StringVar(master=host.root, value='本页已选 0 本')
-    selection.add(ttk.Label(selection, textvariable=host.newbooks_selection_var))
-    host.newbooks_detail_button = make('详情', host._newbooks_detail)
-    make('暂存清单', lambda: host.stage_books(host._selected_newbooks()))
+    # 已选计数和只对勾选书目有效的按钮放一组：没勾选时整组收起，一行放得下
+    group = host.newbooks_selected_tools = selection.group()
+    ttk.Label(group, textvariable=host.newbooks_selection_var, style='Info.TLabel').pack(side='left', padx=(4, 6))
+    host.newbooks_clear_button = action_button(group, text='取消选择', command=lambda: host.newbooks_checks.clear(), state='disabled')
+    host.newbooks_clear_button.pack(side='left', padx=(0, 5))
+    host.newbooks_detail_button = action_button(group, text='详情', command=host._newbooks_detail)
+    host.newbooks_detail_button.pack(side='left', padx=(0, 5))
+    action_button(group, text='暂存清单', command=lambda: host.stage_books(host._selected_newbooks())).pack(side='left')
+    if panel is not None:
+        selection.show(group, False)
     def changed():
         count = len(host.newbooks_table.selected())
         host.newbooks_selection_var.set('本页已选 %d 本' % count)
         host.newbooks_clear_button.configure(state='normal' if count else 'disabled')
         host.newbooks_download_actions.set_count(count)
         host.newbooks_detail_button.configure(state='normal' if count or host.newbooks_table.tree.focus() in host._newbooks_books else 'disabled')
+        if panel is not None:
+            selection.show(group, bool(count))
         selection.refresh()
     host.newbooks_checks = CheckSelection(host.newbooks_table, mode=lambda: host.ctx.settings.selection_click_mode, changed=changed)
     host._newbooks_raw_page = None

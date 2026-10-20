@@ -28,7 +28,7 @@ def choice_value(field, label):
 
 EXTRA_FIELDS = ('filename_template', 'after_download_action', 'calibre_library', 'after_download_command', 'font_size', 'density', 'compact_nav', 'selection_click_mode', 'double_line_rows',
     'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'douban_browser_recovery', 'confirm_delete_files',
-    'speed_limit_kbps', 'double_click_action')
+    'speed_limit_kbps', 'double_click_action', 'queue_archive_days')
 
 
 def snapshot(host):
@@ -177,6 +177,9 @@ def build_settings(host, parent):
               '自定义命令：可用 {文件} {文件夹} {书名} {作者} {格式} {ID}，每个值自动加引号、不经命令解释器执行；'
               '例如 "C:\\Program Files\\Sigil\\Sigil.exe" {文件}', style='Muted.TLabel', wraplength=650,
               justify='left').grid(row=14, column=1, sticky='w', pady=(2, 8))
+    field(frame, 15, '队列中已完成任务保留天数（0–365，0 = 一直保留）', 'queue_archive_days', settings.queue_archive_days)
+    ttk.Label(frame, text='超过天数的已完成、已取消任务自动移出下载队列；下载历史、本地书库和文件都不受影响。',
+              style='Muted.TLabel', wraplength=650, justify='left').grid(row=16, column=1, sticky='w', pady=(2, 8))
     frame=frames['网络']
     proxy = field(frame, 0, '代理（http / https / socks5 / socks5h）', 'proxy', settings.proxy, width=45)
     proxy.configure(show='*')
@@ -334,7 +337,7 @@ def save_settings(host, *, on_saved=None):
         values = snapshot(host)
         numbers = {'max_concurrent': (1,3), 'timeout': (5,300), 'retries': (0,10), 'cache_ttl': (0,86400),
             'font_size': (9,16), 'cover_cache_mb': (20,500), 'cover_cache_days': (1,365),
-            'speed_limit_kbps': (0, 100 * 1024)}
+            'speed_limit_kbps': (0, 100 * 1024), 'queue_archive_days': (0, 365)}
         for key, (low, high) in numbers.items():
             values[key] = int(values[key])
             if not low <= values[key] <= high:

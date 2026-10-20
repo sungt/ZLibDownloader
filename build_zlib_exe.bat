@@ -16,8 +16,14 @@ echo [1/4] Installing locked dependencies...
 python -m pip install -r requirements-zlib-build.txt || goto :error
 echo [2/4] Running ZLibrary regression tests...
 rem Stop here if any test fails, so a broken build never ships.
+rem Tests run in parallel processes; failures are re-run once in a single process before the build is stopped.
+rem Set ZLIB_SERIAL_TESTS=1 to run everything in one process (slowest, most conservative).
 if not exist zlib-build mkdir zlib-build
-python -m unittest discover -s tests/zlib -t . > zlib-build\test-log.txt 2>&1
+if "%ZLIB_SERIAL_TESTS%"=="1" (
+    python -m unittest discover -s tests/zlib -t . > zlib-build\test-log.txt 2>&1
+) else (
+    python run_tests.py --parallel > zlib-build\test-log.txt 2>&1
+)
 if errorlevel 1 goto :testfail
 echo Tests passed. Log: zlib-build\test-log.txt
 echo [3/4] Building ZLibrary only (onedir)...

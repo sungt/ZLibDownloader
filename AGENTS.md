@@ -25,6 +25,8 @@ python -m unittest discover -s tests/zlib -t .
 ```
 
 - 必须全部通过（GUI 用例在无图形环境用 `xvfb-run -a` 运行）；改过多线程或定时器相关代码时连跑两遍。
+- 打包脚本用 `python run_tests.py --parallel` 多进程跑全量（失败项单进程重跑一次）；交付前在本地仍要单进程全量通过一遍，避免把真实失败藏在“重跑通过”里。
+- 依赖下载线程状态的 GUI 用例，开头先 `self.ctx.downloads.stop(timeout=1)`：任务刚加入时是“等待”，线程可能抢先改成“等待账户”。
 - 日常提交前可以先跑 `python run_tests.py --fast`（无 Tk 的核心/发布一致性子集，约半分钟）；打包/交付前仍必须跑全量。CI（`.github/workflows/tests.yml`）会在 push/PR 时自动跑快速子集与 Linux/Windows 全量。
 - 版本号改动要五处同步（`python bump_version.py 1.12.0`，构建日期一并写进 config 的 `BUILD_DATE`），`tests/zlib/test_release.py` 会校验：
   `zlib_dl/config.py` 的 `APP_VERSION` 与 `BUILD_DATE`、`docs/version.json`、`README_ZLIB.txt` 第一行、

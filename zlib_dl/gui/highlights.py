@@ -13,6 +13,12 @@ from .. import config
 from .widgets import action_button
 
 RELEASE_HIGHLIGHTS = {
+    "1.25.0": [
+        "关注作者 / 关键词：书目右键“关注作者”，每天按最新收录检查一次，出现新书就提醒，可自动加入待开始队列。",
+        "按书名清单批量匹配：粘贴豆列、书单或表格里的书名，逐行挑出最佳版本（EPUB 优先），一致的自动勾选。",
+        "最近收录工具栏压成两行、搜索操作条压成一行；图书详情改为大封面加两栏信息的新版式。",
+        "删除队列任务或下载历史后可在提示条“撤销”；完成超过 7 天的任务自动移出队列，历史保留。",
+    ],
     "1.24.0": [
         "首页重新排版：问候与快捷搜索、带图标的指标卡片、三步入门引导，最近下载 / 收录可一键查看全部。",
         "下载按钮合并为一个“开始下载 N 本”：单击即开始下载并留在本页，提示里可点“查看队列”；右键可加入待开始。",
@@ -93,7 +99,11 @@ def show_release_highlights(app, version: str = ""):
     ttk.Label(body, text="%s v%s 更新亮点" % (config.APP_NAME, version), style="Heading.TLabel").pack(anchor="w")
     ttk.Label(body, text="本次启动只提示一次；完整改动见“更新记录”。", style="Muted.TLabel").pack(anchor="w", pady=(4, 10))
     for item in items:
-        ttk.Label(body, text="•  " + item, wraplength=540, justify="left").pack(anchor="w", pady=3)
+        # 圆点与文字分两列：放在同一个标签里时，Tk 会在“•”后的空格处断行，圆点单独留在上一行
+        row = ttk.Frame(body)
+        row.pack(anchor="w", fill="x", pady=3)
+        ttk.Label(row, text="•").pack(side="left", anchor="n", padx=(0, 8))
+        ttk.Label(row, text=item, wraplength=520, justify="left").pack(side="left", anchor="w")
     buttons = ttk.Frame(body)
     buttons.pack(fill="x", pady=(14, 0))
     action_button(buttons, text="查看完整更新记录", icon="book",

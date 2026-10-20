@@ -299,10 +299,13 @@ class HistoryMixin:
         if not messagebox.askyesno("删除记录", "确定删除选中的 %d 条历史记录吗？\n（只删除记录，不删除文件）" % len(entries),
                                    parent=self.root):
             return
+        from .undo import offer_history_undo
+        rows = self.ctx.db.history_rows([entry.id for entry in entries])
         for entry in entries:
             self.ctx.db.delete_history(entry.id)
         log.info("已删除 %d 条下载历史", len(entries))
         self.refresh_history()
+        offer_history_undo(self, rows)
 
     def _history_delete_shortcut(self, event=None):
         """历史列表按 Del：删除勾选行；未勾选时删除点击（焦点）行。不弹确认。"""
@@ -310,11 +313,14 @@ class HistoryMixin:
                    if iid in self._history_entries]
         if not entries:
             return "break"
+        from .undo import offer_history_undo
+        rows = self.ctx.db.history_rows([entry.id for entry in entries])
         for entry in entries:
             self.ctx.db.delete_history(entry.id)
         log.info("已删除 %d 条下载历史", len(entries))
         self.refresh_history()
         self._refresh_home_recent()
+        offer_history_undo(self, rows)
         return "break"
 
     def _history_clear(self) -> None:

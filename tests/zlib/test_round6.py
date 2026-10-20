@@ -180,6 +180,8 @@ class Round6GuiTest(unittest.TestCase):
 
     def test_queue_jump_lands_below_finished_and_after_downloading(self):
         """插队任务显示在已完成记录之下、正在下载的任务之后，而不是整个列表的最上面。"""
+        self.ctx.downloads.stop(timeout=1)   # 同上：避免下载线程抢先改写刚加入任务的状态
+
         def task(number, status):
             book = Book(id=str(number), hash="h%d" % number, title="书%d" % number, author="甲", extension="epub")
             item = self.ctx.downloads.prepare_task(book)
@@ -204,6 +206,9 @@ class Round6GuiTest(unittest.TestCase):
     def test_queue_keeps_finished_above_active_even_with_legacy_jump_priority(self):
         """旧版插队留下的低优先级不能把正在下载 / 等待的任务顶到已完成记录上面，
         未完成任务统一排在窗口底部，进入队列页自动滚动到底部就能看到。"""
+        # 先停下真实下载线程：任务刚加入时是“等待”，线程可能抢先把它改成“等待账户”，结果随线程先后变化
+        self.ctx.downloads.stop(timeout=1)
+
         def task(number, status):
             book = Book(id=str(number), hash="h%d" % number, title="书%d" % number, author="甲", extension="epub")
             item = self.ctx.downloads.prepare_task(book)

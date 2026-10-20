@@ -265,6 +265,24 @@ class DownloadQueue:
                 self.db.delete_task(task_id)
         return len(ids)
 
+    def archive_finished(self, cutoff: str) -> List[str]:
+        """移出“完成时间早于 cutoff”的已完成 / 已取消 / 已跳过任务，返回被移出的任务 ID。
+
+        cutoff 为 "YYYY-MM-DD HH:MM:SS"（与任务时间戳同格式，可直接按字符串比较）。
+        只动队列与任务表：下载历史、书库与文件都不受影响；“记录待修复”的任务不会被移出。
+        """
+        finished = (TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value, TaskStatus.SKIPPED.value)
+        with self._cond:
+            ids = [t.id for t in self._tasks.values()
+                   if t.status in finished and (t.completed_at or t.updated_at or t.created_at or "9999") < cutoff]
+            for task_id in ids:
+                self._tasks.pop(task_id, None)
+            self._cond.notify_all()
+        for task_id in ids:
+            if self.db is not None:
+                self.db.delete_task(task_id)
+        return ids
+
     def clear_failed(self) -> int:
         """清空失败记录（不影响已完成/取消的任务与已下载文件、历史记录）。"""
         with self._cond:
@@ -493,6 +511,17 @@ class DownloadManager(DownloadControlsMixin):
 
     def clear_finished(self) -> int:
         return self.queue.clear_finished()
+
+    def archive_finished(self, days: int, *, now=None) -> int:
+        """自动归档：已完成超过 days 天的任务移出队列（下载历史保留）。days <= 0 时不做任何事。"""
+        if days <= 0:
+            return 0
+        from datetime import datetime, timedelta
+        cutoff = ((now or datetime.now()) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        ids = self.queue.archive_finished(cutoff)
+        if ids:
+            log.info("自动归档：%d 个完成超过 %d 天的任务已移出队列（下载历史保留）", len(ids), days)
+        return len(ids)
 
     def clear_failed(self) -> int:
         """清空失败记录：失败原因分类统计随之清零，已下载文件与历史记录不受影响。"""

@@ -64,57 +64,66 @@ class NewBooksMixin:
         from .flow_toolbar import FlowToolbar, FilterSummary
         from .download_controls import DownloadControls
         from .newbooks_tools import choose_languages, build_tools, more_menu
+        # 工具栏两行：第一行“刷新 + 服务器筛选（年份、语言）+ 筛选与设置 + 更多操作”，
+        # 第二行“下载 + 选择”。本页查找、格式、排序、组合语言、离线、自动刷新等收进“筛选与设置”面板，
+        # 以前五行工具栏在最小窗口下只给表格留 7 行。
         toolbar = FlowToolbar(parent)
-        toolbar.pack(fill='x', pady=(0, 4))
+        toolbar.pack(fill='x', pady=(0, 6))
         toolbar.add(ttk.Label(toolbar, text='最近收录', style='Heading.TLabel'))
         self.newbooks_refresh_button = toolbar.add(action_button(toolbar, text='刷新收录', icon='refresh', role='primary',
             command=lambda: self.refresh_newbooks(force=True)))
-        auto = toolbar.group()
-        self.newbooks_auto_var = tk.BooleanVar(master=self.root, value=bool(self.ctx.settings.newbooks_auto_refresh))
-        self.newbooks_auto_minutes = tk.StringVar(master=self.root, value=str(int(self.ctx.settings.newbooks_auto_refresh or 10)))
-        ttk.Checkbutton(auto, text='自动刷新', variable=self.newbooks_auto_var, command=self._apply_newbooks_auto_refresh).pack(side='left')
-        self.newbooks_auto_spin = ttk.Spinbox(auto, from_=1, to=1440, width=5, textvariable=self.newbooks_auto_minutes)
-        self.newbooks_auto_spin.pack(side='left', padx=3)
-        self.newbooks_auto_spin.bind('<Return>', self._apply_newbooks_auto_refresh)
-        self.newbooks_auto_spin.bind('<FocusOut>', self._apply_newbooks_auto_refresh)
-        ttk.Label(auto, text='分钟').pack(side='left')
-        toolbar.add(action_button(toolbar, text='刷新记录', icon='file', command=self.show_refresh_log))
-        toolbar.add(action_button(toolbar, text='显示列', command=lambda: self.newbooks_table.show_columns_menu()))
-        filters = FlowToolbar(parent)
-        filters.pack(fill='x', pady=(0, 5))
-        years = filters.group()
-        ttk.Label(years, text='出版年份：').pack(side='left')
+        years = toolbar.group()
+        ttk.Label(years, text='年份').pack(side='left', padx=(6, 4))
         saved_filter = self.ctx.settings.newbooks_filter
         self.newbooks_year_from = tk.StringVar(master=self.root, value=str(saved_filter.get('start', date.today().year - 1)))
         self.newbooks_year_to = tk.StringVar(master=self.root, value=str(saved_filter.get('end', date.today().year)))
         for index, var in enumerate((self.newbooks_year_from, self.newbooks_year_to)):
             if index:
                 ttk.Label(years, text='至').pack(side='left', padx=4)
-            box = ttk.Spinbox(years, from_=1, to=9999, width=6, textvariable=var)
+            box = ttk.Spinbox(years, from_=1, to=9999, width=5, textvariable=var)
             box.pack(side='left')
             box.bind('<Return>', lambda event: self.refresh_newbooks(force=False, source='filter'))
-        language = filters.group()
-        ttk.Label(language, text='语言：').pack(side='left')
+        language = toolbar.group()
+        ttk.Label(language, text='语言').pack(side='left', padx=(6, 4))
         saved_language = saved_filter.get('language', '简繁中文')
         self.newbooks_language_var = tk.StringVar(master=self.root,
             value=saved_language if saved_language in _LANGUAGE_LABEL_TO_CODE or saved_language == '组合语言' else '简繁中文')
-        combo = ttk.Combobox(language, textvariable=self.newbooks_language_var, width=10, state='readonly', values=list(_LANGUAGE_LABEL_TO_CODE))
+        combo = ttk.Combobox(language, textvariable=self.newbooks_language_var, width=9, state='readonly', values=list(_LANGUAGE_LABEL_TO_CODE))
         combo.pack(side='left')
         combo.bind('<<ComboboxSelected>>', lambda event: self.refresh_newbooks(force=False, source='filter'))
-        filters.add(action_button(filters, text='组合语言', icon='language', command=lambda: choose_languages(self)))
-        filters.add(action_button(filters, text='应用筛选', icon='check', command=lambda: self.refresh_newbooks(force=False, source='filter')))
-        filters.add(action_button(filters, text='离线', icon='book', command=lambda: self.refresh_newbooks(force=False, offline=True, source='offline')))
+        self.newbooks_tools_var = tk.StringVar(master=self.root, value='筛选 ▾')
+        self.newbooks_tools_button = toolbar.add(action_button(toolbar, textvariable=self.newbooks_tools_var, icon='sort',
+                                                               command=self._toggle_newbooks_tools))
+        more = toolbar.add(action_button(toolbar, text='更多操作', command=lambda: more_menu(self, more)))
+
+        # 折叠面板：服务器条件的补充操作 + 本页筛选 + 自动刷新（build_tools 往 panel 里加本页筛选控件）
+        panel = self.newbooks_tools_panel = FlowToolbar(parent, style='Panel.TFrame', padding=(10, 6))
+        panel.add(action_button(panel, text='组合语言', icon='language', command=lambda: choose_languages(self)))
+        panel.add(action_button(panel, text='应用筛选', icon='check', command=lambda: self.refresh_newbooks(force=False, source='filter')))
+        panel.add(action_button(panel, text='离线', icon='book', command=lambda: self.refresh_newbooks(force=False, offline=True, source='offline')))
+        auto = panel.group(style='Panel.TFrame')
+        self.newbooks_auto_var = tk.BooleanVar(master=self.root, value=bool(self.ctx.settings.newbooks_auto_refresh))
+        self.newbooks_auto_minutes = tk.StringVar(master=self.root, value=str(int(self.ctx.settings.newbooks_auto_refresh or 10)))
+        ttk.Checkbutton(auto, text='自动刷新', variable=self.newbooks_auto_var, style='Panel.TCheckbutton',
+                        command=self._apply_newbooks_auto_refresh).pack(side='left')
+        self.newbooks_auto_spin = ttk.Spinbox(auto, from_=1, to=1440, width=5, textvariable=self.newbooks_auto_minutes)
+        self.newbooks_auto_spin.pack(side='left', padx=3)
+        self.newbooks_auto_spin.bind('<Return>', self._apply_newbooks_auto_refresh)
+        self.newbooks_auto_spin.bind('<FocusOut>', self._apply_newbooks_auto_refresh)
+        ttk.Label(auto, text='分钟', style='Panel.TLabel').pack(side='left')
+        panel.add(action_button(panel, text='刷新记录', icon='file', command=self.show_refresh_log))
+        panel.add(action_button(panel, text='显示列', command=lambda: self.newbooks_table.show_columns_menu()))
+
         actions = FlowToolbar(parent)
         actions.pack(fill='x', pady=(0, 5))
         self.newbooks_download_actions = actions.add(DownloadControls(actions, self,
             lambda planned, jump: self._newbooks_add(not planned, jump=jump), enabled=False))
         self.newbooks_download_button = self.newbooks_download_actions.start
         mode = actions.group()
-        ttk.Label(mode, text='下载版本：').pack(side='left')
+        ttk.Label(mode, text='版本').pack(side='left', padx=(4, 4))
         self.newbooks_download_mode_var = tk.StringVar(master=self.root, value=config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
-        ttk.Combobox(mode, textvariable=self.newbooks_download_mode_var, state='readonly', width=18,
+        ttk.Combobox(mode, textvariable=self.newbooks_download_mode_var, state='readonly', width=14,
                      values=list(config.DOWNLOAD_MODES.values())).pack(side='left')
-        more = actions.add(action_button(actions, text='更多操作', icon='settings', command=lambda: more_menu(self, more)))
         self.newbooks_table = DataTable(parent, columns=[('checked', '选择', 44), *NEW_BOOK_COLUMNS], height=18,
                                         on_double_click=self._newbooks_double_click)
         for column, label in self.NEWBOOK_HEADER_SORT.items():
@@ -132,13 +141,24 @@ class NewBooksMixin:
         self._newbooks_page = 1
         self._newbooks_request_id = 0
         self._newbooks_applied_filter = None
-        build_tools(self, parent, actions)
+        build_tools(self, parent, actions, panel=panel)
         self.newbooks_filter_summary = FilterSummary(parent, command=self.reset_newbooks_filters)
         self.newbooks_filter_summary.clear.configure(text='恢复默认筛选')
         self.newbooks_filter_summary.pack(fill='x', before=actions, pady=(0, 4))
         self._after_newbooks_refresh = None
         self.newbooks_auto_spin.configure(state='normal' if self.newbooks_auto_var.get() else 'disabled')
         self._schedule_newbooks_auto_refresh()
+
+    def _toggle_newbooks_tools(self, show=None):
+        """展开 / 收起“筛选与设置”面板（位于第一行工具栏下方）。"""
+        panel = self.newbooks_tools_panel
+        visible = bool(panel.winfo_manager())
+        show = (not visible) if show is None else bool(show)
+        if show and not visible:
+            panel.pack(fill='x', pady=(0, 6), after=panel.master.pack_slaves()[0])
+        elif not show and visible:
+            panel.pack_forget()
+        self.newbooks_tools_var.set('筛选 ▴' if show else '筛选 ▾')
 
     def reset_newbooks_filters(self):
         from .newbooks_tools import clear_local_filters

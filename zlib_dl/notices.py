@@ -22,6 +22,7 @@ KINDS = {
     "failed": "失败",
     "quota": "额度",
     "newbooks": "收录",
+    "watch": "关注",
     "info": "提示",
 }
 

@@ -86,9 +86,11 @@ class SearchMixin:
         self.search_filter_summary = FilterSummary(parent, command=self.reset_search_filters)
         self.search_filter_summary.pack(fill='x', pady=(0, 5))
 
-        bar = self.search_action_bar = ttk.Frame(parent, style='Bar.TFrame', padding=(8, 5))
+        # 操作条只占一行：未勾选时只有“全选本页 / 全选 PDF / 全选 EPUB / 跨页清单 / 更多操作”，
+        # 勾选后再换成下载、复制、详情等批量操作（窄窗口下才换行）。以前固定两行，没选书也占地方。
+        bar = self.search_action_bar = ttk.Frame(parent, style='Bar.TFrame', padding=(8, 4))
         bar.pack(fill='x', pady=(0, 6))
-        top = self.search_bar_top = FlowToolbar(bar, style='BarInner.TFrame')
+        top = self.search_bar_top = self.search_bar_row = FlowToolbar(bar, style='BarInner.TFrame')
         top.pack(fill='x')
         self.search_all_var = tk.IntVar(master=self.root, value=0)
         self.search_all_check = ttk.Checkbutton(top, text='全选本页', variable=self.search_all_var,
@@ -96,14 +98,7 @@ class SearchMixin:
         top.add(self.search_all_check)
         self.search_selection_var = tk.StringVar(master=self.root, value='本页已选 0 本')
         self.search_selection_label = top.add(ttk.Label(top, textvariable=self.search_selection_var, style='BarCount.TLabel'))
-        self.search_detail_button = top.add(action_button(top, text='详情', icon='book', command=self.open_selected_detail))
-        top.add(action_button(top, text='暂存清单', icon='queue', command=lambda: self.stage_books(self._selected_search_books())))
-        self._book_basket = self.load_book_basket()
-        self.basket_count_var = tk.StringVar(master=self.root, value='跨页清单 %d 本' % len(self._book_basket))
-        top.add(action_button(top, textvariable=self.basket_count_var, command=self.show_book_basket))
-        self.search_more_button = top.add(action_button(top, text='更多操作', icon='settings', command=self.search_more_menu))
-        row = self.search_bar_row = FlowToolbar(bar, style='BarInner.TFrame')
-        row.pack(fill='x', pady=(4, 0))
+        row = top
         self.search_selected_actions = row.group(style='BarInner.TFrame')
         self.search_download_actions = DownloadControls(self.search_selected_actions, self,
             lambda planned, jump: self.download_selected_books(start_only=not planned, jump=jump), enabled=False)
@@ -113,14 +108,25 @@ class SearchMixin:
         self.search_copy_button.pack(side='left', padx=4)
         self.search_clear_button = action_button(self.search_selected_actions, text='取消选择', command=self.clear_search_selection)
         self.search_clear_button.pack(side='left', padx=4)
+        self.search_detail_button = action_button(self.search_selected_actions, text='详情', icon='book', command=self.open_selected_detail)
+        self.search_detail_button.pack(side='left', padx=4)
+        self.search_stage_button = action_button(self.search_selected_actions, text='暂存清单', icon='queue',
+                                                 command=lambda: self.stage_books(self._selected_search_books()))
+        self.search_stage_button.pack(side='left', padx=(4, 0))
         self.search_mode_tools = row.group(style='BarInner.TFrame')
-        ttk.Label(self.search_mode_tools, text='下载版本：').pack(side='left')
+        self.search_mode_label = ttk.Label(self.search_mode_tools, text='版本', style='BarLabel.TLabel')
+        self.search_mode_label.pack(side='left', padx=(2, 4))
         ttk.Combobox(self.search_mode_tools, textvariable=self.search_download_mode_var, values=list(config.DOWNLOAD_MODES.values()),
-                     width=18, state='readonly').pack(side='left')
+                     width=14, state='readonly').pack(side='left')
         self.search_format_tools = row.group(style='BarInner.TFrame')
         action_button(self.search_format_tools, text='全选 PDF', icon='file', underline=3, command=lambda: self.select_search_format('pdf')).pack(side='left', padx=(0, 4))
         action_button(self.search_format_tools, text='全选 EPUB', icon='book', underline=3, command=lambda: self.select_search_format('epub')).pack(side='left')
+        self._book_basket = self.load_book_basket()
+        self.basket_count_var = tk.StringVar(master=self.root, value='跨页清单 %d 本' % len(self._book_basket))
+        self.search_basket_button = top.add(action_button(top, textvariable=self.basket_count_var, command=self.show_book_basket))
+        self.search_more_button = top.add(action_button(top, text='更多操作', icon='settings', command=self.search_more_menu))
         self.search_idle_hint = row.add(ttk.Label(row, text='空格勾选 · Enter 打开详情', style='BarHint.TLabel'))
+        row.show(self.search_selection_label, False)
 
         self.search_table = DataTable(parent, columns=[('checked', '选择', 44), *BOOK_COLUMNS], height=17, on_double_click=self._search_double_click)
         self.search_table.frame.pack(fill='both', expand=True)
@@ -530,10 +536,15 @@ class SearchMixin:
             frame.configure(style=prefix + "Inner.TFrame")
         self.search_all_check.configure(style=prefix + ".TCheckbutton")
         self.search_selection_label.configure(style=prefix + "Count.TLabel")
-        self.search_bar_row.show(self.search_idle_hint, not active)
-        self.search_bar_row.show(self.search_format_tools, not active)
-        self.search_bar_row.show(self.search_selected_actions, active)
-        self.search_bar_row.show(self.search_mode_tools, active)
+        self.search_mode_label.configure(style=prefix + "Label.TLabel")
+        row = self.search_bar_row
+        row.show(self.search_idle_hint, not active)
+        row.show(self.search_format_tools, not active)
+        row.show(self.search_selected_actions, active)
+        row.show(self.search_mode_tools, active)
+        row.show(self.search_selection_label, active)
+        # 勾选后“暂存清单”就在旁边，跨页清单入口暂时收起（更多操作里仍可打开），保证一行放得下
+        row.show(self.search_basket_button, not active)
 
     def _toggle_search_book(self, iid: str) -> None:
         tree = self.search_table.tree

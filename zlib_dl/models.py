@@ -480,6 +480,7 @@ class Settings:
     language_filter: str = config.LANGUAGE_ALL
     max_concurrent: int = 1
     speed_limit_kbps: int = 0      # 全局下载限速（KB/s），0 = 不限速
+    queue_archive_days: int = 7    # 已完成任务在队列里保留的天数，超过自动移出（历史保留）；0 = 一直保留
     network_timeout: float = config.DEFAULT_TIMEOUT
     max_retries: int = config.DOWNLOAD_RETRIES
     proxy: str = ""
@@ -532,6 +533,7 @@ class Settings:
     show_batch_plan: bool = True
     recent_searches: List[str] = field(default_factory=list)
     saved_searches: List[Dict[str, Any]] = field(default_factory=list)
+    watches: List[Dict[str, Any]] = field(default_factory=list)   # 关注作者 / 关键词（见 watches.py）
     cover_cache_mb: int = 100
     cover_cache_days: int = 30
     douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
@@ -564,6 +566,10 @@ class Settings:
             data["speed_limit_kbps"] = max(0, min(100 * 1024, int(data.get("speed_limit_kbps", 0) or 0)))
         except (TypeError, ValueError):
             data["speed_limit_kbps"] = 0
+        try:
+            data["queue_archive_days"] = max(0, min(365, int(data.get("queue_archive_days", 7))))
+        except (TypeError, ValueError):
+            data["queue_archive_days"] = 7
         try:
             data["network_timeout"] = max(5.0, float(data.get("network_timeout", config.DEFAULT_TIMEOUT)))
         except (TypeError, ValueError):
@@ -663,6 +669,8 @@ class Settings:
             if not isinstance(data.get(key), list):
                 data[key] = []
             data[key] = data[key][:50]
+        from .watches import normalize_watches
+        data["watches"] = normalize_watches(data.get("watches"))
         data["queue_status_filter"] = str(data.get("queue_status_filter") or "全部")
         data["queue_year_filter"] = str(data.get("queue_year_filter") or "全部")
         return cls(**data)

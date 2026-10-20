@@ -158,6 +158,8 @@ class QueueMixin:
         ids = [iid[len("task-"):] for iid in deletion_rows(self.queue_table) if iid.startswith("task-")]
         if not ids:
             return "break"
+        from .undo import offer_task_undo, snapshot_tasks
+        snapshot = snapshot_tasks(self, ids)
         failures = []
         for task_id in ids:
             try:
@@ -170,6 +172,8 @@ class QueueMixin:
         if failures:
             messagebox.showerror("从队列移出", "%d 个任务未能移出，请检查数据目录权限或磁盘空间后重试。" % len(failures),
                                  parent=self.root)
+        else:
+            offer_task_undo(self, snapshot)
         return "break"
 
     def _reload_queue_table(self) -> None:
@@ -326,6 +330,8 @@ class QueueMixin:
         if not messagebox.askyesno("从队列移出", "确定从队列移出这 %d 个任务吗？\n正在下载的任务将取消；已下载文件、书库及历史记录保留。" % len(ids),
                                    parent=self.root):
             return
+        from .undo import offer_task_undo, snapshot_tasks
+        snapshot = snapshot_tasks(self, ids)
         failures = []
         for task_id in ids:
             try:
@@ -337,6 +343,8 @@ class QueueMixin:
         self._refresh_book_download_markers()
         if failures:
             messagebox.showerror('从队列移出', '%d 个任务未能移出，请检查数据目录权限或磁盘空间后重试。' % len(failures), parent=self.root)
+        else:
+            offer_task_undo(self, snapshot)
 
     def retry_failed_tasks(self) -> None:
         selected = self._selected_task_ids()
@@ -350,6 +358,14 @@ class QueueMixin:
         self._reload_queue_table()
         if count == 0:
             self.toast("没有已完成或已取消的任务", 'info')
+
+    def archive_finished_tasks(self) -> int:
+        """按设置的保留天数把过期的已完成任务移出队列（下载历史保留）。返回移出数量。"""
+        days = int(getattr(self.ctx.settings, 'queue_archive_days', 7) or 0)
+        count = self.ctx.downloads.archive_finished(days)
+        if count:
+            self._reload_queue_table()
+        return count
 
     def clear_failed_tasks(self) -> None:
         """清空失败记录：只动队列/任务表，已下载文件与下载历史不受影响。"""

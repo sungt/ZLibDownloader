@@ -327,6 +327,8 @@ class BookActionsMixin:
         command('打开豆瓣链接', 'external', lambda: self.open_douban_page(clicked))
         command('按书名搜索', 'search', lambda: self.search_by_book_title(clicked),
                 state='normal' if (clicked.title or '').strip() else 'disabled')
+        command('关注作者（有新书时提醒）', 'bell', lambda: self.follow_author(clicked),
+                state='normal' if (clicked.author or '').strip() else 'disabled')
         command("复制书名", "copy", lambda: self._copy_book_titles(chosen))
         command("复制作者", "copy", lambda: self._copy_book_authors(chosen))
         command("复制书目链接", "copy", lambda: self._copy_book_links(chosen))

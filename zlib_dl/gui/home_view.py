@@ -447,12 +447,15 @@ class HomeMixin:
                     continue
         if not entry_ids:
             return "break"
+        from .undo import offer_history_undo
+        rows = self.ctx.db.history_rows(entry_ids)
         for entry_id in entry_ids:
             self.ctx.db.delete_history(entry_id)
         log.info("已删除 %d 条下载历史", len(entry_ids))
         self._refresh_home_recent()
         if self.current_page == "history":
             self.refresh_history()
+        offer_history_undo(self, rows)
         return "break"
 
     # —— 统计卡片交互 ——
