@@ -327,6 +327,8 @@ class BookActionsMixin:
         command('打开豆瓣链接', 'external', lambda: self.open_douban_page(clicked))
         command('按书名搜索', 'search', lambda: self.search_by_book_title(clicked),
                 state='normal' if (clicked.title or '').strip() else 'disabled')
+        command('对比同书版本…', 'book', lambda: self.compare_book_versions(clicked),
+                state='normal' if (clicked.title or '').strip() and not str(clicked.id).startswith('local:') else 'disabled')
         command('关注作者（有新书时提醒）', 'bell', lambda: self.follow_author(clicked),
                 state='normal' if (clicked.author or '').strip() else 'disabled')
         command("复制书名", "copy", lambda: self._copy_book_titles(chosen))
@@ -387,6 +389,10 @@ class BookActionsMixin:
         finally:
             menu.grab_release()
         return "break"
+
+    def compare_book_versions(self, book):
+        from .version_compare import compare_versions_of
+        compare_versions_of(self, book)
 
     def _copy_book_titles(self, books):
         self._copy_book_field(books, "title")

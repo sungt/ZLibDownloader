@@ -46,7 +46,7 @@ def show_editor(host, records):
             tag_mode=TAG_MODES[mode.get()], read_state=None if state.get() == '不修改' else state.get())
         if edits:
             host._library_annotation_undo = edits
-            host.library_undo_button.configure(state='normal')
+            host.set_library_undo(True)
         dialog.destroy()
         host.refresh_library()
         host.toast('已修改 %d 本；可在书库点击“撤销标签修改”' % len(edits), 'success')

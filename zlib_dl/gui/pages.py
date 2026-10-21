@@ -15,6 +15,7 @@ class PageSpec:
     icon: str
     builder: str          # 主窗口上的构建方法名，签名 builder(parent_frame)
     section: str = ""     # 非空时，在该页导航按钮前显示分组标题
+    folded: bool = False  # 低频页面：收进侧栏“更多”里，展开后才显示
 
 
 PAGES = (
@@ -27,9 +28,11 @@ PAGES = (
     PageSpec("notices", "通知中心", "bell", "_build_notices_page"),
     PageSpec("accounts", "账户管理", "user", "_build_accounts_page", section="管理"),
     PageSpec("settings", "设置", "settings", "_build_settings_page"),
-    PageSpec("network", "网络诊断", "globe", "_build_network_page"),
-    PageSpec("logs", "日志", "file", "_build_logs_page"),
-    PageSpec("about", "帮助与关于", "book", "_build_about_page"),
+    # Ctrl+1…9 对应前 9 个页面：新页面加在设置之后，不打乱已有快捷键
+    PageSpec("stats", "下载统计", "history", "_build_stats_page", folded=True),
+    PageSpec("network", "网络诊断", "globe", "_build_network_page", folded=True),
+    PageSpec("logs", "日志", "file", "_build_logs_page", folded=True),
+    PageSpec("about", "帮助与关于", "book", "_build_about_page", folded=True),
 )
 
 # 兼容旧代码：[(key, label), ...]

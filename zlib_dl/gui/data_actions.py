@@ -34,7 +34,7 @@ class DataActionsMixin:
             return len(rows)
         self.run_async(work, on_done=lambda count: self.toast('已导出 %d 条匹配记录' % count, 'success'), name='导出历史')
 
-    def import_book_links(self):
+    def import_book_links(self, initial_text=''):
         dialog = tk.Toplevel(self.root)
         dialog.title('导入多条书目链接')
         dialog.transient(self.root)
@@ -75,12 +75,16 @@ class DataActionsMixin:
             action_button(controls, text=label, command=callback, role=role).pack(side='left', padx=3)
         action_button(controls, text='关闭', command=dialog.destroy).pack(side='right')
         self._import_dialog = {'dialog': dialog, 'text': text, 'table': table, 'preview': preview, 'enqueue': enqueue}
+        if initial_text:   # 主窗口 Ctrl+V 识别出的链接：直接填好并预览
+            text.insert('1.0', initial_text)
+            preview()
+        return dialog
 
     # —— ISBN 清单：逐个检索，预览后入队 ——
 
     ISBN_STATUS = {"found": "ISBN 一致", "guess": "请核对", "missing": "未找到", "error": "出错"}
 
-    def import_isbn_list(self):
+    def import_isbn_list(self, initial_text=''):
         import threading
         from ..isbn import MAX_BATCH, parse_isbn_list
         from ..netutil import human_size
@@ -93,6 +97,8 @@ class DataActionsMixin:
                   padding=12, wraplength=860, justify='left').pack(anchor='w')
         text = tk.Text(dialog, height=6, wrap='word')
         text.pack(fill='x', padx=12)
+        if initial_text:
+            text.insert('1.0', initial_text)
         table = DataTable(dialog, [('checked', '选择', 52), ('isbn', 'ISBN', 120), ('result', '结果', 80), ('title', '书名', 260),
                                    ('author', '作者', 120), ('year', '年份', 56), ('extension', '格式', 70), ('size', '大小', 80),
                                    ('note', '说明', 200)],

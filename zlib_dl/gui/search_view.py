@@ -409,42 +409,13 @@ class SearchMixin:
         self._refresh_book_download_markers()
 
     def show_version_picker(self, iid: str) -> None:
+        """合并版本的行：并排对比各版本（格式、大小、出版社、年份、豆瓣、本地、底本），选定后改为下载所选版本。"""
         group = self._search_groups.get(iid)
         if not group:
             return
-        from ..netutil import human_size
-        from .widgets import DataTable, language_label
-        dialog = tk.Toplevel(self.root)
-        dialog.title("选择版本")
-        dialog.transient(self.root)
-        dialog.geometry("820x360")
-        ttk.Label(dialog, text="「%s」共有 %d 个文件。选择后，这一行改为下载所选版本。" % (group[0].title, len(group)),
-                  padding=(16, 14, 16, 8), wraplength=780).pack(anchor="w")
-        table = DataTable(dialog, columns=[("extension", "格式", 70), ("size", "大小", 90), ("publisher", "出版社", 200),
-                                           ("year", "年份", 60), ("language", "语言", 100), ("book_id", "Book ID", 100)],
-                          height=8, show_tree=False)
-        table.frame.pack(fill="both", expand=True, padx=16)
-        rows = {}
-        for index, book in enumerate(group):
-            row_id = "v-%d" % index
-            rows[row_id] = book
-            table.add((book.display_extension, book.filesize_string or human_size(book.filesize), book.publisher,
-                       normalize_year(book.year), language_label(book), book.id), iid=row_id, tags=("odd",) if index % 2 else ())
-        table.tree.selection_set("v-0")
-        table.tree.focus("v-0")
-        self._version_dialog = dialog
-
-        def apply(event=None):
-            chosen = table.selected()
-            if chosen:
-                self.choose_search_version(iid, rows[chosen[0]])
-            dialog.destroy()
-        table.tree.bind("<Double-1>", apply)
-        controls = ttk.Frame(dialog, padding=16)
-        controls.pack(fill="x")
-        action_button(controls, text="使用所选版本", icon="check", role="primary", command=apply).pack(side="right")
-        action_button(controls, text="取消", command=dialog.destroy).pack(side="right", padx=8)
-        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        from .version_compare import show_version_compare
+        self._version_dialog = show_version_compare(self, group[0].title, list(group),
+                                                    on_choose=lambda book: self.choose_search_version(iid, book))
 
     # —— 当前页排序：移动现有行，保留选中项与封面 ——
 

@@ -273,7 +273,9 @@ class DatabaseManager(LibraryCatalogStore):
             for column, sql_type in (("cover", "TEXT DEFAULT ''"), ("tags", "TEXT DEFAULT ''"),
                                      ("read_state", "TEXT DEFAULT '未读'"), ("favorite", "INTEGER DEFAULT 0"),
                                      ("year", "TEXT DEFAULT ''"), ("isbn", "TEXT DEFAULT ''"),
-                                     ("publisher", "TEXT DEFAULT ''")):
+                                     ("publisher", "TEXT DEFAULT ''"),
+                                     # v1.28：EPUB 底本质量检查结果（JSON，见 epub_quality.py）；只新增可空列
+                                     ("quality", "TEXT DEFAULT ''")):
                 if column not in library_columns:
                     self._conn.execute("ALTER TABLE downloads ADD COLUMN %s %s" % (column, sql_type))
             if "publisher" not in {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}:
@@ -735,6 +737,40 @@ class DatabaseManager(LibraryCatalogStore):
                     config.LANGUAGE_ZH_HANS, config.LANGUAGE_ZH_HANT)).fetchone()
         return {"total": int(row[0] or 0), "hans": int(row[1] or 0), "hant": int(row[2] or 0)}
 
+    def download_report(self, *, since: str = "", top: int = 15) -> Dict[str, Any]:
+        """统计页：按月下载量、格式与语言分布、常下的作者和出版社（来自下载历史）。
+
+        since 为 "YYYY-MM-DD"（含），空 = 全部。作者取“;，,、”前的第一位；出版社为空的不计。
+        """
+        where, params = "", []
+        if since:
+            where, params = " WHERE downloaded_at >= ?", [str(since)]
+        with self._lock:
+            months = [(row[0], int(row[1]), int(row[2] or 0)) for row in self._conn.execute(
+                "SELECT substr(downloaded_at,1,7) AS month, COUNT(*), SUM(filesize) FROM history%s "
+                "GROUP BY month HAVING month<>'' ORDER BY month" % where, params)]
+            formats = [(row[0] or "未知", int(row[1])) for row in self._conn.execute(
+                "SELECT upper(COALESCE(NULLIF(extension,''),'未知')) AS ext, COUNT(*) FROM history%s "
+                "GROUP BY ext ORDER BY COUNT(*) DESC" % where, params)]
+            languages = [(row[0] or "", int(row[1])) for row in self._conn.execute(
+                "SELECT COALESCE(language_classified,'') AS lang, COUNT(*) FROM history%s "
+                "GROUP BY lang ORDER BY COUNT(*) DESC" % where, params)]
+            people = self._conn.execute("SELECT author, publisher FROM history%s" % where, params).fetchall()
+        import re as _re
+        from collections import Counter
+        authors, publishers = Counter(), Counter()
+        for author, publisher in people:
+            first = _re.split(r"[;；,，、/]| 著| 编| 译", str(author or "").strip())[0].strip()
+            if first:
+                authors[first] += 1
+            publisher = str(publisher or "").strip()
+            if publisher:
+                publishers[publisher] += 1
+        total = sum(count for _, count, _ in months)
+        return {"months": months, "formats": formats, "languages": languages,
+                "authors": authors.most_common(top), "publishers": publishers.most_common(top),
+                "total": total, "bytes": sum(size for _, _, size in months)}
+
     def backfill_language_classified(self) -> int:
         """为缺归类的书库和历史记录补语言/简繁归类；只填空值，返回更新行数。"""
         from .language import classify_language
@@ -815,13 +851,20 @@ class DatabaseManager(LibraryCatalogStore):
 
     def library(self, *, query="", extension="", favorite=False, read_state="", year_state="",
                 isbn="", year_from="", year_to="", min_size=0, max_size=0, limit=100, offset=0,
-                sort="", descending=False, group_field="", group_value="", tag="", origin=""):
+                sort="", descending=False, group_field="", group_value="", tag="", origin="", quality=""):
         """书库查询。除关键词/格式/阅读状态/年份三态外，还支持 ISBN、出版年区间与文件大小区间；
         点表头排序由 sort（列名白名单）/ descending 决定，默认仍按最新入库在前。"""
         clauses, params = [], []
         if tag:
             clauses.append('library_has_tag(tags,?)=1')
             params.append(str(tag))
+        if quality:
+            # 底本质量标签：JSON 里 labels 含该标签；“未检查”= 还没有结果
+            if quality == "未检查":
+                clauses.append("COALESCE(quality,'')=''")
+            else:
+                clauses.append("quality LIKE ? ESCAPE '\\'")
+                params.append('%"' + str(quality).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '"%')
         if origin:
             if origin not in ('local', 'download'):
                 raise ValueError('无效的书目来源')
@@ -872,6 +915,17 @@ class DatabaseManager(LibraryCatalogStore):
                 + _order_clause(sort, descending, LIBRARY_SORT_COLUMNS) + " LIMIT ? OFFSET ?",
                 (*params, max(1, int(limit)), max(0, int(offset)))).fetchall()
         return [dict(row) for row in rows], count
+
+    def set_quality(self, record_id: int, quality: str) -> None:
+        """写入一条书库记录的底本质量检查结果（JSON 字符串）。"""
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE downloads SET quality=? WHERE id=?", (str(quality or ""), int(record_id)))
+
+    def set_quality_for_file(self, file_path: str, quality: str) -> int:
+        """按文件路径写入（下载完成后用）；返回更新的行数。"""
+        with self._lock, self._conn:
+            cursor = self._conn.execute("UPDATE downloads SET quality=? WHERE file_path=?", (str(quality or ""), str(file_path)))
+            return cursor.rowcount
 
     def backfill_publishers(self, items) -> int:
         """只填出版社空值。来源为同一 ID/Hash 的本地任务和缓存，不推测出版社。"""

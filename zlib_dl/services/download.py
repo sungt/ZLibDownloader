@@ -865,11 +865,37 @@ class DownloadManager(DownloadControlsMixin):
             log.warning("更新账户额度失败：%s", exc)
         log.info("下载完成：%s → %s", task.title or task.id, file_path)
         self._start_post_action(task, file_path, settings)
+        self.start_quality_check(file_path)
         if self.db is not None:
             try:
                 self.db.prune_tasks()
             except Exception as exc:
                 log.warning("清理旧任务记录失败：%s", exc)
+
+    def start_quality_check(self, file_path: str, *, record_id: int = 0, on_done=None) -> bool:
+        """EPUB 底本质量检查（目录、封面、注释、简繁、扫描版）：后台线程执行，结果写进书库。"""
+        if self.db is None or not str(file_path).lower().endswith(".epub") or not os.path.isfile(file_path):
+            return False
+
+        def work():
+            from ..epub_quality import analyze_epub, dumps
+            try:
+                result = analyze_epub(file_path)
+            except Exception as exc:  # noqa: BLE001 - 检查失败只记一笔，不影响下载
+                result = {"error": str(exc)[:200], "labels": []}
+                log.debug("底本质量检查失败：%s（%s）", file_path, exc)
+            text = dumps(result)
+            try:
+                if record_id:
+                    self.db.set_quality(record_id, text)
+                else:
+                    self.db.set_quality_for_file(file_path, text)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("写入底本质量失败：%s", exc)
+            if on_done is not None:
+                on_done(file_path, result)
+        threading.Thread(target=work, name="zlib-quality", daemon=True).start()
+        return True
 
     def _start_post_action(self, task, file_path, settings) -> None:
         """下载完成后的 Calibre / 自定义命令：独立线程执行，不占用下载 worker。"""

@@ -945,6 +945,9 @@ class SidebarOverflowTest(unittest.TestCase):
         self.root.geometry("1024x640")
         self.root.deiconify()
         self._pump(0.3)
+        # v1.28：低频页面收在“更多”里，展开后全部可见
+        self.app.toggle_nav_more(True, save=False)
+        self._pump(0.2)
         panel = self.app.nav_panel
         for key, button in self.app._nav_buttons.items():
             with self.subTest(page=key):
@@ -970,6 +973,25 @@ class SidebarOverflowTest(unittest.TestCase):
                 self.assertGreaterEqual(button.winfo_y(), top - 1, "当前页应滚进可视区")
                 self.assertLessEqual(button.winfo_y() + button.winfo_height(), bottom + 1,
                                      "当前页应滚进可视区")
+
+    def test_low_frequency_pages_fold_into_more_and_open_on_demand(self):
+        self.root.geometry("1024x640")
+        self.root.deiconify()
+        self.app.toggle_nav_more(False, save=False)
+        self._pump(0.3)
+        for key in ("network", "logs", "about"):
+            self.assertFalse(self.app._nav_buttons[key].winfo_ismapped(), key)
+        self.assertTrue(self.app.nav_more_button.winfo_ismapped())
+        self.assertEqual(self.app.nav_more_button.cget("text"), "更多 ▾")
+        self.app.show_page("logs")
+        self._pump(0.2)
+        self.assertTrue(self.app._nav_buttons["logs"].winfo_ismapped(), "进入收起的页面时自动展开")
+        self.app.nav_more_button.invoke()
+        self._pump(0.1)
+        self.assertFalse(self.app._nav_buttons["logs"].winfo_ismapped())
+        self.assertFalse(self.ctx.config_manager.load(force=True).nav_more_open, "展开状态记在设置里")
+        self.app.nav_more_button.invoke()
+        self.assertTrue(self.ctx.config_manager.load(force=True).nav_more_open)
 
     def test_theme_and_quit_stay_visible_while_scrolling(self):
         """底部固定区不随导航项滚动，任何页面上都能点到主题切换与退出。"""

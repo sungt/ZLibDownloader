@@ -582,6 +582,12 @@ class QueueMixin:
         if summary.get('record_pending'):
             # 文件已保存但历史写入失败：不算“已完成”，提示用户可修复
             parts.append('记录待修复 %d' % summary['record_pending'])
+        try:
+            plan_text = self.quota_plan().short()
+        except Exception:  # noqa: BLE001
+            plan_text = ''
+        if plan_text:
+            parts.append('额度：' + plan_text.split(' · ', 1)[-1])
         failures = summary.get('failures') or []
         if failures:
             # 失败原因分类统计：用户一眼看出“这次 12 个失败里 9 个是网络”

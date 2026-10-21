@@ -31,22 +31,38 @@ class FirstRunWizard:
         self.account_var = tk.StringVar(master=self.window, value="")
         self.query_var = tk.StringVar(master=self.window, value="")
         self.frames = []
-        body = ttk.Frame(self.window, padding=18)
+        # 布局：左侧步骤条（深色，与主窗口侧栏同色）+ 右侧内容；按钮统一放在底部一行
+        outer = ttk.Frame(self.window)
+        outer.pack(fill="both", expand=True)
+        rail = ttk.Frame(outer, style="Sidebar.TFrame", width=170)
+        rail.pack(side="left", fill="y")
+        ttk.Label(rail, text="开始使用", style="WizardTitle.TLabel").pack(fill="x")
+        self.step_items = []
+        for index, name in enumerate(self.STEPS):
+            item = ttk.Label(rail, text="%d　%s" % (index + 1, name), style="WizardStep.TLabel", cursor="hand2")
+            item.pack(fill="x")
+            item.bind("<Button-1>", lambda event, target=index: self.go_to(target))
+            self.step_items.append(item)
+        content = ttk.Frame(outer)
+        content.pack(side="left", fill="both", expand=True)
+        body = ttk.Frame(content, padding=(22, 18, 22, 12))
         body.pack(fill="both", expand=True)
         ttk.Label(body, text="三步开始使用 %s" % config.APP_NAME, style="Heading.TLabel").pack(anchor="w")
         self.step_label = ttk.Label(body, text="", style="Muted.TLabel")
-        self.step_label.pack(anchor="w", pady=(4, 12))
+        self.step_label.pack(anchor="w", pady=(4, 14))
         self._build_dir_step(body)
         self._build_account_step(body)
         self._build_search_step(body)
-        nav = ttk.Frame(body)
-        nav.pack(fill="x", pady=(16, 0))
-        self.back_button = action_button(nav, text="上一步", icon="left", command=self.previous_step)
-        self.back_button.pack(side="left")
-        self.skip_button = action_button(nav, text="跳过", command=self.skip)
-        self.skip_button.pack(side="right")
+        ttk.Separator(content, orient="horizontal").pack(fill="x", side="bottom")
+        nav = ttk.Frame(self.window, style="WizardFooter.TFrame", padding=(14, 10))
+        nav.pack(fill="x", side="bottom", before=outer)
+        self.skip_button = action_button(nav, text="以后再说", command=self.skip)
+        self.skip_button.pack(side="left")
         self.next_button = action_button(nav, text="下一步", icon="right", role="accent", command=self.next_step)
-        self.next_button.pack(side="right", padx=6)
+        self.next_button.pack(side="right")
+        self.back_button = action_button(nav, text="上一步", icon="left", command=self.previous_step)
+        self.back_button.pack(side="right", padx=6)
+        content.configure(width=440)
         self.window.protocol("WM_DELETE_WINDOW", self.skip)
         self.window.bind("<Escape>", lambda event: self.skip())
         self._refresh()
@@ -94,7 +110,21 @@ class FirstRunWizard:
 
     # —— 步骤控制 ——
 
+    def go_to(self, target: int) -> None:
+        """点左侧步骤直接跳转；往后跳时第一步的目录要先能保存。"""
+        if target == self.step or not 0 <= target < len(self.STEPS):
+            return
+        if self.step == 0 and target > 0 and not self._save_directory():
+            return
+        self.step = target
+        self._refresh()
+
     def _refresh(self) -> None:
+        for index, item in enumerate(getattr(self, "step_items", ())):
+            style = ("WizardStepActive.TLabel" if index == self.step else
+                     "WizardStepDone.TLabel" if index < self.step else "WizardStep.TLabel")
+            mark = "✓" if index < self.step else str(index + 1)
+            item.configure(style=style, text="%s　%s" % (mark, self.STEPS[index]))
         for index, frame in enumerate(self.frames):
             if index == self.step:
                 frame.pack(fill="x")

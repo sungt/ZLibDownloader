@@ -171,7 +171,7 @@ class CellTooltip:
             key = self.tree.column(column, 'id')
         except tk.TclError:   # 指在最后一列右侧的空白处
             key = ''
-        if key not in ('title', 'error', 'path', 'checked'):
+        if key not in ('title', 'error', 'path', 'checked', 'quality'):
             self.hide()
             return
         cell = (row, key)

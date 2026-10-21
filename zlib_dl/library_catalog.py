@@ -24,7 +24,7 @@ def stamp():
 
 
 COLLECTION_FILTERS = {'query', 'extension', 'favorite', 'read_state', 'year_state', 'isbn',
-                      'year_from', 'year_to', 'min_size', 'max_size', 'tag', 'origin', 'group_field', 'group_value'}
+                      'year_from', 'year_to', 'min_size', 'max_size', 'tag', 'origin', 'group_field', 'group_value', 'quality'}
 
 
 class LibraryCatalogStore:
@@ -205,6 +205,9 @@ class LibraryCatalogStore:
             raise ValueError('年份状态无效')
         if clean.get('origin') not in ('', None, 'local', 'download'):
             raise ValueError('书目来源无效')
+        from .epub_quality import FILTER_CHOICES
+        if clean.get('quality') and clean['quality'] not in FILTER_CHOICES[1:]:
+            raise ValueError('底本质量条件无效')
         if clean.get('read_state') not in ('', None, '未读', '在读', '已读'):
             raise ValueError('阅读状态无效')
         for key in ('year_from', 'year_to'):

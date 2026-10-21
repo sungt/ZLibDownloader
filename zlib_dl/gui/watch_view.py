@@ -294,7 +294,7 @@ class WatchMixin:
 
     TITLE_STATUS = {"found": "一致", "guess": "请核对", "missing": "未找到", "error": "出错"}
 
-    def import_title_list(self):
+    def import_title_list(self, initial_text=""):
         from ..title_match import MAX_BATCH, parse_title_list
         from ..netutil import human_size
         from ..models import normalize_year
@@ -303,6 +303,9 @@ class WatchMixin:
         if existing and existing["dialog"].winfo_exists():
             existing["dialog"].deiconify()
             existing["dialog"].lift()
+            if initial_text and existing.get("text") is not None and not existing.get("running"):
+                existing["text"].delete("1.0", "end")
+                existing["text"].insert("1.0", initial_text)
             return existing["dialog"]
         dialog = tk.Toplevel(self.root)
         dialog.title("按书名清单批量匹配")
@@ -315,6 +318,8 @@ class WatchMixin:
                   padding=(14, 12, 14, 6), wraplength=940, justify="left").pack(anchor="w")
         text = tk.Text(dialog, height=6, wrap="none")
         text.pack(fill="x", padx=14)
+        if initial_text:
+            text.insert("1.0", initial_text)
         controls = ttk.Frame(dialog, padding=(14, 8, 14, 12))
         controls.pack(side="bottom", fill="x")
         status = tk.StringVar(master=dialog, value="")

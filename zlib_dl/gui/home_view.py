@@ -92,6 +92,7 @@ class HomeMixin:
         self.home_stats_toggle = action_button(overview, text='更多统计', role='link', command=self._toggle_home_stats)
         self.home_stats_toggle.configure(text='更多统计 ▾')
         self.home_stats_toggle.pack(side='right')
+        action_button(overview, text='下载统计 →', role='link', command=lambda: self.show_page('stats')).pack(side='right', padx=(0, 12))
         self.home_cards = {}
         self.home_card_frames = {}
         cards = self.home_core_cards = ttk.Frame(parent)
@@ -241,6 +242,22 @@ class HomeMixin:
         self._refresh_home_recent()
         self._refresh_home_newbooks()
 
+    def quota_plan(self):
+        from ..quota_plan import plan
+        return plan(self.ctx.accounts.accounts(), self.ctx.downloads.queue.all())
+
+    def _home_quota_caption(self, stats) -> str:
+        """剩余额度卡片下方：今日已用，队列有待下载时加上预计几天下完（C5 额度规划）。"""
+        text = '账户今日已用 %s' % stats['account_today']
+        try:
+            short = self.quota_plan().short()
+        except Exception:  # noqa: BLE001 - 规划只是提示，失败不影响卡片
+            short = ''
+        return short or text   # “今日已用”在页首提示行里也有；有待下载时这里换成规划
+
+    def show_quota_plan(self) -> None:
+        self.toast(self.quota_plan().text(), 'info')
+
     def _refresh_home_cards(self, stats=None) -> None:
         try:
             stats = stats or self.ctx.stats()
@@ -270,7 +287,7 @@ class HomeMixin:
                 self.home_cards[key].configure(text=text)
             captions = {
                 'accounts_usable': '共 %s 个账户' % stats['accounts_total'] if stats['accounts_total'] else '还没有账户，点此添加',
-                'remaining': '账户今日已用 %s' % stats['account_today'],
+                'remaining': self._home_quota_caption(stats),
                 'today_downloads': '失败 %s · 待修复 %s' % (stats['failed'], stats['record_pending']),
                 'total_downloads': '简体 %s · 繁体 %s' % (cached['hans'], cached['hant']),
                 'accounts_total': '启用中 %s' % stats['accounts_usable'],

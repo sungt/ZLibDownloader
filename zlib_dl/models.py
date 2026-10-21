@@ -546,6 +546,7 @@ class Settings:
     page_sizes: Dict[str, int] = field(default_factory=lambda: dict(config.PAGE_SIZE_DEFAULTS))
     # 首次启动向导与“本次更新亮点”：只在全新数据目录 / 版本升级后的第一次启动自动出现
     first_run_done: bool = False
+    nav_more_open: bool = False   # 侧栏“更多”（网络诊断 / 日志 / 帮助）是否展开
     seen_version: str = ""
 
     def to_dict(self) -> Dict[str, Any]:

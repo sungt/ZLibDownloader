@@ -64,16 +64,44 @@ class CommandPaletteGuiTest(unittest.TestCase):
                     if child.winfo_class() == "Toplevel" and str(child.title()) == "命令面板")
 
     def palette_widgets(self):
+        """(输入框, 结果视图)；结果视图提供 size()/get(i)，与旧 Listbox 用法一致。"""
         dialog = self.palette()
-        pending, entries, lists = [dialog], [], []
+        pending, entries = [dialog], []
         while pending:
             current = pending.pop()
             if current.winfo_class() == "TEntry":
                 entries.append(current)
-            elif current.winfo_class() == "Listbox":
-                lists.append(current)
             pending.extend(current.winfo_children())
-        return entries[0], lists[0]
+
+        class Results:
+            def size(self_inner):
+                return len(dialog._zlib_results())
+
+            def get(self_inner, index):
+                command = dialog._zlib_results()[index]
+                return command.label + ("　" + command.hint if command.hint else "")
+        return entries[0], Results()
+
+    def test_groups_highlight_and_shortcuts(self):
+        """v1.28：分组标题、匹配字高亮、右侧快捷键。"""
+        self.app.show_command_palette()
+        self._pump(0.2)
+        entry, _ = self.palette_widgets()
+        view = self.palette()._zlib_view
+        text = view.get("1.0", "end")
+        self.assertTrue(text.startswith("页面"), "第一组是页面")
+        self.assertIn("\n操作\n", text)
+        self.assertIn("Ctrl+1", text, "前往页面带快捷键")
+        self.assertIn("F5", text)
+        entry.delete(0, "end")
+        entry.insert(0, "队列")
+        self._pump(0.2)
+        hits = view.tag_ranges("hit")
+        self.assertTrue(hits, "匹配的字要高亮")
+        self.assertEqual(view.get(hits[0], hits[1]), "队列")
+        self.assertTrue(view.tag_ranges("current"), "当前项有底色")
+        self.palette()._zlib_move(1)
+        self.assertTrue(view.tag_ranges("current"))
 
     def test_ctrl_k_opens_palette(self):
         self.assertTrue(self.root.bind("<Control-k>"), "应绑定 Ctrl+K")

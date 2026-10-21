@@ -114,7 +114,7 @@ class TrayUiTest(unittest.TestCase):
 
     def test_newbooks_found_plays_sound_and_shows_balloon(self):
         page = SearchPage(books=[], new_count=3, new_titles=["甲", "乙", "丙"])
-        with mock.patch("zlib_dl.gui.app.play_notice_sound", return_value=True) as sound:
+        with mock.patch("zlib_dl.gui.app_notify.play_notice_sound", return_value=True) as sound:
             self.app._notify_newbooks_found(page)
         sound.assert_called_once()
         title, text = self.app.tray.notifications[-1]
@@ -123,13 +123,13 @@ class TrayUiTest(unittest.TestCase):
 
     def test_newbooks_notification_can_be_disabled(self):
         self.ctx.settings.notify_on_newbooks = False
-        with mock.patch("zlib_dl.gui.app.play_notice_sound") as sound:
+        with mock.patch("zlib_dl.gui.app_notify.play_notice_sound") as sound:
             self.app._notify_newbooks_found(SearchPage(new_count=1, new_titles=["甲"]))
         sound.assert_not_called()
         self.assertEqual(self.app.tray.notifications, [])
 
     def test_newbooks_notification_ignores_zero_count(self):
-        with mock.patch("zlib_dl.gui.app.play_notice_sound") as sound:
+        with mock.patch("zlib_dl.gui.app_notify.play_notice_sound") as sound:
             self.app._notify_newbooks_found(SearchPage(books=[Book(id="1", title="旧书")]))
         sound.assert_not_called()
         self.assertEqual(self.app.tray.notifications, [])

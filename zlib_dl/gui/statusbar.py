@@ -13,6 +13,17 @@ from .widgets import button_icon
 from ..netutil import human_size
 
 
+def compact_speed(value: float) -> str:
+    """状态栏里的短速度：128 KB/s、1.5 MB/s（两位以上整数不带小数），省出宽度。"""
+    value = max(0.0, float(value or 0.0))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            text = ("%.0f" if value >= 10 or unit == "B" else "%.1f") % value
+            return "%s %s/s" % (text, unit)
+        value /= 1024.0
+    return "0 B/s"
+
+
 class StatusBar:
     def __init__(self, app, parent, *, scale: float = 1.0) -> None:
         self.app = app
@@ -20,7 +31,7 @@ class StatusBar:
         wrap = self.frame = ttk.Frame(parent, style="Status.TFrame")
         self._mini_sep = ttk.Frame(wrap, style="StatusLine.TFrame", height=1)
         self._mini_sep.pack(fill="x")
-        line = ttk.Frame(wrap, padding=(22, 7, 22, 8), style="Status.TFrame")
+        line = self.line = ttk.Frame(wrap, padding=(22, 7, 22, 8), style="Status.TFrame")
         line.pack(fill="x")
         self.vars = {
             "accounts": tk.StringVar(master=root, value="当前可用账户：-/ -"),
@@ -51,28 +62,34 @@ class StatusBar:
         self.queue_icon.pack(side="left", padx=(0, 4))
         self.queue_label = ttk.Label(line, textvariable=self.short["queue"], style="Status.TLabel")
         self.queue_label.pack(side="left")
-        ttk.Label(line, textvariable=self.short["domain"], style="Status.TLabel").pack(side="right")
-        ttk.Label(line, text="｜", style="StatusSep.TLabel").pack(side="right", padx=8)
-        self.speed_label = ttk.Label(line, textvariable=self.short["speed"], style="Status.TLabel")
+        # 右侧：速度与 API 域名。下载时让位给“当前下载”（速度并入其中），一行放得下
+        right = self.right_group = ttk.Frame(line, style="Status.TFrame")
+        right.pack(side="right")
+        ttk.Label(right, textvariable=self.short["domain"], style="Status.TLabel").pack(side="right")
+        ttk.Label(right, text="｜", style="StatusSep.TLabel").pack(side="right", padx=8)
+        self.speed_label = ttk.Label(right, textvariable=self.short["speed"], style="Status.TLabel")
         self.speed_label.pack(side="right")
-        self.speed_icon = ttk.Label(line, style="Status.TLabel")
+        self.speed_icon = ttk.Label(right, style="Status.TLabel")
         self.speed_icon.pack(side="right", padx=(0, 4))
         # 状态栏导航：点账户区去账户管理，点队列区/速度区去下载队列
         for widget, page in ((self.account_label, "accounts"), (self.queue_label, "queue"),
                              (self.speed_label, "queue")):
             widget.configure(cursor="hand2")
             widget.bind("<Button-1>", lambda event, key=page: app.show_page(key), add="+")
-        # “当前下载”迷你条：有任务在下载时出现在状态栏上方，所有页面可见；点击跳到队列页
-        self.mini_title = tk.StringVar(master=root, value="")
+        # “当前下载”：有任务在下载时并入状态栏同一行（不再单独占一行），所有页面可见；点击跳到队列页
+        self.mini_title = tk.StringVar(master=root, value="")   # 完整文字（提示、测试用）
+        self.mini_short = tk.StringVar(master=root, value="")   # 状态栏里显示的短书名
         self.mini_meta = tk.StringVar(master=root, value="")
-        self.mini = ttk.Frame(wrap, padding=(22, 6, 22, 0), style="Status.TFrame")
+        self.mini = ttk.Frame(line, style="Status.TFrame")
+        self.mini_sep = ttk.Label(self.mini, text="｜", style="StatusSep.TLabel")
+        self.mini_sep.pack(side="left", padx=8)
         self.mini_icon = ttk.Label(self.mini, text="⬇", style="StatusStrong.TLabel")
-        self.mini_icon.pack(side="left", padx=(0, 6))
-        self.mini_title_label = ttk.Label(self.mini, textvariable=self.mini_title, style="Status.TLabel")
+        self.mini_icon.pack(side="left", padx=(0, 4))
+        self.mini_title_label = ttk.Label(self.mini, textvariable=self.mini_short, style="Status.TLabel")
         self.mini_title_label.pack(side="left")
-        self.mini_bar = ttk.Progressbar(self.mini, mode="determinate", maximum=100, length=160,
+        self.mini_bar = ttk.Progressbar(self.mini, mode="determinate", maximum=100, length=round(64 * scale),
                                         style="Horizontal.TProgressbar")
-        self.mini_bar.pack(side="left", padx=10)
+        self.mini_bar.pack(side="left", padx=8)
         self.mini_meta_label = ttk.Label(self.mini, textvariable=self.mini_meta, style="Status.TLabel")
         self.mini_meta_label.pack(side="left")
         for widget in (self.mini, self.mini_icon, self.mini_title_label, self.mini_bar, self.mini_meta_label):
@@ -134,8 +151,12 @@ class StatusBar:
         s = self.short
         s["network"].set("网络：%s" % stats["network_text"])
         s["account"].set("账户 %d/%d · 今日剩余 %s" % (stats["accounts_usable"], stats["accounts_total"], remaining))
-        s["queue"].set("队列 %d · 下载中 %d · 完成 %d · 失败 %d" % (
-            stats["queue_total"], stats["downloading"], stats["completed"], stats["failed"]))
+        if stats.get("current"):
+            # 与“当前下载”同一行：队列段落精简，保证最小窗口也放得下
+            s["queue"].set("队列 %d" % stats["queue_total"] + (" · 失败 %d" % stats["failed"] if stats["failed"] else ""))
+        else:
+            s["queue"].set("队列 %d · 下载中 %d · 完成 %d · 失败 %d" % (
+                stats["queue_total"], stats["downloading"], stats["completed"], stats["failed"]))
         s["speed"].set("速度 %s" % speed_text)
         s["domain"].set("API 域名：%s" % (stats["domain"] or "-").split("://", 1)[-1].rstrip("/"))
         self.paint_dot(stats["network_ok"])
@@ -147,21 +168,25 @@ class StatusBar:
         if not current:
             if self.mini.winfo_manager():
                 self.mini.pack_forget()
+                self.right_group.pack(side="right")
             return
         title = str(current.get("title") or "未命名").strip()
-        if len(title) > 30:
-            title = title[:29] + "…"
+        short = title if len(title) <= 10 else title[:9] + "…"
+        self.mini_short.set(short)
         progress = max(0.0, min(1.0, float(current.get("progress") or 0.0)))
         downloaded = int(current.get("downloaded") or 0)
         total = int(current.get("total") or 0)
         self.mini_title.set("当前下载：%s" % title)
         self.mini_bar.configure(value=progress * 100)
-        parts = ["%d%%" % round(progress * 100)]
-        parts.append("%s / %s" % (human_size(downloaded), human_size(total)) if total > 0 else human_size(downloaded))
-        parts.append("%s/s" % (human_size(float(current.get("speed") or 0.0)) or "0 B"))
+        parts = ["%d%%" % round(progress * 100) if total > 0 else human_size(downloaded)]
+        parts.append(compact_speed(float(current.get("speed") or 0.0)))
         self.mini_meta.set(" · ".join(parts))
+        tip = "%s / %s" % (human_size(downloaded), human_size(total)) if total > 0 else human_size(downloaded)
+        self.mini_full = "%s · %s · %s" % (str(current.get("title") or ""), tip, parts[-1])
         if not self.mini.winfo_manager():
-            self.mini.pack(fill="x", before=self._mini_sep)
+            # 下载中：右侧的速度与域名收起（速度已在本段里），“当前下载”接在队列信息后面
+            self.right_group.pack_forget()
+            self.mini.pack(side="left", after=self.queue_label)
 
     def update_badge(self, stats) -> None:
         """侧栏“下载队列”右侧的数字角标：显示进行中与等待中的任务数。"""

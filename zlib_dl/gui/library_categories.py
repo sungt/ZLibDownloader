@@ -45,7 +45,7 @@ class CategoriesDialog(CatalogDialog):
                 self.tag_table.add((tag,str(count)),iid='tag-'+str(index))
             names={'query':'查找','extension':'格式','favorite':'收藏','read_state':'阅读','year_state':'年份状态',
                    'isbn':'ISBN','year_from':'年份起','year_to':'年份止','min_size':'最小字节','max_size':'最大字节',
-                   'tag':'标签','origin':'来源','group_field':'精确字段','group_value':'精确值'}
+                   'tag':'标签','origin':'来源','group_field':'精确字段','group_value':'精确值','quality':'底本'}
             for index,item in enumerate(collections):
                 iid='collection-'+str(index);self.collections[iid]=item
                 summary=' · '.join('%s=%s' % (names.get(key,key),value) for key,value in item['criteria'].items() if value)

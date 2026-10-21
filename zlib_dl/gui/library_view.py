@@ -12,6 +12,7 @@ from .widgets import DataTable, action_button, YEAR_FILTER_LABELS, year_filter_s
 from .table_tools import CheckSelection, deletion_rows
 from ..services.rename import apply_rename, describe, plan_rename
 from .library_catalog import CatalogMixin, ORIGINS
+from ..epub_quality import FILTER_CHOICES as QUALITY_CHOICES, summary as quality_summary
 
 
 class LibraryMixin(CatalogMixin):
@@ -22,14 +23,7 @@ class LibraryMixin(CatalogMixin):
             year=record.get('year') or '', publisher=record.get('publisher') or '', isbn=record.get('isbn') or '')
     def _build_library_page(self, parent):
         from .flow_toolbar import FlowToolbar, FilterSummary
-        header = FlowToolbar(parent)
-        header.pack(fill='x', pady=(0, 6))
-        header.add(ttk.Label(header, text='本地书库', style='Heading.TLabel'))
-        self.library_undo_button = header.add(action_button(header, text='撤销标签修改', icon='refresh',
-                                                           command=self.undo_library_edit, state='disabled'))
-        header.add(action_button(header, text='导入本地', icon='folder', command=self.library_import_local))
-        header.add(action_button(header, text='标签 / 分类', icon='edit', command=self.library_categories))
-        header.add(action_button(header, text='作品 / 版次', icon='book', command=self.library_relations))
+        from .widgets import placeholder
         self.library_query = tk.StringVar(master=self.root)
         self.library_tag = tk.StringVar(master=self.root)
         self.library_origin = tk.StringVar(master=self.root, value='全部来源')
@@ -44,34 +38,59 @@ class LibraryMixin(CatalogMixin):
         self.library_year_to = tk.StringVar(master=self.root)
         self.library_size_from = tk.StringVar(master=self.root)
         self.library_size_to = tk.StringVar(master=self.root)
-        filters = FlowToolbar(parent)
-        filters.pack(fill='x', pady=(0, 5))
-        entry = filters.add(ttk.Entry(filters, textvariable=self.library_query, width=18))
-        entry.bind('<Return>', lambda event: self.refresh_library(1))
-        for var, values, width in ((self.library_format, ['全部格式', *config.SUPPORTED_EXTENSIONS], 9),
-                                   (self.library_read, ['全部阅读状态', '未读', '在读', '已读'], 12)):
-            combo = filters.add(ttk.Combobox(filters, textvariable=var, values=values, width=width, state='readonly'))
-            combo.bind('<<ComboboxSelected>>', lambda event: self.refresh_library(1))
-        filters.add(ttk.Checkbutton(filters, text='仅收藏', variable=self.library_favorite, command=lambda: self.refresh_library(1)))
+        refresh = lambda event=None: self.refresh_library(1)
+
+        # 第一行：标题、查找、格式、查询、筛选面板开关、导入与管理（与“最近收录”同一套两行布局）
+        header = self.library_header = FlowToolbar(parent)
+        header.pack(fill='x', pady=(0, 6))
+        header.add(ttk.Label(header, text='本地书库', style='Heading.TLabel'))
+        entry = header.add(ttk.Entry(header, textvariable=self.library_query, width=22))
+        entry.bind('<Return>', refresh)
+        placeholder(entry, self.library_query, '书名 / 作者 / ISBN，回车查询')
+        fmt = header.add(ttk.Combobox(header, textvariable=self.library_format,
+                                      values=['全部格式', *config.SUPPORTED_EXTENSIONS], width=9, state='readonly'))
+        fmt.bind('<<ComboboxSelected>>', refresh)
+        header.add(action_button(header, text='查询', icon='search', role='primary', command=refresh))
+        self.library_tools_var = tk.StringVar(master=self.root, value='筛选 ▾')
+        header.add(action_button(header, textvariable=self.library_tools_var, icon='sort', command=self._toggle_library_tools))
+        manage = header.add(action_button(header, text='导入与管理', icon='folder', command=lambda: self._library_manage_menu(manage)))
+        # “撤销标签修改”只在有可撤销的修改时出现
+        self.library_undo_group = header.group()
+        self.library_undo_button = action_button(self.library_undo_group, text='撤销标签修改', icon='refresh',
+                                                 command=self.undo_library_edit, state='disabled')
+        self.library_undo_button.pack(side='left')
+        header.show(self.library_undo_group, False)
+
+        # 折叠面板：其余筛选条件
+        panel = self.library_tools_panel = FlowToolbar(parent, style='Panel.TFrame', padding=(10, 6))
+        read = panel.add(ttk.Combobox(panel, textvariable=self.library_read, values=['全部阅读状态', '未读', '在读', '已读'],
+                                      width=12, state='readonly'))
+        read.bind('<<ComboboxSelected>>', refresh)
+        panel.add(ttk.Checkbutton(panel, text='仅收藏', variable=self.library_favorite, style='Panel.TCheckbutton', command=refresh))
         from ..rating_filter import RATING_CHOICES
         self.library_rating = tk.StringVar(master=self.root, value=RATING_CHOICES[0])
-        rating = filters.add(ttk.Combobox(filters, textvariable=self.library_rating, values=RATING_CHOICES, width=9, state='readonly'))
-        rating.bind('<<ComboboxSelected>>', lambda event: self.refresh_library(1))
-        year_group = filters.group()
-        ttk.Label(year_group, text='年份：').pack(side='left')
+        rating = panel.add(ttk.Combobox(panel, textvariable=self.library_rating, values=RATING_CHOICES, width=9, state='readonly'))
+        rating.bind('<<ComboboxSelected>>', refresh)
+        year_group = panel.group(style='Panel.TFrame')
+        ttk.Label(year_group, text='年份：', style='Panel.TLabel').pack(side='left')
         year = ttk.Combobox(year_group, textvariable=self.library_year_filter, values=list(YEAR_FILTER_LABELS), width=10, state='readonly')
         year.pack(side='left')
-        year.bind('<<ComboboxSelected>>', lambda event: self.refresh_library(1))
-        tag_group = filters.group()
-        ttk.Label(tag_group, text='标签：').pack(side='left')
+        year.bind('<<ComboboxSelected>>', refresh)
+        tag_group = panel.group(style='Panel.TFrame')
+        ttk.Label(tag_group, text='标签：', style='Panel.TLabel').pack(side='left')
         tag_entry = ttk.Entry(tag_group, textvariable=self.library_tag, width=10)
         tag_entry.pack(side='left')
-        tag_entry.bind('<Return>', lambda event: self.refresh_library(1))
-        source = filters.add(ttk.Combobox(filters, textvariable=self.library_origin, values=list(ORIGINS), width=10, state='readonly'))
-        source.bind('<<ComboboxSelected>>', lambda event: self.refresh_library(1))
-        header.add(action_button(header, text='查询 / 扫描', icon='refresh', command=lambda: self.refresh_library(1)))
-        header.add(action_button(header, text='高级筛选', icon='search', command=self.library_advanced_filters))
-        actions = FlowToolbar(parent)
+        tag_entry.bind('<Return>', refresh)
+        source = panel.add(ttk.Combobox(panel, textvariable=self.library_origin, values=list(ORIGINS), width=10, state='readonly'))
+        source.bind('<<ComboboxSelected>>', refresh)
+        self.library_quality = tk.StringVar(master=self.root, value=QUALITY_CHOICES[0])
+        quality = panel.add(ttk.Combobox(panel, textvariable=self.library_quality, values=QUALITY_CHOICES, width=10, state='readonly'))
+        quality.bind('<<ComboboxSelected>>', refresh)
+        panel.add(action_button(panel, text='高级筛选', icon='search', command=self.library_advanced_filters))
+        panel.add(action_button(panel, text='显示列', command=lambda: self.library_table.show_columns_menu()))
+
+        # 第二行：对所选书目的操作
+        actions = self.library_actions_bar = FlowToolbar(parent)
         actions.pack(fill='x', pady=(0, 5))
         self.library_action_buttons = {}
         for label, callback, icon in [('预览', self.library_preview, 'book'), ('打开文件', self.library_open, 'book'),
@@ -82,13 +101,13 @@ class LibraryMixin(CatalogMixin):
         self.library_filter_summary = FilterSummary(parent, command=self.reset_library_filters)
         self.library_filter_summary.pack(fill='x', pady=(0, 5))
         self.library_table = DataTable(parent, [('checked', '选择', 44), ('status', '本地状态', 100), ('title', '书名', 280),
-            ('author', '作者', 120), ('douban_rating', '豆瓣评分', 72), ('year', '年份', 56), ('extension', '格式', 60), ('size', '大小', 80), ('read', '阅读', 64), ('tags', '标签', 120),
+            ('author', '作者', 120), ('douban_rating', '豆瓣评分', 72), ('year', '年份', 56), ('extension', '格式', 60), ('quality', '底本', 120), ('size', '大小', 80), ('read', '阅读', 64), ('tags', '标签', 120),
             ('path', '文件路径', 340), ('publisher', '出版社', 160), ('origin', '来源', 100), ('added', '登记时间', 160)], height=18, on_double_click=self.library_double_click)
         self.library_table.frame.pack(fill='both', expand=True)
         self.library_table.tree.bind('<Delete>', self._library_delete_selected)
         self.library_table.set_empty_state('书库里没有符合条件的书。\n可下载图书或导入已有电子书。',
                                            action_text='去搜索', command=lambda: self.show_page('search'), icon='search')
-        self.library_table.configure_layout(['checked', 'status', 'title', 'year', 'extension', 'read', 'tags'])
+        self.library_table.configure_layout(['checked', 'status', 'title', 'year', 'extension', 'quality', 'read', 'tags'])
         # 点表头按列排序（服务端排序 + 按页保存）；豆瓣评分按本地评分缓存排序后再分页
         self.library_table.enable_sort(self._sort_library_column,
                                        sortable=('title', 'author', 'douban_rating', 'year', 'extension', 'size', 'read'))
@@ -143,7 +162,8 @@ class LibraryMixin(CatalogMixin):
             year_from=self.library_year_from.get().strip(), year_to=self.library_year_to.get().strip(),
             group_field=self.library_group_field.get(), group_value=self.library_group_value.get(),
             min_size=self._parse_size(self.library_size_from.get()), max_size=self._parse_size(self.library_size_to.get()),
-            tag=self.library_tag.get().strip(), origin=ORIGINS[self.library_origin.get()])
+            tag=self.library_tag.get().strip(), origin=ORIGINS[self.library_origin.get()],
+            quality='' if self.library_quality.get() == QUALITY_CHOICES[0] else self.library_quality.get())
 
     def refresh_library(self, page=None):
         filters = self.library_filter_values()
@@ -192,7 +212,7 @@ class LibraryMixin(CatalogMixin):
                 self._library_records[iid] = record
                 self.library_table.add(('本地可用' if record['exists'] else '文件缺失',
                     ('★ ' if record['favorite'] else '') + record['title'], record['author'], text_for(record['title'], record['author']), record.get('year') or '',
-                    record['extension'].upper(),
+                    record['extension'].upper(), quality_summary(record.get('quality') or ''),
                     human_size(record['filesize']), record['read_state'], record['tags'], record['file_path'], record.get('publisher') or '',
                     '本地导入' if record.get('origin') == 'local' else '网站下载', record.get('added_at') or record['downloaded_at']), iid=iid,
                     tags=('downloaded',) if record['exists'] else ('download_missing',))
@@ -210,6 +230,8 @@ class LibraryMixin(CatalogMixin):
                 parts.append('来源 '+('本地导入' if filters['origin'] == 'local' else '网站下载'))
             if filters.get('favorite'):
                 parts.append('仅收藏')
+            if filters.get('quality'):
+                parts.append('底本 ' + filters['quality'])
             if minimum:
                 parts.append('%s%s' % (self.library_rating.get(), '（另有 %d 本评分不达标未显示）' % hidden[0] if hidden[0] else ''))
             if filters.get('year_state'):
@@ -376,6 +398,8 @@ class LibraryMixin(CatalogMixin):
         self.library_format.set('全部格式')
         self.library_read.set('全部阅读状态')
         self.library_favorite.set(False)
+        if hasattr(self, 'library_quality'):
+            self.library_quality.set(QUALITY_CHOICES[0])
         if hasattr(self, 'library_rating'):
             from ..rating_filter import ANY_LABEL
             self.library_rating.set(ANY_LABEL)
@@ -489,9 +513,89 @@ class LibraryMixin(CatalogMixin):
             return
         count = self.ctx.db.undo_library_annotations(edits)
         self._library_annotation_undo = []
-        self.library_undo_button.configure(state='disabled')
+        self.set_library_undo(False)
         self.refresh_library()
         self.toast('已撤销 %d 本的标签与阅读状态修改；后续已修改的记录保持原样' % count, 'success')
+
+    QUALITY_BATCH = 300
+
+    def library_check_quality(self, records, *, quiet=False) -> int:
+        """后台检查所选 EPUB 的底本质量；全部完成后刷新书库并提示。"""
+        records = [r for r in records if str(r.get('extension') or '').lower() == 'epub'
+                   and os.path.isfile(r.get('file_path') or '')][:self.QUALITY_BATCH]
+        if not records:
+            if not quiet:
+                self.toast('所选书目里没有本地可用的 EPUB', 'warning')
+            return 0
+        pending = {'left': len(records), 'good': 0}
+
+        def finished(path, result):
+            self.post_to_ui('_library_quality_done', (pending, result))
+        for record in records:
+            self.ctx.downloads.start_quality_check(record['file_path'], record_id=int(record['id']), on_done=finished)
+        if not quiet:
+            self.toast('正在检查 %d 本 EPUB 的底本质量…' % len(records), 'info')
+        return len(records)
+
+    def _library_quality_done(self, data):
+        from ..epub_quality import GOOD_BASE
+        pending, result = data
+        pending['left'] -= 1
+        if GOOD_BASE in (result.get('labels') or []):
+            pending['good'] += 1
+        if pending['left'] <= 0:
+            self.refresh_library()
+            self.toast('底本质量检查完成：其中 %d 本适合精排' % pending['good'], 'success')
+
+    def library_check_unchecked(self):
+        def work():
+            records, _ = self.ctx.db.library(quality='未检查', extension='epub', limit=self.QUALITY_BATCH, offset=0)
+            return records
+        def done(records):
+            if not self.library_check_quality(records, quiet=True):
+                self.toast('没有需要检查的 EPUB（都已检查过，或文件不在本地）', 'info')
+            else:
+                self.toast('正在检查 %d 本未检查过的 EPUB…' % len([r for r in records if os.path.isfile(r.get('file_path') or '')]), 'info')
+        self.run_async(work, on_done=done, name='底本质量检查', silent_error=True)
+
+    def library_quality_detail(self, record):
+        from ..epub_quality import detail_lines
+        title = record.get('title') or ''
+        messagebox.showinfo('底本质量：%s' % title[:30], '\n'.join(detail_lines(record.get('quality') or '')), parent=self.root)
+
+    def set_library_undo(self, enabled: bool) -> None:
+        """“撤销标签修改”：有可撤销的修改才出现在第一行。"""
+        self.library_undo_button.configure(state='normal' if enabled else 'disabled')
+        self.library_header.show(self.library_undo_group, bool(enabled))
+
+    def _toggle_library_tools(self, show=None):
+        """展开 / 收起书库的筛选面板（第一行工具栏下方）。"""
+        panel = self.library_tools_panel
+        visible = bool(panel.winfo_manager())
+        show = (not visible) if show is None else bool(show)
+        if show and not visible:
+            panel.pack(fill='x', pady=(0, 6), after=self.library_header)
+        elif not show and visible:
+            panel.pack_forget()
+        self.library_tools_var.set('筛选 ▴' if show else '筛选 ▾')
+
+    def _library_manage_menu(self, button):
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label='导入本地电子书…', command=self.library_import_local)
+        menu.add_command(label='查询 / 扫描文件状态', command=lambda: self.refresh_library(1))
+        menu.add_separator()
+        menu.add_command(label='标签与智能分类…', command=self.library_categories)
+        menu.add_command(label='作品、版次与文件…', command=self.library_relations)
+        menu.add_command(label='分组浏览（作者/年份/出版社/格式）', command=self.library_browse_groups)
+        menu.add_command(label='批量修复文件路径…', command=self.library_batch_paths)
+        menu.add_command(label='书库维护记录 / 撤销…', command=self.library_maintenance)
+        menu.add_separator()
+        menu.add_command(label='检查所有未检查的 EPUB 底本质量', command=self.library_check_unchecked)
+        self.library_manage = menu
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        finally:
+            menu.grab_release()
 
     def library_more_menu(self):
         records = self.selected_library()
@@ -507,6 +611,11 @@ class LibraryMixin(CatalogMixin):
         menu.add_command(label='删除书库记录（保留文件）', command=lambda: self.library_delete(False), state='normal' if records else 'disabled')
         menu.add_command(label='移入回收站（保留缺失记录）', command=lambda: self.library_delete(True), state='normal' if records else 'disabled')
         menu.add_command(label='导出选中书单', command=lambda: self.export_book_list([self.library_book(r) for r in records]), state='normal' if records else 'disabled')
+        epubs = [r for r in records if str(r.get('extension') or '').lower() == 'epub' and os.path.isfile(r.get('file_path') or '')]
+        menu.add_command(label='检查底本质量（%d 本 EPUB）' % len(epubs) if epubs else '检查底本质量（所选 EPUB）',
+                         command=lambda: self.library_check_quality(epubs), state='normal' if epubs else 'disabled')
+        menu.add_command(label='底本质量详情…', command=lambda: self.library_quality_detail(records[0]),
+                         state='normal' if len(records) == 1 else 'disabled')
         menu.add_command(label='内置预览（EPUB）', command=self.library_preview,
                          state='normal' if len(records) == 1 else 'disabled')
         menu.add_command(label='封面墙（当前页）', command=self.library_cover_grid,

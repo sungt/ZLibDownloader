@@ -172,6 +172,7 @@ class ButtonAuditTest(unittest.TestCase):
                 contextual = (getattr(self.app, 'search_selected_actions', None), getattr(self.app, 'search_format_tools', None),
                               getattr(self.app, 'search_advanced_frame', None),
                               getattr(self.app, 'newbooks_tools_panel', None), getattr(self.app, 'newbooks_selected_tools', None),
+                              getattr(self.app, 'library_tools_panel', None), getattr(self.app, 'library_undo_group', None),
                               *(getattr(self.app, key + '_filter_summary', None)
                                 for key in ('search', 'newbooks', 'queue', 'history', 'library')))
                 ancestor = button.master
@@ -265,7 +266,7 @@ class ButtonAuditTest(unittest.TestCase):
         with open(target, "wb") as handle:
             handle.write(b"fixture")
         self.shell.side_effect = OSError("没有默认阅读器")
-        with mock.patch("zlib_dl.gui.app.subprocess.Popen") as explorer:
+        with mock.patch("zlib_dl.gui.file_open.subprocess.Popen") as explorer:
             self.app.open_path(target)
             explorer.assert_called_once_with(["explorer", "/select,", os.path.normpath(target)])
             self.assertIn("定位", self.infos.call_args.args[1])

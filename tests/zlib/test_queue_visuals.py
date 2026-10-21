@@ -50,7 +50,7 @@ class QueueVisualsGuiTest(unittest.TestCase):
         self.assertIn("当前下载", self.app.statusbar.mini_title.get())
         self.assertIn("正在下载的长书名", self.app.statusbar.mini_title.get())
         self.assertIn("25%", self.app.statusbar.mini_meta.get())
-        self.assertIn("128.00 KB/s", self.app.statusbar.mini_meta.get())
+        self.assertIn("128 KB/s", self.app.statusbar.mini_meta.get())   # v1.28：状态栏里用短格式
         self.assertAlmostEqual(self.app.statusbar.mini_bar.cget("value"), 25.0, places=1)
         self.assertIn("current", self.ctx.stats())
         # 点击迷你条跳到队列页（所有页面可见）

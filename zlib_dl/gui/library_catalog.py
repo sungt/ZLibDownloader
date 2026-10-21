@@ -39,6 +39,8 @@ class CatalogMixin:
         self.library_favorite.set(bool(criteria.get('favorite',False)))
         self.library_format.set(str(criteria['extension']).upper() if criteria.get('extension') else '全部格式')
         self.library_origin.set(next((label for label,value in ORIGINS.items() if value==criteria.get('origin','')),'全部来源'))
+        if hasattr(self,'library_quality'):
+            self.library_quality.set(criteria.get('quality') or '底本不限')
         self.library_year_filter.set({'none':'只看无年份','has':'只看有年份'}.get(criteria.get('year_state'),'全部'))
         self.show_page('library')
         self.refresh_library(1)
