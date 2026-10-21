@@ -383,42 +383,51 @@ class HomeMixin:
                                        iid=iid, tags=tags)
         self._schedule_douban_ratings()
 
+    HOME_NEWBOOKS_ROWS = 30
+
     def _refresh_home_newbooks(self) -> None:
-        language = config.LANGUAGE_ALL
+        # 与“最近收录”页用同一组已应用条件（年份、语言、每页条数）：读的是同一份当天缓存，
+        # 以前首页固定用“去年–今年 · 简繁中文 · 默认条数”，和收录页的条件不同，书目自然对不上。
+        query = self.newbooks_applied_query() if hasattr(self, 'newbooks_applied_query') else {}
+        query.pop('_label', None)
         self.home_new_status.set("加载中…")
 
         def work():
-            return self.ctx.newbooks.fetch_today(force=False, language_filter=language)
-
-        def done(page):
-            self.home_new_table.clear()
-            self._home_new_books.clear()
-            books = list(page.books)[:30]
-            cover_pairs = []
-            for index, book in enumerate(books):
-                iid = book_iid("hn", book)
-                self._home_new_books[iid] = book
-                tags = (("odd",) if index % 2 else ())
-                # “下载状态”先留空：_refresh_book_download_markers 会异步补上
-                # （避免刷新首页时在主线程逐本查 SQLite）。
-                self.home_new_table.add((book.title, book.author, text_for(book.title, book.author),
-                                         normalize_year(book.year),
-                                         language_label(book),
-                                         book.display_extension,
-                                         book.filesize_string or human_size(book.filesize),
-                                         _first_seen_text(self.ctx.newbooks.arrival(book.id)),
-                                         ""),
-                                        iid=iid, tags=tags)
-                cover_pairs.append((book.cover, iid))
-            self.home_new_status.set("共 %s 本（%s，新出现的在前）" % (page.total_items or '未知', "缓存" if page.from_cache else "本次结果"))
-            self.load_covers(cover_pairs)
-            self._refresh_book_download_markers()
-            self.backfill_years_from(books)
+            return self.ctx.newbooks.fetch_today(force=False, source='home', **query)
 
         def failed(exc):
             self.home_new_status.set("暂无数据：%s" % exc)
 
-        self.run_async(work, on_done=done, on_error=failed, name="首页今日新书", silent_error=True)
+        self.run_async(work, on_done=self._render_home_newbooks, on_error=failed, name="首页今日新书", silent_error=True)
+
+    def _render_home_newbooks(self, page) -> None:
+        """首页“最近收录”：显示收录页第 1 页的前 30 本，顺序与收录页（默认排序）一致。"""
+        self.home_new_table.clear()
+        self._home_new_books.clear()
+        books = list(page.books)[:self.HOME_NEWBOOKS_ROWS]
+        cover_pairs = []
+        for index, book in enumerate(books):
+            iid = book_iid("hn", book)
+            self._home_new_books[iid] = book
+            tags = (("odd",) if index % 2 else ())
+            # “下载状态”先留空：_refresh_book_download_markers 会异步补上
+            # （避免刷新首页时在主线程逐本查 SQLite）。
+            self.home_new_table.add((book.title, book.author, text_for(book.title, book.author),
+                                     normalize_year(book.year),
+                                     language_label(book),
+                                     book.display_extension,
+                                     book.filesize_string or human_size(book.filesize),
+                                     _first_seen_text(self.ctx.newbooks.arrival(book.id)),
+                                     ""),
+                                    iid=iid, tags=tags, text="新")   # 封面到之前显示按书名生成的小封面
+            cover_pairs.append((book.cover, iid))
+        label = self.newbooks_applied_query().get('_label', '') if hasattr(self, 'newbooks_applied_query') else ''
+        shown = ("显示前 %d 本" % len(books)) if len(page.books) > len(books) else ("显示 %d 本" % len(books))
+        self.home_new_status.set("%s · 共 %s 本（%s，与“最近收录”第 1 页一致，%s）" % (
+            label or "默认条件", page.total_items or '未知', shown, "当天缓存" if page.from_cache else "刚刷新"))
+        self.load_covers(cover_pairs)
+        self._refresh_book_download_markers()
+        self.backfill_years_from(books)
 
     def _home_open_recent(self) -> None:
         selection = self.home_recent_table.selected()

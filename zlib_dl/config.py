@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 APP_NAME = "ZLibraryDownloader"
-APP_VERSION = "1.27.0"
+APP_VERSION = "1.27.1"
 BUILD_DATE = "2026-10-21"
 
 # 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。
@@ -100,7 +100,7 @@ DEFAULT_FORMAT_PREFERENCE = ("EPUB", "AZW3", "PDF", "MOBI", "TXT")
 DOWNLOAD_MODES = {"selected": "按所选版本", "prefer": "优先 EPUB（可回退）", "epub_only": "仅 EPUB"}
 
 # "最近收录"刷新来源（数据库存码，界面显示中文）
-REFRESH_SOURCE_LABELS = {"manual": "手动", "auto": "自动", "filter": "筛选", "page": "翻页", "offline": "离线"}
+REFRESH_SOURCE_LABELS = {"manual": "手动", "auto": "自动", "filter": "筛选", "page": "翻页", "offline": "离线", "home": "首页"}
 
 LANGUAGE_ALL = "all"
 LANGUAGE_ZH_HANS = "zh-Hans"

@@ -87,5 +87,40 @@ class V127GuiTest(unittest.TestCase):
         self.assertEqual(self.app.library_table.tree.heading("douban_rating", "text"), "评分 ↑")
 
 
+    # —— 首页“最近收录”与收录页一致 ——
+
+    def test_home_newbooks_uses_the_same_conditions_as_the_newbooks_page(self):
+        self.ctx.settings.newbooks_filter = {"start": 2020, "end": 2026, "language": "简繁中文", "languages": []}
+        books = [Book(id=str(900 + i), hash="h%d" % i, title="收录书%d" % i, author="作者", extension="epub")
+                 for i in range(40)]
+        page = SearchPage(books=books, page=1, total_pages=10, total_items=500)
+        with mock.patch.object(self.ctx.newbooks, "fetch_today", return_value=page) as fetch:
+            self.app._refresh_home_newbooks()
+            self.assertTrue(self._wait_until(lambda: self.app.home_new_table.tree.get_children()))
+        kwargs = fetch.call_args.kwargs
+        self.assertEqual((kwargs["year_from"], kwargs["year_to"]), (2020, 2026), "以前首页固定用去年–今年")
+        self.assertEqual(kwargs["limit"], self.app.page_size("newbooks"))
+        self.assertFalse(kwargs["force"])
+        rows = self.app.home_new_table.tree.get_children()
+        self.assertEqual(len(rows), self.app.HOME_NEWBOOKS_ROWS)
+        self.assertEqual(self.app.home_new_table.tree.set(rows[0], "title"), "收录书0")
+        status = self.app.home_new_status.get()
+        self.assertIn("出版年 2020–2026", status)
+        self.assertIn("显示前 30 本", status)
+
+    def test_newbooks_page_refresh_updates_home_list(self):
+        fresh = [Book(id=str(800 + i), hash="f%d" % i, title="刚收录%d" % i, author="作者", extension="pdf")
+                 for i in range(3)]
+        page = SearchPage(books=fresh, page=1, total_pages=1, total_items=3)
+        self.app.newbooks_year_from.set("2020")
+        self.app.newbooks_year_to.set("2026")
+        with mock.patch.object(self.ctx.newbooks, "fetch_today", return_value=page):
+            self.app.refresh_newbooks(force=True, source="manual")
+            self.assertTrue(self._wait_until(lambda: len(self.app.home_new_table.tree.get_children()) == 3, 4))
+        titles = [self.app.home_new_table.tree.set(i, "title") for i in self.app.home_new_table.tree.get_children()]
+        self.assertEqual(titles, ["刚收录0", "刚收录1", "刚收录2"], "收录页刷新后首页立即换成同一批书")
+        self.assertEqual(self.ctx.settings.newbooks_filter["start"], 2020)
+
+
 if __name__ == "__main__":
     unittest.main()

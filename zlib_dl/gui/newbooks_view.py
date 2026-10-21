@@ -316,6 +316,27 @@ class NewBooksMixin:
         elif stale and not getattr(self, '_newbooks_inflight', False):
             self.refresh_newbooks(force=True, source='auto')
 
+    def newbooks_applied_query(self) -> dict:
+        """最近收录页“已应用”的查询条件（与页面最近一次取书相同），首页“最近收录”用它保持一致。
+
+        取自保存的 newbooks_filter（每次刷新都会写入），不读输入框里尚未应用的修改。
+        """
+        saved = dict(getattr(self.ctx.settings, 'newbooks_filter', None) or {})
+        today = date.today().year
+        try:
+            start, end = int(saved.get('start', today - 1)), int(saved.get('end', today))
+            if not 1 <= start <= end <= 9999:
+                raise ValueError()
+        except (TypeError, ValueError):
+            start, end = today - 1, today
+        label = str(saved.get('language') or '简繁中文')
+        query = dict(language_filter=_LANGUAGE_LABEL_TO_CODE.get(label, config.LANGUAGE_ALL),
+                     year_from=start, year_to=end, limit=self.page_size('newbooks'))
+        if label == '组合语言' and saved.get('languages'):
+            query['languages'] = list(saved['languages'])
+        query['_label'] = '出版年 %d–%d · %s' % (start, end, label if label != '组合语言' else '组合语言')
+        return query
+
     def _quick_language(self, code: str) -> None:
         self.newbooks_language_var.set(config.LANGUAGE_LABELS[code])
         self.refresh_newbooks(force=False, source='filter')
@@ -371,6 +392,9 @@ class NewBooksMixin:
             self._newbooks_last_refresh = time.monotonic()
             self._newbooks_loaded = True
             self._show_newbooks(page)
+            if page.page == 1 and not offline and hasattr(self, '_render_home_newbooks'):
+                # 首页“最近收录”直接用这次结果：两处书目、顺序完全一致
+                self._render_home_newbooks(page)
             if not offline and source in ('manual', 'auto'):
                 self._notify_newbooks_found(page)
                 self._note_newbooks_refresh_result(page, source)
