@@ -24,7 +24,7 @@ class CoverPreview:
         self.iid = ""
         self._tree_size = (0, 0)
         self.tree.bind("<Motion>", self.motion, add="+")
-        for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<MouseWheel>", "<Unmap>"):
+        for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<MouseWheel>", "<Unmap>", "<Destroy>"):
             self.tree.bind(event, self.hide, add="+")
         # 只在表格尺寸真正变化时隐藏：布局期间重复到达的同尺寸 <Configure> 不应误关预览。
         self.tree.bind("<Configure>", self._on_configure, add="+")

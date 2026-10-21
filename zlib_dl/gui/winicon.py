@@ -159,5 +159,14 @@ def install(window, ico_path: str) -> bool:
 
     window.bind("<Map>", on_map, add="+")
     window.bind("<Configure>", on_configure, add="+")
-    window.after(300, lambda: apply_native_icon(window, ico_path, force=True))   # 首次显示后再设一次：Tk 映射窗口时可能重设自己的图标
+    # 首次显示后再设一次：Tk 映射窗口时可能重设自己的图标；窗口先关掉就取消，避免 invalid command name
+    job = window.after(300, lambda: apply_native_icon(window, ico_path, force=True))
+
+    def cancel(event):
+        if event.widget is window:
+            try:
+                window.after_cancel(job)
+            except Exception:  # noqa: BLE001
+                pass
+    window.bind("<Destroy>", cancel, add="+")
     return ok

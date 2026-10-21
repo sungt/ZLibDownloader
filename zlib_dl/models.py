@@ -225,6 +225,7 @@ class DownloadResult:
     size: int = 0
     filename: str = ""
     resumed: bool = False
+    warning: str = ""   # 已保存但需要提醒的情况（如网站上的文件本身结构有损）
 
 
 @dataclass

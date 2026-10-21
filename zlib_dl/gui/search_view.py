@@ -473,9 +473,10 @@ class SearchMixin:
         descending = self._search_sort_descending
         self.search_sort_direction_var.set("降序 ↓" if descending else "升序 ↑")
         self.search_sort_direction_button.configure(state="normal" if active else "disabled")
+        from .widgets import sort_heading
         for column, title in _SORT_COLUMNS.items():
-            arrow = (" ↓" if descending else " ↑") if active and label == title else ""
-            self.search_table.tree.heading(column, text=title + arrow)
+            sorted_here = active and label == title
+            self.search_table.tree.heading(column, text=sort_heading(column, title, descending) if sorted_here else title)
         books = self.ctx.search.sort_books(self._search_original_books, label, reverse=descending, secondary='size' if self.search_secondary_var.get() == '大小' else 'title')
         from ..rating_filter import book_rating, passes, threshold
         minimum = threshold(self.search_rating_var.get()) if hasattr(self, 'search_rating_var') else 0.0

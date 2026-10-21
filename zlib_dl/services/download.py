@@ -836,7 +836,7 @@ class DownloadManager(DownloadControlsMixin):
                 return
             task.file_path, task.downloaded = file_path, result.size
             task.extension = os.path.splitext(getattr(result, "filename", "") or file_path)[1].lstrip(".").lower() or task.extension
-            status, error = TaskStatus.COMPLETED.value, ""
+            status, error = TaskStatus.COMPLETED.value, str(getattr(result, "warning", "") or "")
             try:
                 self._record_file(task)
             except Exception as exc:

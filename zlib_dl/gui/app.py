@@ -1024,7 +1024,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             self.root.bell()
             message = "下载完成：%s" % (task.title or task.book_id)
             self.root.title("%s v%s  ·  %s" % (APP_NAME, APP_VERSION, message))
-            self.root.after(4000, lambda: self.root.title("%s v%s" % (APP_NAME, APP_VERSION)))
+            self._after_startup.append(self.root.after(4000, lambda: self.root.title("%s v%s" % (APP_NAME, APP_VERSION))))
         except Exception:
             pass
 
@@ -1175,7 +1175,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             messagebox.showwarning("打开失败", "没有文件路径", parent=self.root)
             return
         if not os.path.exists(path):
-            messagebox.showwarning("文件不存在", "文件已被移动或删除：\n%s" % path, parent=self.root)
+            self.missing_file(path)
             return
         try:
             from ..osutil import open_with_default
@@ -1200,7 +1200,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             messagebox.showwarning("打开方式", "没有文件路径", parent=self.root)
             return
         if not os.path.isfile(path):
-            messagebox.showwarning("文件不存在", "文件已被移动或删除：\n%s" % path, parent=self.root)
+            self.missing_file(path)
             return
         try:
             from ..osutil import open_with_choice
@@ -1221,8 +1221,34 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
             log.warning("打开目录失败：%s", exc)
             messagebox.showerror("打开目录失败", str(exc), parent=self.root)
 
+    def missing_file(self, path: str) -> None:
+        """文件被移走或删除：不弹错误框，提示一行并提供“在下载目录里查找”。"""
+        name = os.path.basename(path) or path
+        log.warning("文件已被移动或删除：%s", path)
+        self.toast("文件已被移动或删除：%s" % name, "warning", action=("在下载目录里查找", lambda: self.find_moved_file(path)))
+
+    def find_moved_file(self, path: str) -> None:
+        """在下载目录（最多 4 层子目录）里找同名文件；找到就在资源管理器里选中它。"""
+        name = os.path.basename(path)
+        root_dir = self._normalize_path(self.ctx.settings.download_dir) or self._normalize_path(config.default_download_dir())
+
+        def work():
+            from ..osutil import find_file_named
+            return find_file_named(root_dir, name, max_depth=4)
+
+        def done(found):
+            if not found:
+                self.toast("下载目录里没有找到“%s”；可在书库用“修复路径”重新定位" % name, "warning")
+                return
+            self.reveal_file(found)
+            self.toast("找到同名文件：%s（书库“修复路径”可更新记录）" % found, "success")
+        self.run_async(work, on_done=done, name="查找移动的文件", silent_error=True)
+
     def reveal_file(self, path: str) -> None:
         from ..shell import reveal_file
+        if path and not os.path.exists(self._normalize_path(path)):
+            self.missing_file(self._normalize_path(path))
+            return
         # PIDL 解析和资源管理器调用在后台执行，避免慢目录使界面停止响应。
         self.run_async(lambda: reveal_file(path), name='打开所在目录并选中文件')
 
@@ -1351,6 +1377,7 @@ class ZLibraryApp(BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, Ne
         for after_id in [self._after_poll, self._after_status, self._after_tray,
                          getattr(self, '_after_newbooks_refresh', None),
                          getattr(self, '_after_ratings_changed', None),
+                         getattr(self, '_after_newbooks_retry', None),
                          getattr(self, '_marker_after', None), getattr(self, '_after_maintenance', None),
                          *self._after_startup]:
             if after_id:

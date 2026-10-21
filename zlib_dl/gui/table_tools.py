@@ -68,7 +68,11 @@ class CheckSelection:
         self.tree.focus_set()
         self.tree.focus(iid)
         column = self.tree.identify_column(event.x)
-        checked_column = self.tree.column(column, 'id') if column != '#0' else '#0'
+        try:
+            checked_column = self.tree.column(column, 'id') if column != '#0' else '#0'
+        except tk.TclError:
+            # 点在最后一列右侧的空白处（或列刚被隐藏）：identify_column 给出的序号已不存在
+            checked_column = ''
         if checked_column == 'checked' or self.mode() == 'row' or event.state & 5:
             self.toggle(iid, event)
         return 'break'
@@ -144,7 +148,8 @@ class CellTooltip:
     def __init__(self, tree):
         self.tree, self.window, self.after, self.cell = tree, None, None, None
         tree.bind('<Motion>', self.motion, add='+')
-        for event in ('<Leave>', '<ButtonPress>', '<MouseWheel>', '<KeyPress>', '<Unmap>'):
+        # <Destroy>：表格销毁时取消待显示的提示，避免 invalid command name 噪音
+        for event in ('<Leave>', '<ButtonPress>', '<MouseWheel>', '<KeyPress>', '<Unmap>', '<Destroy>'):
             tree.bind(event, self.hide, add='+')
 
     def hide(self, event=None):
@@ -162,7 +167,10 @@ class CellTooltip:
         if not row or column == '#0' or self.tree.identify_region(event.x, event.y) != 'cell':
             self.hide()
             return
-        key = self.tree.column(column, 'id')
+        try:
+            key = self.tree.column(column, 'id')
+        except tk.TclError:   # 指在最后一列右侧的空白处
+            key = ''
         if key not in ('title', 'error', 'path', 'checked'):
             self.hide()
             return

@@ -211,6 +211,28 @@ def _api_retry_sleep(attempt: int, exc: Optional[BaseException] = None) -> None:
     time.sleep(base + random.uniform(0, config.API_RETRY_JITTER))
 
 
+# 网站登录接口的英文提示 → 中文；/rpc.php 有时只回 validationError=1（数字），这时用 EAPI 给出的原因
+_LOGIN_MESSAGES = (
+    ("incorrect email or password", "邮箱或密码错误"),
+    ("user not found", "账户不存在"),
+    ("too many", "尝试次数过多，请稍后再试"),
+    ("captcha", "网站要求人机验证，请改用浏览器登录后导入 Cookie"),
+    ("email", "邮箱格式不正确"),
+)
+
+
+def login_error_text(raw, fallback: str = "") -> str:
+    """把登录接口的错误换成看得懂的中文；数字/布尔类的错误码改用 fallback（通常是 EAPI 的原因）。"""
+    text = _to_text(raw).strip()
+    if not text or text.isdigit() or text.lower() in ("true", "false"):
+        text = str(fallback or "").strip()
+    lowered = text.lower()
+    for needle, message in _LOGIN_MESSAGES:
+        if needle in lowered:
+            return "%s（%s）" % (message, text)   # 保留网站原文，便于对照排查
+    return text or "网站拒绝登录（未给出原因），请检查邮箱和密码"
+
+
 class ZLibraryClient:
     """一个账户一个实例。所有需要登录的调用都基于实例内置的凭据快照。"""
 
@@ -553,10 +575,10 @@ class ZLibraryClient:
         validation_error = ((payload.get("response") or {}).get("validationError")
                             if isinstance(payload, dict) else None)
         if validation_error:
-            raise AuthError("登录失败：%s" % _to_text(validation_error))
+            raise AuthError("登录失败：%s" % login_error_text(validation_error, eapi_error))
         error_text = _to_text(payload.get("error")) if isinstance(payload, dict) else ""
         if error_text:
-            raise AuthError("登录失败：%s" % error_text)
+            raise AuthError("登录失败：%s" % login_error_text(error_text, eapi_error))
 
         self._absorb_jar_cookies()
         if not self.logged_in:
@@ -1023,16 +1045,25 @@ class ZLibraryClient:
             raise DownloadIncompleteError("文件大小校验失败：实际 %d，预期 %d" % (downloaded, expected_size))
         if downloaded <= 0:
             raise DownloadIncompleteError("下载得到空文件")
-        verify_md5(part_path, expected_md5, filename, cancel_event=cancel_event)
+        trusted = verify_md5(part_path, expected_md5, filename, cancel_event=cancel_event)
 
         return self._finalize(part_path, final_path, filename, downloaded, resumed=offset > 0,
-                              cancel_event=cancel_event, progress=progress)
+                              cancel_event=cancel_event, progress=progress, trusted=bool(trusted))
 
     @staticmethod
     def _finalize(part_path: str, final_path: str, filename: str, size: int, *, resumed: bool,
-                  cancel_event=None, progress=None) -> DownloadResult:
-        validate_download(part_path, filename, cancel_event=cancel_event,
-                          checkpoint=(lambda: progress(size, size, 0.0)) if progress else None)
+                  cancel_event=None, progress=None, trusted: bool = False) -> DownloadResult:
+        warning = ""
+        try:
+            validate_download(part_path, filename, cancel_event=cancel_event,
+                              checkpoint=(lambda: progress(size, size, 0.0)) if progress else None)
+        except DownloadContentError as exc:
+            # 与网站 MD5 完全一致却通不过结构校验：网站上的文件本身就是这样，重下只会再耗一次额度。
+            # 网页 / 格式不符仍然拒绝；结构有损的照样保存，并在队列里提醒。
+            if not trusted or str(exc).startswith(("下载内容是网页", "内容与 PDF 格式不符", "ZIP 内容不是 EPUB")):
+                raise
+            warning = "已保存，但网站上的文件本身结构有损（与网站 MD5 一致）：%s；部分阅读器可能打不开，可换其它版本" % exc
+            log.warning("文件与网站 MD5 一致但结构校验未通过，已保留：%s（%s）", filename, exc)
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("下载取消")
         # Windows rename 不覆盖已有文件；其它平台用原子硬链接同样避免覆盖。
@@ -1055,7 +1086,7 @@ class ZLibraryClient:
         log.info("下载完成：%s（%d 字节）", os.path.basename(target), size)
         from .resume import ResumeState
         ResumeState(part_path, "").remove()
-        return DownloadResult(path=target, size=size, filename=os.path.basename(target), resumed=resumed)
+        return DownloadResult(path=target, size=size, filename=os.path.basename(target), resumed=resumed, warning=warning)
 
     @staticmethod
     def _parse_content_range_start(value: str) -> Optional[int]:

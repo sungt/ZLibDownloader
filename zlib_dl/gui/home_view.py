@@ -334,6 +334,7 @@ class HomeMixin:
                     target.bind("<Enter>", self.enter, add="+")
                     target.bind("<Leave>", self.hide, add="+")
                     target.bind("<ButtonPress>", self.hide, add="+")
+                    target.bind("<Destroy>", self.hide, add="+")
 
                 def enter(self, event=None):
                     self.after = self.target.after(600, lambda: self.show(event))

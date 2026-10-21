@@ -237,6 +237,30 @@ class NewBooksMixin:
         if minutes > 0 and not self._closing:
             self._after_newbooks_refresh = self.root.after(minutes * 60 * 1000, self._auto_refresh_newbooks)
 
+    QUICK_RETRY_SECONDS = 45
+
+    def _schedule_newbooks_quick_retry(self, exc) -> None:
+        """自动刷新偶发失败（TLS 断开、连接被重置、5xx）：45 秒后补刷一次，不必等满整个间隔。
+
+        每轮只补一次；补刷仍失败就按正常间隔等下一轮，避免网络真断时连续请求。
+        """
+        if self._closing or getattr(self, '_newbooks_quick_retried', False):
+            return
+        if not int(getattr(self.ctx.settings, 'newbooks_auto_refresh', 0) or 0):
+            return
+        from .. import errors as error_kinds
+        if error_kinds.classify(exc) not in ('network', 'domain', 'other'):
+            return
+        self._newbooks_quick_retried = True
+        log.info('最近收录自动刷新失败，%d 秒后补刷一次', self.QUICK_RETRY_SECONDS)
+
+        def retry():
+            self._after_newbooks_retry = None
+            if self._closing or getattr(self, '_newbooks_inflight', False):
+                return
+            self.refresh_newbooks(force=True, background=True, source='auto')
+        self._after_newbooks_retry = self.root.after(self.QUICK_RETRY_SECONDS * 1000, retry)
+
     def _newbooks_effective_interval(self) -> int:
         """实际自动刷新间隔：连续几次没有新书就逐步放慢，有新书立即恢复用户设置。"""
         from ..services.newbooks import adaptive_interval
@@ -264,6 +288,7 @@ class NewBooksMixin:
 
     def _auto_refresh_newbooks(self):
         self._after_newbooks_refresh = None
+        self._newbooks_quick_retried = False   # 新的一轮：失败时可以再补刷一次
         if self._closing:
             return
         self._schedule_newbooks_auto_refresh()
@@ -341,6 +366,7 @@ class NewBooksMixin:
         def done(page: SearchPage):
             if request_id != self._newbooks_request_id:
                 return
+            self._newbooks_quick_retried = False
             self._newbooks_inflight = False
             self._newbooks_last_refresh = time.monotonic()
             self._newbooks_loaded = True
@@ -361,6 +387,8 @@ class NewBooksMixin:
             total = self._newbooks_raw_page.total_pages if self._newbooks_raw_page else 0
             self.newbooks_next.configure(state='normal' if total > self._newbooks_page else 'disabled')
             log.warning("最近收录刷新（%s）%s：失败，%s", source_label, _now_text(), exc)
+            if source == 'auto':
+                self._schedule_newbooks_quick_retry(exc)
 
         self.run_async(work, on_done=done, on_error=failed, name="今日新书", silent_error=background or not force)
 

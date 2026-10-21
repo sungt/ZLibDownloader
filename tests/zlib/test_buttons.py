@@ -248,15 +248,19 @@ class ButtonAuditTest(unittest.TestCase):
         self.assertEqual(self.app.search_more.entrycget(0, 'state'), 'disabled')
         self.clipboard.assert_not_called()
         self.app.open_path("")
-        self.app.open_path(os.path.join(self._tmp.name, "missing.epub"))
-        self.assertEqual(self.warnings.call_count, 2)
+        with mock.patch.object(self.app, "toast") as toast:
+            # v1.27：文件被移走不再弹警告框，改为提示条 +“在下载目录里查找”
+            self.app.open_path(os.path.join(self._tmp.name, "missing.epub"))
+            self.assertIn("missing.epub", toast.call_args.args[0])
+            self.assertEqual(toast.call_args.kwargs["action"][0], "在下载目录里查找")
+        self.assertEqual(self.warnings.call_count, 1)
         self.app.open_book_page(Book(id="123", hash="abc"))
         self.assertTrue(self.browser.call_args.args[0].endswith("/book/123/abc"))
         self.browser.return_value = False
         self.app.open_url("https://example.invalid/book/1")
         self.errors.assert_called_once()
         self.app.open_url("")
-        self.assertEqual(self.warnings.call_count, 3)
+        self.assertEqual(self.warnings.call_count, 2)
         target = os.path.join(self._tmp.name, "book.epub")
         with open(target, "wb") as handle:
             handle.write(b"fixture")

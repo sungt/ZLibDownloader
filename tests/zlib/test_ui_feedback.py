@@ -628,10 +628,10 @@ class FeedbackGuiTest(unittest.TestCase):
         with mock.patch('zlib_dl.osutil.open_with_choice') as choice:
             self.app.open_with_dialog(path)
             choice.assert_called_once_with(path)
-        with mock.patch('tkinter.messagebox.showwarning') as warn, \
+        with mock.patch.object(self.app, 'toast') as toast, \
                 mock.patch('zlib_dl.osutil.open_with_choice') as choice:
             self.app.open_with_dialog(str(Path(self._tmp.name) / 'missing.epub'))
-            warn.assert_called_once()
+            self.assertIn('missing.epub', toast.call_args.args[0])
             choice.assert_not_called()
 
     # —— 反馈三：单击行任意位置切换选中 ——

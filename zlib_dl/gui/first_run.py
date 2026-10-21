@@ -139,8 +139,15 @@ class FirstRunWizard:
     def add_account(self) -> None:
         self.app.add_account_dialog()
         try:
-            self.window.after(500, self._refresh)
+            job = self.window.after(500, self._refresh)
+            self.window.bind("<Destroy>", lambda event: event.widget is self.window and self._cancel_after(job), add="+")
         except tk.TclError:
+            pass
+
+    def _cancel_after(self, job) -> None:
+        try:
+            self.window.after_cancel(job)
+        except (tk.TclError, ValueError):
             pass
 
     def _save_directory(self) -> bool:

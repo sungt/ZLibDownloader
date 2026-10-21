@@ -91,6 +91,9 @@ def launch_gui(paths=None, *, context=None) -> int:
     try:
         app = ZLibraryApp(root, ctx)
         app.instance_lock = instance
+        if getattr(ctx, "previous_crash", ""):
+            root.after(2500, lambda: app.toast("上次运行异常退出（%s），调用栈已记在日志目录的 crash.log" % ctx.previous_crash,
+                                               "warning", action=("打开日志目录", lambda: app.open_directory(ctx.paths.logs_dir))))
         root.mainloop()
     except Exception as exc:
         messagebox.showerror('启动失败', '界面初始化失败：%s' % exc, parent=root)
@@ -125,7 +128,16 @@ def _install_crash_logging(ctx):
         path = os.path.join(logs_dir, "crash.log")
         if os.path.exists(path) and os.path.getsize(path) > 1024 * 1024:
             os.replace(path, path + ".1")
+        previous_crash = prepare_crash_log(path)
+        if previous_crash:
+            log.warning("上次运行异常退出（%s），调用栈见 logs\\crash.log", previous_crash)
+            try:
+                ctx.previous_crash = previous_crash
+            except Exception:  # noqa: BLE001
+                pass
         handle = open(path, "a", encoding="utf-8")
+        handle.write(crash_header())
+        handle.flush()
         faulthandler.enable(file=handle, all_threads=True)
     except Exception as exc:  # noqa: BLE001 - 崩溃记录不可用不能影响启动
         log.debug("崩溃记录未启用：%s", exc)
@@ -143,6 +155,51 @@ def _install_crash_logging(ctx):
 
     threading.excepthook = hook
     return handle
+
+
+CRASH_HEADER = "--- 启动 "
+
+
+def crash_header(now=None) -> str:
+    """每次启动在 crash.log 里写一行时间与版本：以后崩溃时知道是哪一次运行、哪个版本。"""
+    from datetime import datetime
+    from .. import config
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    return "%s%s · v%s ---\n" % (CRASH_HEADER, stamp, config.APP_VERSION)
+
+
+def prepare_crash_log(path: str) -> str:
+    """整理 crash.log：去掉没有崩溃内容的启动行（正常退出的那些次），只留下真正崩溃的记录。
+
+    返回上一次运行若崩溃时的启动行（不含前缀），否则返回空串。
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            lines = stream.read().splitlines()
+    except OSError:
+        return ""
+    blocks, current = [], None
+    for line in lines:
+        if line.startswith(CRASH_HEADER):
+            current = [line]
+            blocks.append(current)
+        elif current is None:
+            current = [line]   # 旧版本没有启动行的内容：原样保留
+            blocks.append(current)
+        else:
+            current.append(line)
+    kept = [block for block in blocks if any(text.strip() for text in block[1:]) or not block[0].startswith(CRASH_HEADER)]
+    last = blocks[-1] if blocks else None
+    crashed = bool(last and last[0].startswith(CRASH_HEADER) and any(text.strip() for text in last[1:]))
+    if len(kept) != len(blocks):
+        try:
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write("".join("\n".join(block) + "\n" for block in kept))
+        except OSError:
+            pass
+    if crashed:
+        return last[0][len(CRASH_HEADER):].rstrip(" -")
+    return ""
 
 
 def _close_crash_logging(handle):

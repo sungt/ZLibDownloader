@@ -680,7 +680,7 @@ class DataTable:
         """排序列表头显示 ↓/↑（与搜索页、收录页一致），其余列恢复原标题。"""
         self._sort_key, self._sort_descending = str(key or ""), bool(descending)
         for column_key, title in (self._sort_titles or {}).items():
-            text = "%s %s" % (title, "↓" if self._sort_descending else "↑") if column_key == self._sort_key else title
+            text = sort_heading(column_key, title, self._sort_descending) if column_key == self._sort_key else title
             try:
                 self.tree.heading(column_key, text=text)
             except tk.TclError:
@@ -747,12 +747,19 @@ class DataTable:
             pass
 
     def _cancel_fit_title(self, event=None):
+        if event is not None and getattr(event, "widget", None) is self.tree:
+            self._tree_destroyed = True   # 销毁过程中还可能来 <Configure>：之后不再排定
         if self._fit_job is not None:
-            self.tree.after_cancel(self._fit_job)
+            try:
+                self.tree.after_cancel(self._fit_job)
+            except tk.TclError:
+                pass
             self._fit_job = None
 
     def _schedule_fit_title(self, event=None):
         self._cancel_fit_title()
+        if getattr(self, "_tree_destroyed", False):
+            return
         scale_changed = abs(self._scale_factor() - getattr(self, '_column_scale', self._scale_factor())) > .01
         if not self._manual_widths or scale_changed:
             self._fit_job = self.tree.after_idle(self._fit_title)
@@ -1582,6 +1589,8 @@ def task_status_text(task: DownloadTask) -> str:
         return task.status
     if status == TaskStatus.FAILED:
         return failure_label(task)
+    if status == TaskStatus.COMPLETED and "结构有损" in str(task.error or ""):
+        return "有损已存"   # 与网站 MD5 一致但文件本身有损：已保存，提醒换版本
     return status.label
 
 
@@ -1633,6 +1642,14 @@ def task_progress_ratio(task: DownloadTask) -> float:
 TITLE_COVER_COLORS = ("#3E6B6A", "#9A6A3A", "#8E4B45", "#4F6A8F", "#6E5A87", "#5E7A4A", "#7A6248", "#45707F")
 _COVER_SKIP = set(" \t\u3000《》〈〉「」『』【】[]()（）<>\"'“”‘’·•-—_:：,，.。!！?？#*~")
 _COVER_FONT = {}
+
+
+# 窄列排序时用短标题，保证 ↑/↓ 不被截掉（“豆瓣评分”列只有 72 像素）
+SHORT_SORT_TITLES = {"douban_rating": "评分"}
+
+
+def sort_heading(key: str, title: str, descending: bool) -> str:
+    return "%s %s" % (SHORT_SORT_TITLES.get(key, title), "↓" if descending else "↑")
 
 
 def cover_initial(title: str) -> str:
@@ -1852,6 +1869,8 @@ def task_tags(task: DownloadTask) -> Tuple[str]:
         status = TaskStatus(task.status)
     except ValueError:
         return ()
+    if status == TaskStatus.COMPLETED and "结构有损" in str(task.error or ""):
+        return ("record_pending",)   # 黄褐色：已保存但需要留意
     return {
         TaskStatus.FAILED: ("failed",),
         TaskStatus.COMPLETED: ("completed",),

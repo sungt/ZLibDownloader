@@ -34,3 +34,27 @@ def open_with_choice(path: str) -> None:
             subprocess.Popen([rundll32, "shell32.dll,OpenAs_RunDLL", path])
             return
     open_with_default(path)
+
+
+def find_file_named(root: str, name: str, *, max_depth: int = 4, limit: int = 20000) -> str:
+    """在 root 下（最多 max_depth 层）找文件名相同的文件（不区分大小写）；找不到返回空串。
+
+    limit 限制检查的条目数，避免把整个磁盘扫一遍。
+    """
+    if not root or not name or not os.path.isdir(root):
+        return ""
+    wanted = name.casefold()
+    base_depth = os.path.abspath(root).rstrip("\\/").count(os.sep)
+    seen = 0
+    for folder, dirs, files in os.walk(root):
+        depth = os.path.abspath(folder).rstrip("\\/").count(os.sep) - base_depth
+        if depth >= max_depth:
+            dirs[:] = []
+        for file_name in files:
+            seen += 1
+            if file_name.casefold() == wanted:
+                return os.path.join(folder, file_name)
+        seen += len(dirs)
+        if seen > limit:
+            break
+    return ""

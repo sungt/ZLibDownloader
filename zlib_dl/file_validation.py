@@ -209,8 +209,8 @@ def file_md5(path: str, *, cancel_event=None) -> str:
     return digest.hexdigest()
 
 
-def verify_md5(part_path: str, expected: str, filename: str, *, cancel_event=None) -> None:
-    """网站提供 MD5 时逐字节校验。
+def verify_md5(part_path: str, expected: str, filename: str, *, cancel_event=None) -> bool:
+    """网站提供 MD5 时逐字节校验；与网站一致返回 True（没有 MD5 或按“两次相同”放行返回 False）。
 
     第一次不符：丢弃临时文件并记下这次的 MD5，交由任务重试从头下载。
     第二次仍不符但与上次完全相同：说明两次拿到的是同一份文件，多半是网站记录有误，
@@ -222,7 +222,7 @@ def verify_md5(part_path: str, expected: str, filename: str, *, cancel_event=Non
 
     expected = str(expected or "").strip().lower()
     if not _MD5_PATTERN.fullmatch(expected):
-        return
+        return False
     actual = file_md5(part_path, cancel_event=cancel_event)
     marker = md5_mismatch_path(part_path)
     if actual == expected:
@@ -231,7 +231,7 @@ def verify_md5(part_path: str, expected: str, filename: str, *, cancel_event=Non
         except OSError:
             pass
         log.info("MD5 校验通过：%s", filename)
-        return
+        return True
     previous = ""
     try:
         with open(marker, "r", encoding="ascii") as handle:
@@ -245,7 +245,7 @@ def verify_md5(part_path: str, expected: str, filename: str, *, cancel_event=Non
             pass
         log.warning("MD5 与网站记录不一致，但两次完整下载结果相同，已保留文件：%s（网站 %s，实际 %s）",
                     filename, expected, actual)
-        return
+        return False
     try:
         with open(marker, "w", encoding="ascii") as handle:
             handle.write(actual)
