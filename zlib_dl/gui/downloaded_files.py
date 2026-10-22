@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ..logs import log
 from ..netutil import human_size
-from .file_menu import popup_file_menu
+from .file_menu import bind_file_clipboard_keys, popup_file_menu
 from .widgets import DataTable, action_button
 
 DOWNLOADED_FILE_COLUMNS = [
@@ -138,6 +138,7 @@ def show_downloaded_files(host, book, records: Optional[List[Dict[str, Any]]] = 
 
     table.tree.bind("<Button-3>", show_menu)
     table.tree.bind("<Shift-F10>", lambda event: show_menu())
+    bind_file_clipboard_keys(host, table.tree, selected_paths)
     controls = ttk.Frame(dialog, padding=(14, 10, 14, 12))
     controls.pack(fill="x")
     action_button(controls, text="打开文件", icon="book", command=open_file).pack(side="left", padx=3)

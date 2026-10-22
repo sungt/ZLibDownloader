@@ -13,6 +13,10 @@ from .. import config
 from .widgets import action_button
 
 RELEASE_HIGHLIGHTS = {
+    "1.28.1": [
+        "列表里选中多本书后右键“复制文件 / 剪切文件”，到资源管理器目标文件夹 Ctrl+V 粘贴（快捷键 Ctrl+Shift+C / Ctrl+X）。",
+        "Ctrl+V 识别剪贴板、EPUB 底本质量检查、同书版本对比、额度规划与下载统计（1.28.0）。",
+    ],
     "1.28.0": [
         "主窗口按 Ctrl+V：自动识别剪贴板里的书籍链接、ISBN 或书名清单，转到对应的批量功能。",
         "EPUB 底本质量检查：目录、封面、注释是否链接、简繁、扫描版，书库新增“底本”列与筛选。",

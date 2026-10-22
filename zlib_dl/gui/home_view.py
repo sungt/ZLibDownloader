@@ -12,7 +12,7 @@ from .. import config
 from ..models import normalize_year
 from ..netutil import human_size
 from ..services.douban import text_for
-from .file_menu import popup_file_menu
+from .file_menu import bind_file_clipboard_keys, popup_file_menu
 from .widgets import action_button, DataTable, book_iid, card, friendly_time, language_label
 from .theme import PALETTE as P, on_theme_change
 from .newbooks_view import _first_seen_text
@@ -587,6 +587,7 @@ class HomeMixin:
 
         table.tree.bind("<Button-3>", show_menu)
         table.tree.bind("<Shift-F10>", lambda event: show_menu())
+        bind_file_clipboard_keys(self, table.tree, selected_paths)
 
         # 记忆尺寸与位置：拖动/缩放时记录，关闭（含随主程序退出）时写回设置
         geometry_state = {'value': ''}

@@ -154,6 +154,10 @@ class BookActionsMixin:
         table.tree.bind('<Shift-F10>', lambda event: self._keyboard_book_menu(table, books, source))
         table.double_click_action = lambda: self.ctx.settings.double_click_action
         table.tree.bind('<Return>', lambda event: self._open_book_row(table, books, source, event))
+        # 复制 / 剪切所选书目的本地文件到系统剪贴板（Ctrl+C 仍是复制表格文字）
+        table.tree.bind('<Control-Shift-KeyPress-C>', lambda event: self._clipboard_rows(table, books, cut=False))
+        table.tree.bind('<Control-x>', lambda event: self._clipboard_rows(table, books, cut=True))
+        table.tree.bind('<Control-X>', lambda event: self._clipboard_rows(table, books, cut=True))
 
     def _open_book_row(self, table, books, source, event=None):
         if event is not None and getattr(event, 'state', 0) & 4:
@@ -245,6 +249,30 @@ class BookActionsMixin:
             log.info('发送到 Kindle：%s', message)
         return ok
 
+    def copy_files_to_clipboard(self, paths, *, cut: bool = False) -> bool:
+        """把本地文件放进系统剪贴板，之后在资源管理器的目标文件夹里 Ctrl+V 粘贴（复制或移动）。"""
+        from ..file_clipboard import set_files
+        try:
+            hwnd = int(self.root.wm_frame(), 16)   # Windows 上是顶层窗口句柄
+        except (tk.TclError, ValueError, TypeError):
+            hwnd = 0
+        ok, message = set_files(paths, cut=cut, hwnd=hwnd)
+        if ok and cut:
+            message += "；移动后书库记录会显示“文件缺失”，可在书库用“修复路径”指向新位置"
+        self.toast(message, 'success' if ok else 'warning')
+        if ok:
+            log.info('%s文件到剪贴板：%d 个', '剪切' if cut else '复制', len(paths))
+        return ok
+
+    def _clipboard_rows(self, table, books_for_rows, *, cut: bool):
+        """快捷键：所选行（没有选中时用焦点行）的本地文件放进剪贴板。"""
+        rows = list(table.tree.selection()) or ([table.tree.focus()] if table.tree.focus() else [])
+        if not rows:
+            self.toast('请先选择书目', 'warning')
+            return 'break'
+        self.copy_files_to_clipboard(self._saved_paths_for_rows(table, rows, books_for_rows()), cut=cut)
+        return 'break'
+
     def _saved_paths_for_rows(self, table, rows, books):
         """所选行已存在的本地文件路径（用于“发送到 Kindle”等文件操作）。"""
         paths = []
@@ -303,9 +331,11 @@ class BookActionsMixin:
             menu = table.book_menu = tk.Menu(tree, tearoff=False)
         menu.delete(0, "end")
 
-        def command(text, icon, callback, *, state='normal'):
+        def command(text, icon, callback, *, state='normal', accelerator=''):
             photo = button_icon(tree, icon, PALETTE["text"])
             kwargs = {"image": photo, "compound": "left"} if photo else {}
+            if accelerator:
+                kwargs["accelerator"] = accelerator
             menu.add_command(label=text, command=callback, state=state, **kwargs)
 
         if table is self.queue_table:
@@ -348,8 +378,15 @@ class BookActionsMixin:
                 state='normal' if local else 'disabled')
         command('打开所在目录并选中文件', 'folder',
                 lambda: self.reveal_file(path), state='normal' if path else 'disabled')
+        local_paths = self._saved_paths_for_rows(table, chosen_rows, books)
+        count = '（%d 个）' % len(local_paths) if len(local_paths) > 1 else ''
+        file_state = 'normal' if local_paths else 'disabled'
+        command('复制文件' + count, 'copy', lambda: self.copy_files_to_clipboard(local_paths),
+                state=file_state, accelerator='Ctrl+Shift+C')
+        command('剪切文件' + count, 'cut', lambda: self.copy_files_to_clipboard(local_paths, cut=True),
+                state=file_state, accelerator='Ctrl+X')
         from .external_tools_view import add_tools_menu
-        add_tools_menu(self, menu, self._saved_paths_for_rows(table, chosen_rows, books))
+        add_tools_menu(self, menu, local_paths)
         kindle = self.kindle_menu_entry(self._saved_paths_for_rows(table, chosen_rows, books))
         if kindle:
             kindle_label, kindle_state, kindle_paths = kindle
