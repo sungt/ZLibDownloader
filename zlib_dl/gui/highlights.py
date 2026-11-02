@@ -13,6 +13,10 @@ from .. import config
 from .widgets import action_button
 
 RELEASE_HIGHLIGHTS = {
+    "1.28.2": [
+        "翻页、跳页或换筛选条件后，列表从第一行开始显示；同一页刷新仍保持原位置。",
+        "列表多选后右键“复制文件 / 剪切文件”，到资源管理器里 Ctrl+V 粘贴（1.28.1）。",
+    ],
     "1.28.1": [
         "列表里选中多本书后右键“复制文件 / 剪切文件”，到资源管理器目标文件夹 Ctrl+V 粘贴（快捷键 Ctrl+Shift+C / Ctrl+X）。",
         "Ctrl+V 识别剪贴板、EPUB 底本质量检查、同书版本对比、额度规划与下载统计（1.28.0）。",

@@ -129,6 +129,7 @@ class QueueMixin:
             except OSError as exc:
                 log.warning('保存队列筛选失败：%s', exc)
         self._reload_queue_table()
+        self.queue_table.scroll_to_top()   # 换了视图 / 状态 / 年份筛选：从第一行看起
 
     def queue_scroll_top(self):
         self.queue_table.tree.yview_moveto(0.0)

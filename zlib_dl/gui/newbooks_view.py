@@ -442,6 +442,9 @@ class NewBooksMixin:
             self.newbooks_status_var.set("找到 %d 本，共 %s 条 / %s 页，当前第 %d 页%s" %
                                          (len(page.books), page.total_items or "?", page.total_pages or "?", page.page, hint))
         self.newbooks_pager.set_page(page.page, page.total_pages)
+        # 翻页、跳页、换年份 / 语言、改每页条数：回到顶部；同一页刷新或评分到达后重新筛选：保持位置
+        self.newbooks_table.show_view(("newbooks", page.page, self._newbooks_applied_filter,
+                                       self.page_size("newbooks")))
         self.load_covers(cover_pairs)
         self.backfill_years_from(list(getattr(self._newbooks_raw_page, "books", []) or []))
         self._refresh_book_download_markers()

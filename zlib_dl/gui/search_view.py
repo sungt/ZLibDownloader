@@ -297,6 +297,8 @@ class SearchMixin:
             cover_pairs.append((book.cover, iid))
         self._apply_search_sort()
         self._sync_search_selection()
+        # 每次请求返回的是新的 SearchPage 对象；本页筛选重绘复用同一个对象，位置不动
+        self.search_table.show_view(("search", id(page), page.page))
         received = page.received_count or len(page.books)
         total = page.total_items if page.total_items else (0 if not received else '未知')
         displayed = ('合并为 %d 本' if self.search_group_var.get() else '显示 %d 本') % len(books)

@@ -78,6 +78,7 @@ class NoticesMixin:
         self.notices_hint.set("共 %d 条，未读 %d 条（本次运行内有效）" % (total, unread))
         if selected and table.exists(selected):
             table.tree.selection_set(selected)
+        table.show_view(("notices", wanted))   # 换了类型筛选就回到顶部
         self._update_notice_badge()
 
     def notices_mark_read(self) -> None:

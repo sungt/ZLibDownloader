@@ -218,6 +218,9 @@ class LibraryMixin(CatalogMixin):
                     tags=('downloaded',) if record['exists'] else ('download_missing',))
             self.library_table.tree.selection_set([i for i in selected if self.library_table.exists(i)])
             self.library_checks.sync()
+            # 翻页 / 换条件 / 换排序 → 顶部；编辑、检查底本后的原页重载 → 原位置
+            self.library_table.show_view(('library', page, tuple(sorted(filters.items())), sort, descending,
+                                          limit, minimum))
             self.library_status.set('共 %d 本 · 第 %d / %d 页 · 本页缺失 %d；“修复路径”可重新定位' % (
                 count, page, pages, sum(not r['exists'] for r in records)) + '；Del 回收文件并移除记录')
             self.library_pager.set_page(page, pages)

@@ -45,6 +45,9 @@ class V128GuiTest(unittest.TestCase):
     # —— A7 首次启动向导 ——
 
     def test_wizard_has_step_rail_and_bottom_buttons(self):
+        self.root.geometry("1024x640")
+        self.root.deiconify()
+        self._pump(0.2)
         wizard = self.app.show_first_run_wizard()
         self._pump(0.2)
         styles = [str(item.cget("style")) for item in wizard.step_items]
@@ -54,6 +57,10 @@ class V128GuiTest(unittest.TestCase):
         self._pump(0.1)
         self.assertEqual(wizard.step, 2, "点左侧步骤直接跳转")
         self.assertTrue(str(wizard.step_items[0].cget("text")).startswith("✓"), "已完成的步骤打勾")
+        # Windows 上窗口首次绘制较慢：未映射时 winfo_rooty() 返回 0，必须等控件真正显示后再比位置
+        self.assertTrue(self._wait_until(lambda: wizard.next_button.winfo_ismapped()
+                                         and wizard.step_label.winfo_ismapped(), 6), "向导控件应已显示")
+        wizard.window.update_idletasks()
         self.assertGreater(wizard.next_button.winfo_rooty(), wizard.step_label.winfo_rooty() + 40, "按钮在底部")
         wizard.skip()
 

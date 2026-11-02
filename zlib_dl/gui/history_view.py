@@ -164,7 +164,7 @@ class HistoryMixin:
         self._history_request = getattr(self, "_history_request", 0) + 1
         request_id = self._history_request
         requested_page = int(page if page is not None else self._history_page)
-        selected, scroll = self.history_table.selected(), self.history_table.tree.yview()
+        selected = self.history_table.selected()
         sort, descending = getattr(self, '_history_sort', ('', False))
         limit = self.page_size('history')
 
@@ -181,7 +181,12 @@ class HistoryMixin:
                 return   # 用户已经改了筛选或翻到别页：丢弃过期结果
             count, pages, current, entries = result
             self._history_page = current
-            self._fill_history_table(entries, count, pages, selected, scroll)
+            key = ("history", current, tuple(sorted(filters.items())), sort, descending, limit)
+            # 换了一页或换了条件：不还原旧位置，填好后回到顶部；同一页重载才还原
+            # 位置在结果回来时再读：加载期间用户滚动过，以最新位置为准
+            keep = self.history_table.tree.yview() if key == self.history_table._view_key else None
+            self._fill_history_table(entries, count, pages, selected, keep)
+            self.history_table.show_view(key)
 
         self.run_async(work, on_done=done, name='读取下载历史', silent_error=True)
 

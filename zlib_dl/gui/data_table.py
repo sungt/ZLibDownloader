@@ -51,6 +51,7 @@ class DataTable:
         self._separator_click = None
         self._reorder = None
         self._fit_job = None
+        self._view_key = None   # 当前显示的是哪一批内容（页码 + 条件）；变了就滚回顶部，见 show_view
         keys = [c[0] for c in self.columns]
         self.tree = _Tree(self.frame, columns=keys, show=("tree headings" if show_tree else "headings"),
                                  selectmode=selectmode, height=height)
@@ -768,6 +769,22 @@ class DataTable:
                 self._empty_widget.place_forget()
         except tk.TclError:
             pass
+
+    def scroll_to_top(self) -> None:
+        """把列表滚回第一行。"""
+        try:
+            self.tree.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+
+    def show_view(self, key) -> bool:
+        """列表内容填好后调用：换了一批内容（翻页、跳页、改每页条数、换查询 / 筛选 / 排序）就滚回顶部，
+        返回 True；同一页只是刷新（下载完成、评分到达、编辑后重载）则保持原来的位置，返回 False。"""
+        changed = key != self._view_key
+        self._view_key = key
+        if changed:
+            self.scroll_to_top()
+        return changed
 
     def clear(self) -> None:
         hidden = [iid for iid in getattr(self, "_detached", ()) if self.tree.exists(iid)]
