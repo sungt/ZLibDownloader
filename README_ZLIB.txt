@@ -1,5 +1,5 @@
-﻿ZLibraryDownloader v1.28.2（Windows x64）
-构建日期：2026-11-02
+﻿ZLibraryDownloader v1.29.0（Windows x64）
+构建日期：2026-11-03
 ====================================================
 
 完整使用说明：docs\使用说明.txt

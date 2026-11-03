@@ -12,7 +12,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..logs import log
-from ..services.douban import DoubanBlocked, display_text, rating_key, remember_text
+from ..services.douban import DoubanBlocked, DoubanNetworkError, display_text, rating_key, remember_text
 
 SCHEDULE_DELAY_MS = 250      # 列表刷新后合并触发
 QUERY_INTERVAL = 4.0         # 两次联网查询的最小间隔（秒）：豆瓣对搜索频率较敏感，宁可慢一点
@@ -25,6 +25,10 @@ MAX_PENDING = 400            # 单轮最多挂起的查询数，避免历史上�
 LOADING_TEXT = "…"           # 正在查询/等待重试时的占位符（“没查到”显示空）
 BLOCKED_PREFIX = "受限"      # 全局限流期间未查到的书显示“受限12分”：说明为什么空着、多久后继续
 SLOW_AFTER_BLOCK = 30 * 60   # 限流解除后这段时间内查询间隔加倍，避免刚恢复又被限
+OFFLINE_PREFIX = "暂停"      # 连不上豆瓣、整体暂停期间未查到的书显示“暂停3分”
+NETWORK_PAUSE_AFTER = 3      # 连续这么多次连不上豆瓣（与书无关的网络错误），就整体暂停
+NETWORK_PAUSE = 2 * 60       # 首次整体暂停时长（秒），之后逐次翻倍
+MAX_NETWORK_PAUSE = 30 * 60  # 整体暂停最长时长（秒）
 
 
 class DoubanRatingLoader:
@@ -40,6 +44,9 @@ class DoubanRatingLoader:
         self._blocked_streak = 0
         self._slow_until = 0.0
         self._failures = 0
+        self._network_streak = 0                      # 连续“连不上豆瓣”的次数（成功一次清零）
+        self._pause_reason = ""                       # 整体暂停的原因：blocked 被豆瓣限流 / offline 连不上
+        self._network_reason = ""                     # 最近一次连不上的短原因（如“直连：连接超时”）
         self._closed = False
         # 节流参数做成实例属性：测试可以注入很小的值，不必打补丁改模块常量，
         # 也避免“测试还没装好 mock，定时器已经按真实间隔发起请求”这种偶发失败。
@@ -161,11 +168,19 @@ class DoubanRatingLoader:
 
     def blocked_text(self) -> str:
         minutes = self.blocked_minutes()
-        return "%s%d分" % (BLOCKED_PREFIX, minutes) if minutes else ""
+        prefix = OFFLINE_PREFIX if self._pause_reason == "offline" else BLOCKED_PREFIX
+        return "%s%d分" % (prefix, minutes) if minutes else ""
 
     @staticmethod
     def is_placeholder(text: str) -> bool:
-        return text == LOADING_TEXT or str(text or "").startswith(BLOCKED_PREFIX)
+        text = str(text or "")
+        return text == LOADING_TEXT or text.startswith(BLOCKED_PREFIX) or text.startswith(OFFLINE_PREFIX)
+
+    def _pause_status(self) -> str:
+        if self._pause_reason == "offline":
+            return "豆瓣查询状态：连不上豆瓣（%s），约 %d 分钟后自动再试；可换“豆瓣连接方式”后点“立即重试评分查询”" % (
+                self._network_reason or "网络错误", self.blocked_minutes())
+        return "豆瓣查询状态：豆瓣受限，约 %d 分钟后继续（期间暂停评分查询）" % self.blocked_minutes()
 
     def _apply(self, rows: List[Dict[str, Any]]) -> None:
         blocked = self.blocked_text() if self._enabled() else ""
@@ -209,6 +224,8 @@ class DoubanRatingLoader:
         self._blocked_streak = 0
         self._slow_until = 0.0
         self._failures = 0
+        self._network_streak = 0
+        self._pause_reason = ""
         self.last_error = ""
         self._next_at = 0.0
         if self._after is not None:
@@ -267,13 +284,14 @@ class DoubanRatingLoader:
             self._apply(self._rows())
             status = getattr(self.app, "douban_status_var", None)
             if status is not None:
-                status.set("豆瓣查询状态：豆瓣受限，约 %d 分钟后继续（期间暂停评分查询）" % self.blocked_minutes())
+                status.set(self._pause_status())
             self._schedule_after(min(self._blocked_until - now + 1, 60) * 1000, self._wake)
             return
         if self._blocked_until:
-            # 刚从限流恢复：清掉“受限N分”占位
+            # 刚从限流 / 暂停恢复：清掉“受限N分”“暂停N分”占位
             self._blocked_until = 0.0
             self._apply(self._rows())
+            self._pause_reason = ""
         if not self._pending:
             return
         if now < self._next_at:
@@ -304,9 +322,13 @@ class DoubanRatingLoader:
                 return
             self._failures = 0
             self._blocked_streak = 0
+            if self._network_streak >= NETWORK_PAUSE_AFTER:
+                log.info("豆瓣已恢复连接（%s）", getattr(self.app.ctx.douban, "last_route", "") or "已连上")
+            self._network_streak = 0
             self.last_error = ""
             if status is not None:
-                status.set("豆瓣查询状态：最近查询成功")
+                route = getattr(self.app.ctx.douban, "last_route", "")
+                status.set("豆瓣查询状态：最近查询成功" + ("（%s）" % route if route else ""))
             self._failed_keys.pop(key, None)
             self._store(key, rating)
             self._apply(self._rows())
@@ -323,17 +345,37 @@ class DoubanRatingLoader:
             self.last_error = str(exc)
             if status is not None:
                 status.set("豆瓣查询状态："+str(exc))
+            if not isinstance(exc, DoubanNetworkError):
+                self._network_streak = 0
             if isinstance(exc, DoubanBlocked):
                 # 限流/验证：指数退避，避免连续请求把限制拖得更长
                 self._blocked_streak = min(self._blocked_streak + 1, 4)
                 backoff = min(BLOCKED_BACKOFF * (2 ** (self._blocked_streak - 1)), MAX_BLOCKED_BACKOFF)
                 self._blocked_until = time.time() + backoff
+                self._pause_reason = "blocked"
                 self._slow_until = self._blocked_until + SLOW_AFTER_BLOCK
                 # 连续限流只在第一次记警告，其后记 info：日志不再被同一原因刷屏
                 (log.warning if self._blocked_streak == 1 else log.info)(
                     "豆瓣评分暂时不可用：%s（%d 分钟后继续，期间暂停查询）", exc, backoff // 60)
                 if status is not None:
                     status.set("豆瓣查询状态：豆瓣受限，约 %d 分钟后继续（期间暂停评分查询）" % (backoff // 60))
+            elif isinstance(exc, DoubanNetworkError):
+                # 连不上豆瓣与书无关：一两次当作抖动，只推迟这本书；连续几次就整体暂停并逐次加长，
+                # 不再每 4 秒对着断开的网络重试（旧版一天能刷出上万行“豆瓣请求失败”）。
+                self._network_streak += 1
+                self._network_reason = getattr(exc, "reason", "") or str(exc)
+                self._failed_keys[key] = time.time() + self.error_retry
+                if self._network_streak >= NETWORK_PAUSE_AFTER:
+                    level = self._network_streak - NETWORK_PAUSE_AFTER
+                    pause = min(NETWORK_PAUSE * (2 ** min(level, 8)), MAX_NETWORK_PAUSE)
+                    self._blocked_until = time.time() + pause
+                    self._pause_reason = "offline"
+                    (log.warning if level == 0 else log.info)(
+                        "豆瓣评分暂停 %d 分钟：连续 %d 次连不上豆瓣（%s）", pause // 60, self._network_streak, exc)
+                    if status is not None:
+                        status.set(self._pause_status())
+                else:
+                    log.debug("豆瓣评分查询失败：%s", exc)
             else:
                 log.debug("豆瓣评分查询失败：%s", exc)
                 # 只推迟这本书，其它书继续查；否则一次网络抖动会让整页评分空白两分钟。

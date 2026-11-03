@@ -27,7 +27,7 @@ FAST_MODULES = (
     "test_domains", "test_download", "test_fault_matrix", "test_health", "test_kindle",
     "test_naming", "test_proxy_secrets", "test_proxy_tools", "test_queue", "test_release",
     "test_reliability", "test_rename", "test_resilience", "test_second_batch",
-    "test_server_errors", "test_services", "test_storage_migration", "test_tls_errors", "test_watch_title", "test_run_tests", "test_v126_core", "test_v127_core", "test_v128_core", "test_file_clipboard.FileClipboardCoreTest",
+    "test_server_errors", "test_services", "test_storage_migration", "test_tls_errors", "test_watch_title", "test_run_tests", "test_v126_core", "test_v127_core", "test_v128_core", "test_file_clipboard.FileClipboardCoreTest", "test_site_block.SiteBlockCoreTest", "test_douban_route.DoubanRouteServiceTest",
     "test_review_ab.ReviewDataTest", "test_review_c.CatalogCoreTest",
     "test_douban_recovery.RecoveryCookiesTest", "test_douban_recovery.HttpRecoveryTest",
     "test_douban_recovery.BrowserProcessTest",

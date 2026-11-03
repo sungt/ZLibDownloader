@@ -212,7 +212,8 @@ class AccountsMixin:
             self._refresh_accounts_table()
             log.info("账户刷新完成：%s", results)
             self._record_quota_notice(results)
-            messagebox.showinfo("刷新状态", "刷新完成：\n" + "\n".join(
+            diagnosis = self.report_site_block(results)
+            messagebox.showinfo("刷新状态", (diagnosis + "\n\n" if diagnosis else "") + "刷新完成：\n" + "\n".join(
                 "%s：%s" % ((self.ctx.accounts.get(account_id).display_name if self.ctx.accounts.get(account_id) else account_id), result)
                 for account_id, result in results.items()), parent=self.root)
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import time
 import tkinter as tk
 from ..config import APP_NAME, APP_VERSION
 from .. import config
@@ -77,13 +78,32 @@ class NotifyMixin:
             detail = "%s（已重试 %d 次）" % (detail, task.retries)
         self._add_notice("failed", task.title or task.book_id, detail, task_id=task.id)
 
-    def _add_notice(self, kind: str, title: str, detail: str = "", *, task_id: str = "") -> None:
+    def report_site_block(self, results) -> str:
+        """账户刷新完成后调用：全部账户同时被网站拒绝时，明确告诉用户是网络出口被拦、该换节点。
+
+        返回诊断文字（没有问题时为空串）。同一轮问题 30 分钟内只提醒一次，启动刷新与手动刷新不重复刷屏。
+        """
+        from ..site_block import diagnose, short_text
+        text = diagnose(results or {})
+        if not text:
+            self._site_block_noticed_at = 0.0
+            return ""
+        now = time.time()
+        if now - float(getattr(self, "_site_block_noticed_at", 0.0) or 0.0) < 30 * 60:
+            return text
+        self._site_block_noticed_at = now
+        log.warning("网站整体拦截：%s", text)
+        self._add_notice("network", "网站拒绝了当前网络出口", text, page="network")
+        self.toast(short_text(results) + "（详情见通知中心）", "warning")
+        return text
+
+    def _add_notice(self, kind: str, title: str, detail: str = "", *, task_id: str = "", page: str = "") -> None:
         """写通知中心并刷新侧栏角标；本身不弹窗，不阻断下载。"""
         center = getattr(self.ctx, "notices", None)
         if center is None:
             return
         try:
-            center.add(kind, title, detail, task_id=task_id)
+            center.add(kind, title, detail, task_id=task_id, page=page)
         except Exception as exc:  # noqa: BLE001 - 通知失败不能影响下载
             log.debug("写入通知中心失败：%s", exc)
             return

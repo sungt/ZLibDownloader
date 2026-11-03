@@ -61,6 +61,9 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
                    EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, NetworkMixin, LogsMixin, AboutMixin,
                    WatchMixin, StatsMixin):
     def __init__(self, root: tk.Tk, context) -> None:
+        # Tk 变量 / 图片 / 字体若在后台线程被回收，交回主线程释放（见 tk_threadsafe，防 Windows 崩溃）
+        from . import tk_threadsafe
+        tk_threadsafe.install()
         self.root = root
         self.ctx = context
         self.tk = tk
@@ -518,6 +521,9 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
                         handler(payload.get("data"))
             except Exception as exc:  # noqa: BLE001 - 单个事件处理失败不能停泵
                 self._report_callback_exception(type(exc), exc, exc.__traceback__)
+        kind = payload = None   # 本轮最后一个事件的回调与结果在主线程放手
+        from .tk_threadsafe import drain
+        drain()
         if not self._closing:
             self._after_poll = self.root.after(80, self._poll_queue)
 
@@ -758,6 +764,7 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
             log.info("启动额度刷新完成：%s", results)
             if hasattr(self, "_refresh_accounts_table"):
                 self._refresh_accounts_table()
+            self.report_site_block(results)
 
         self.run_async(work, on_done=done, name="刷新账户额度", silent_error=True)
 
@@ -794,6 +801,11 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
         # 关闭按钮：收进系统托盘继续后台运行；托盘不可用或明确退出时才真正退出
         if not getattr(self, '_force_exit', False) and self._hide_to_tray('关闭窗口'):
             return
+        from .tk_threadsafe import deferred_total, drain
+        drain()
+        if deferred_total():
+            # 诊断：本次运行有多少 Tk 对象原本会在后台线程里析构（旧版里这是潜在的崩溃来源）
+            log.info("本次运行有 %d 个 Tk 对象由后台线程交回主线程释放", deferred_total())
         catalog_dialogs = list(getattr(self, '_catalog_dialogs', ()))
         for dialog in catalog_dialogs:
             dialog.close()

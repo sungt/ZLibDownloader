@@ -339,8 +339,12 @@ def friendly_message(exc: BaseException) -> str:
                 describe_status(exc.status_code), suffix)
         if exc.status_code == 400:
             return "服务端返回 HTTP 400：请求参数或接口协议可能已变化，不切换域名、不重复提交"
-        if exc.status_code in (401, 403):
-            return "服务端返回 %s：凭据被拒或访问受限，请检查账户或稍后重试" % describe_status(exc.status_code)
+        if exc.status_code == 403:
+            # 403 多数是网站按出口 IP 拒绝（换了代理节点、节点被拦），不一定是账户的问题
+            return ("服务端返回 %s：网站拒绝访问。多个账户同时出现多半是代理节点 IP 被拦，换个节点即可；"
+                    "只有这一个账户出现才需要检查账户" % describe_status(exc.status_code))
+        if exc.status_code == 401:
+            return "服务端返回 %s：凭据被拒，请重新登录该账户" % describe_status(exc.status_code)
         return "服务端返回 %s" % describe_status(exc.status_code)
     if isinstance(exc, BotProtectionError):
         return "域名被反爬拦截（HTTP %d），请切换域名" % exc.status_code

@@ -69,7 +69,8 @@ class AppContext:
         self.douban = DoubanService(timeout_provider=lambda: self.settings.network_timeout,
                                     proxy_provider=lambda: self.settings.proxy,
                                     recovery=DoubanRecovery(enabled=lambda: self.settings.douban_browser_recovery),
-                                    recovery_enabled=lambda: self.settings.douban_browser_recovery)
+                                    recovery_enabled=lambda: self.settings.douban_browser_recovery,
+                                    route_provider=lambda: self.settings.douban_route)
         self.covers.douban_fetcher = self.douban.fetch_image
         self.domain_manager = DomainManager(proxy=self.settings.proxy,
                                             health_path=os.path.join(self.paths.config_dir, "domain_health.json"),

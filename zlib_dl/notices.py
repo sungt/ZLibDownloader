@@ -24,6 +24,7 @@ KINDS = {
     "newbooks": "收录",
     "watch": "关注",
     "info": "提示",
+    "network": "网络",
 }
 
 

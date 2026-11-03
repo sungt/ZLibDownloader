@@ -540,6 +540,7 @@ class Settings:
     cover_cache_days: int = 30
     douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
     douban_browser_recovery: bool = True  # 仅 sec.douban.com PoW 的 Chrome 自动恢复
+    douban_route: str = "auto"   # 豆瓣连接方式：auto 先直连、连不上再走代理；direct 只直连；proxy 只走代理
     queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
     queue_year_filter: str = "全部"     # 下载队列年份筛选
     # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
@@ -668,6 +669,8 @@ class Settings:
         data["open_queue_on_start"] = bool(data.get("open_queue_on_start", True))
         data["confirm_delete_files"] = bool(data.get("confirm_delete_files", True))
         data["douban_browser_recovery"] = bool(data.get("douban_browser_recovery", True))
+        if data.get("douban_route") not in ("auto", "direct", "proxy"):
+            data["douban_route"] = "auto"
         for key in ("recent_searches", "saved_searches"):
             if not isinstance(data.get(key), list):
                 data[key] = []

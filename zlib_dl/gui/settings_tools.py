@@ -15,6 +15,7 @@ CHOICE_LABELS = {
     'density': {'comfortable': '标准', 'compact': '紧凑'},
     'selection_click_mode': {'row': '点击整行即勾选', 'locate': '点击行仅定位（复选框勾选）'},
     'double_click_action': {'select': '跟随点击选择（整行模式下切换勾选）', 'open': '打开详情或本地预览'},
+    'douban_route': {'auto': '自动（先直连，连不上再走代理）', 'direct': '直连（不走代理）', 'proxy': '走“网络”页设置的代理'},
 }
 
 
@@ -27,7 +28,7 @@ def choice_value(field, label):
 
 
 EXTRA_FIELDS = ('filename_template', 'after_download_action', 'calibre_library', 'after_download_command', 'font_size', 'density', 'compact_nav', 'selection_click_mode', 'double_line_rows',
-    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'douban_browser_recovery', 'confirm_delete_files',
+    'notify_on_newbooks', 'system_notifications', 'show_batch_plan', 'cover_cache_mb', 'cover_cache_days', 'douban_ratings', 'douban_browser_recovery', 'douban_route', 'confirm_delete_files',
     'speed_limit_kbps', 'double_click_action', 'queue_archive_days')
 
 
@@ -241,21 +242,25 @@ def build_settings(host, parent):
     switch(frame, 4, '在书单中显示豆瓣评分（联网获取，结果缓存在本地）', 'douban_ratings', settings.douban_ratings)
     switch(frame, 5, '豆瓣要求继续浏览时，使用 Chrome 自动恢复（需已安装）',
            'douban_browser_recovery', settings.douban_browser_recovery)
-    ttk.Label(frame, text='只处理豆瓣的工作量证明验证；查询仍间隔 4 秒，失败后退避。通行 Cookie 仅在内存短期保存。',
-              wraplength=680, style='Muted.TLabel').grid(row=6, column=0, columnspan=2, sticky='w', pady=6)
+    field(frame, 6, '豆瓣连接方式', 'douban_route', choice_label('douban_route', settings.douban_route),
+          choices=list(CHOICE_LABELS['douban_route'].values()), width=30)
+    ttk.Label(frame, text='豆瓣是国内网站：经海外代理访问更容易被限流（“搜索访问太频繁”），所以默认先直连。'
+                          '自动恢复只处理豆瓣的工作量证明验证；查询间隔 4 秒，被限流或连不上时整体暂停后再试。'
+                          '通行 Cookie 仅在内存短期保存。',
+              wraplength=680, style='Muted.TLabel').grid(row=7, column=0, columnspan=2, sticky='w', pady=6)
     host.douban_status_var = tk.StringVar(master=host.root, value='豆瓣查询状态：尚未查询')
     ttk.Label(frame, textvariable=host.douban_status_var, wraplength=680, style='Muted.TLabel').grid(
-        row=7, column=0, columnspan=2, sticky='w', pady=4)
+        row=8, column=0, columnspan=2, sticky='w', pady=4)
     for row, actions in enumerate([
         [('备份数据', host.backup_data), ('恢复备份', host.restore_data), ('打开数据目录', lambda: host.open_directory(host.ctx.paths.root))],
         [('清除搜索缓存', host.clear_search_cache), ('清除封面缓存', host.clear_cover_cache), ('清除豆瓣评分缓存', host.clear_douban_cache),
-         ('立即重试评分查询', host.retry_douban_now), ('脱敏诊断包', host.preview_diagnostics)]], 8):
+         ('立即重试评分查询', host.retry_douban_now), ('脱敏诊断包', host.preview_diagnostics)]], 9):
         controls=ttk.Frame(frame)
         controls.grid(row=row, column=0, columnspan=2, sticky='w', pady=10)
         for label, callback in actions:
             action_button(controls, text=label, command=callback).pack(side='left', padx=3)
     ttk.Label(frame, text='备份包含设置、书库、历史、队列和布局；排除登录会话和代理认证，不包含电子书。\n数据目录：' + host.ctx.paths.root,
-        wraplength=680).grid(row=10, column=0, columnspan=2, sticky='w', pady=8)
+        wraplength=680).grid(row=11, column=0, columnspan=2, sticky='w', pady=8)
     for var in host._settings_variables.values():
         var.trace_add('write', lambda *args: mark_dirty(host))
     finish_sync(host)
@@ -389,8 +394,11 @@ def save_settings(host, *, on_saved=None):
     def work():
         os.makedirs(changes['download_dir'], exist_ok=True)
         return host.ctx.update_settings(**changes)
+    old_route = host.ctx.settings.douban_route
     def done(settings):
         host._settings_saving = False
+        if settings.douban_route != old_route and getattr(host, 'douban_loader', None) is not None:
+            host.douban_loader.retry_now()   # 换了连接方式：清掉暂停，马上按新方式查
         host.settings_save_button.configure(state='normal')
         host._sync_settings_controls()
         setup_theme(host.root, settings)

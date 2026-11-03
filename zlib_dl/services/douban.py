@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from .. import config
+from ..logs import log
 from ..models import normalize_year
 
 SEARCH_URL = "https://search.douban.com/book/subject_search"
@@ -41,6 +42,36 @@ class DoubanError(Exception):
 
 class DoubanBlocked(DoubanError):
     """豆瓣要求验证或临时拒绝访问：应退避一段时间，不要连续重试。"""
+
+
+class DoubanNetworkError(DoubanError):
+    """连不上豆瓣（超时、代理连不上、连接被重置、TLS 失败）：换出口或稍后再试。"""
+
+    def __init__(self, message: str, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason or message   # 短原因，例如“直连连接超时”“经代理代理连不上”
+
+
+# 豆瓣连接方式（设置项 douban_route）
+ROUTE_AUTO, ROUTE_DIRECT, ROUTE_PROXY = "auto", "direct", "proxy"
+ROUTES = (ROUTE_AUTO, ROUTE_DIRECT, ROUTE_PROXY)
+
+
+def network_reason(exc) -> str:
+    """把 requests 的异常归成一句中文原因，写进提示和日志（不带长 URL）。"""
+    import requests
+    text = str(exc)
+    if isinstance(exc, requests.exceptions.ProxyError) or "ProxyError" in text:
+        return "代理连不上"
+    if isinstance(exc, (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout, requests.exceptions.Timeout)):
+        return "连接超时"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "TLS 握手失败"
+    if "reset" in text.lower() or "aborted" in text.lower() or "10054" in text:
+        return "连接被重置"
+    if "Name or service" in text or "getaddrinfo" in text or "NameResolution" in text:
+        return "域名解析失败"
+    return "连接失败"
 
 
 @dataclass
@@ -254,7 +285,7 @@ class DoubanService:
 
     def __init__(self, *, timeout_provider=None, proxy_provider=None, session=None,
                  user_agent: str = config.DEFAULT_USER_AGENT, recovery=None,
-                 recovery_enabled=None, request_interval=1.6) -> None:
+                 recovery_enabled=None, request_interval=1.6, route_provider=None) -> None:
         self._session = session
         self._lock = threading.RLock()
         self._request_lock = threading.RLock()
@@ -266,6 +297,10 @@ class DoubanService:
         self.recovery_enabled = recovery_enabled or (lambda: True)
         self.request_interval = max(0, float(request_interval))
         self._last_request = -100.0
+        # 连接方式：默认沿用代理（单独使用本类时与旧行为一致）；应用里按设置传入，默认“自动”
+        self.route_provider = route_provider or (lambda: ROUTE_PROXY)
+        self._auto_proxy: Optional[str] = None   # “自动”模式上次成功的出口（'' = 直连）
+        self.last_route = ""                     # 最近一次成功请求用的出口：直连 / 代理
 
     def cancel_pending(self):
         self._shutdown.set()
@@ -289,6 +324,21 @@ class DoubanService:
             return configured
         inherited = requests.utils.get_environ_proxies(url)
         return str(inherited.get('https') or inherited.get('all') or '')
+
+    def _routes(self, url) -> List[str]:
+        """本次请求依次尝试的出口（代理地址；'' 表示直连）。
+
+        豆瓣是国内网站：经海外代理出口访问更容易被限流（“搜索访问太频繁”），代理节点也可能根本连不上豆瓣。
+        “自动”先直连，连不上再走代理，并记住上次成功的出口；“直连”“走代理”只用一种。
+        """
+        proxy = self._effective_proxy(url)
+        route = str(self.route_provider() or ROUTE_AUTO)
+        if route == ROUTE_DIRECT:
+            return [""]
+        if route == ROUTE_PROXY or not proxy:
+            return [proxy]
+        first = self._auto_proxy if self._auto_proxy in ("", proxy) else ""
+        return [first, proxy if first == "" else ""]
 
     def _http(self, proxy=None):
         import requests
@@ -331,8 +381,9 @@ class DoubanService:
             try:
                 response = session.get(current, params=params, headers=headers,
                     timeout=float(self.timeout_provider() or 12.0), stream=image, allow_redirects=False)
-            except requests.RequestException:
-                raise DoubanError('豆瓣请求失败，请检查网络与代理后重试') from None
+            except requests.RequestException as exc:
+                reason = ('经代理：' if proxy else '直连：') + network_reason(exc)
+                raise DoubanNetworkError('豆瓣请求失败（%s），请检查网络与代理后重试' % reason, reason) from None
             status = int(getattr(response, 'status_code', 200))
             location = str((getattr(response, 'headers', {}) or {}).get('Location') or '')
             if status not in (301, 302, 303, 307, 308) or not location:
@@ -394,10 +445,24 @@ class DoubanService:
         with self._request_lock:
             if self._shutdown.is_set():
                 raise DoubanError('豆瓣查询已取消')
-            proxy = self._effective_proxy(target)
+            routes = self._routes(target)
             response = None
             try:
-                response, redirected, cookie = self._get_response(url, referer=referer, proxy=proxy, params=params, image=image)
+                for index, proxy in enumerate(routes):
+                    try:
+                        response, redirected, cookie = self._get_response(url, referer=referer, proxy=proxy,
+                                                                          params=params, image=image)
+                    except DoubanNetworkError as exc:
+                        if index + 1 >= len(routes):
+                            raise
+                        log.info("%s；改用%s再试", exc, "代理" if routes[index + 1] else "直连")
+                        continue
+                    if len(routes) > 1 and self._auto_proxy != proxy:
+                        if self._auto_proxy is not None:
+                            log.info("豆瓣查询改为%s", "经代理" if proxy else "直连")
+                        self._auto_proxy = proxy
+                    self.last_route = "代理" if proxy else "直连"
+                    break
                 kind = self._block_kind(response, redirected, image=image)
                 if kind in ('pow', 'short') and self.recovery is not None and self.recovery_enabled():
                     self._close_response(response);response = None
