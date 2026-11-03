@@ -61,6 +61,37 @@ def _cover_font(size: int):
     return font
 
 
+TITLE_COVER_LIMIT = 400   # 书名小封面最多缓存这么多张；超出时释放已不在任何列表里显示的旧图
+
+
+def _remember_title_cover(root, cache, key) -> None:
+    """记录最近使用顺序；超过上限时从最久未用的开始释放，正在列表里显示的图片不动。
+
+    中文书名首字有几千种：程序常驻托盘几天、浏览几千本书后，旧版缓存会涨到上千张 Tk 图片且永不释放
+    （实测浏览 3000 本书后 Tk 图片从 115 张涨到 1579 张）。
+    """
+    import collections
+    order = root.__dict__.setdefault("_zlib_title_cover_order", collections.OrderedDict())
+    order[key] = True
+    order.move_to_end(key)
+    if len(order) <= TITLE_COVER_LIMIT:
+        return
+    for old in list(order):
+        if len(order) <= TITLE_COVER_LIMIT:
+            break
+        if old == key:
+            continue
+        image = cache.get(old)
+        try:
+            busy = image is not None and root.tk.getboolean(root.tk.call("image", "inuse", image))
+        except tk.TclError:
+            busy = False
+        if busy:
+            continue
+        order.pop(old, None)
+        cache.pop(old, None)
+
+
 def title_cover(master, title: str):
     """按书名生成的小封面：彩色底 + 深色书脊 + 首字。同一首字同一颜色，图片按首字缓存复用。"""
     initial = cover_initial(title)
@@ -78,6 +109,7 @@ def title_cover(master, title: str):
     if cache is None:
         cache = root._zlib_icon_cache = {}
     if key in cache:
+        _remember_title_cover(root, cache, key)
         return cache[key]
     color = cover_color(initial)
     rgb = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
@@ -110,6 +142,7 @@ def title_cover(master, title: str):
     image.save(buffer, format="PNG")
     photo = tk.PhotoImage(master=root, data=base64.b64encode(buffer.getvalue()).decode("ascii"), format="png")
     cache[key] = photo
+    _remember_title_cover(root, cache, key)
     return photo
 
 

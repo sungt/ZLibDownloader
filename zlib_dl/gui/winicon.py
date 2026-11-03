@@ -6,6 +6,12 @@ Tk 的 iconbitmap/iconphoto 只给窗口 16、32 两档图标（iconphoto 甚至
 1. 打包运行时，大图标直接从 exe 内嵌图标资源加载（系统可按任务栏实际尺寸重新取对应那一帧）；
 2. 小图标及源码运行时，从 .ico 按 GetSystemMetricsForDpi 的精确尺寸加载（.ico 内含 16–256 各档）；
 3. 窗口移到不同缩放比例的显示器时重新设置。
+
+事件回调里不做重活（v1.29.1）：主窗口的 <Configure> 在拖动、缩放、从托盘恢复时每秒可来几十次，
+Windows 上这些事件是在系统的移动 / 缩放模态循环里、Tk 处理 WM_SIZE 等消息的过程中同步送来的。
+旧版在回调里直接 update_idletasks() 并调用 Win32 接口，等于在 Tk 处理消息的半途重入它的空闲队列，
+这是 Tk 在 Windows 上“主循环里 access violation、没有 Python 调用栈”的典型诱因。
+现在回调只做一次很轻的 DPI 比较；真要换图标，排到空闲时由主循环执行，并合并重复请求。
 """
 from __future__ import annotations
 
@@ -114,18 +120,23 @@ def _file_icon(api, path, size):
     return api.LoadImageW(None, path, IMAGE_ICON, size, size, LR_LOADFROMFILE) or None
 
 
-def apply_native_icon(window, ico_path: str, *, force: bool = False) -> bool:
-    """给 Tk 顶层窗口设置清晰的大/小图标；非 Windows 或失败时返回 False（保留 Tk 设置的图标）。"""
+def apply_native_icon(window, ico_path: str, *, force: bool = False, settle: bool = False) -> bool:
+    """给 Tk 顶层窗口设置清晰的大/小图标；非 Windows 或失败时返回 False（保留 Tk 设置的图标）。
+
+    settle=True 只在启动时（不在任何事件回调里）使用：先让 Tk 建好外层窗口再取句柄。
+    """
     if os.name != "nt" or not ico_path:
         return False
     try:
         api = _api()
-        window.update_idletasks()
+        if settle:
+            window.update_idletasks()
         hwnd = _hwnd(window, api)
         dpi, big_size, small_size = _icon_sizes(api, hwnd)
         if not force and getattr(window, "_zlib_icon_dpi", None) == dpi:
             return True
-        cache = window.__dict__.setdefault("_zlib_icon_cache", {})   # 按尺寸缓存句柄，反复设置不泄漏
+        # 按尺寸缓存图标句柄，反复设置不泄漏；与 Tk 图片缓存（_zlib_icon_cache）分开存放
+        cache = window.__dict__.setdefault("_zlib_native_icons", {})
         if ("big", big_size) not in cache:
             cache[("big", big_size)] = _exe_icon(api, big_size) or _file_icon(api, ico_path, big_size)
         if ("small", small_size) not in cache:
@@ -143,19 +154,48 @@ def apply_native_icon(window, ico_path: str, *, force: bool = False) -> bool:
         return False
 
 
+def dpi_changed(window) -> bool:
+    """窗口当前 DPI 是否与上次设置图标时不同（不刷新界面、不加载图标，只读一次 DPI）。"""
+    try:
+        api = _api()
+        hwnd = _hwnd(window, api)
+        dpi = (api.GetDpiForWindow(hwnd) if api.GetDpiForWindow is not None else 96) or 96
+    except Exception:  # noqa: BLE001
+        return False
+    return getattr(window, "_zlib_icon_dpi", None) != dpi
+
+
 def install(window, ico_path: str) -> bool:
     """设置图标，并在窗口显示、移到其它缩放比例的显示器时自动更新。"""
     if os.name != "nt" or not ico_path:
         return False
-    ok = apply_native_icon(window, ico_path, force=True)
+    ok = apply_native_icon(window, ico_path, force=True, settle=True)
+    state = {"job": None, "force": False}
+
+    def run():
+        force, state["job"], state["force"] = state["force"], None, False
+        apply_native_icon(window, ico_path, force=force)
+
+    def schedule(force):
+        """排到主循环空闲时执行，多次请求只执行一次；绝不在事件回调里直接调用。"""
+        state["force"] = state["force"] or force
+        if state["job"] is not None:
+            return
+        try:
+            state["job"] = window.after_idle(run)
+        except Exception:  # noqa: BLE001 - 窗口正在销毁
+            state["job"] = None
 
     def on_map(event):
         if event.widget is window:
-            apply_native_icon(window, ico_path, force=True)
+            schedule(True)
 
     def on_configure(event):
-        if event.widget is window:          # 只在 DPI 变化时重新加载
-            apply_native_icon(window, ico_path)
+        if event.widget is not window:
+            return
+        # 只做一次很轻的 DPI 比较：没变（绝大多数移动 / 缩放）就什么都不做
+        if dpi_changed(window):
+            schedule(False)
 
     window.bind("<Map>", on_map, add="+")
     window.bind("<Configure>", on_configure, add="+")
@@ -164,9 +204,13 @@ def install(window, ico_path: str) -> bool:
 
     def cancel(event):
         if event.widget is window:
-            try:
-                window.after_cancel(job)
-            except Exception:  # noqa: BLE001
-                pass
+            for pending in (job, state["job"]):
+                if pending is None:
+                    continue
+                try:
+                    window.after_cancel(pending)
+                except Exception:  # noqa: BLE001
+                    pass
+            state["job"] = None
     window.bind("<Destroy>", cancel, add="+")
     return ok

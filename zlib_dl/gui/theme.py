@@ -488,5 +488,12 @@ def install_toplevel_hook(root) -> None:
         if isinstance(widget, tk.Toplevel) and not getattr(widget, "_zlib_titlebar_done", False):
             widget._zlib_titlebar_done = True
             if current_mode() == "dark":
-                set_titlebar_dark(widget, True)
+                # 不在 <Map> 回调里直接刷新界面、调用 Win32：排到空闲时执行（见 winicon 模块说明）
+                def apply(window=widget):
+                    try:
+                        if window.winfo_exists():
+                            set_titlebar_dark(window, True)
+                    except tk.TclError:
+                        pass
+                root.after_idle(apply)
     root.bind_class("Toplevel", "<Map>", mapped, add="+")

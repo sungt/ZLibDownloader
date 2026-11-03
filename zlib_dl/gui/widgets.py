@@ -46,6 +46,8 @@ from .cover_images import (  # noqa: F401
     _cover_font,
     title_cover,
     cover_placeholder,
+    _remember_title_cover,
+    TITLE_COVER_LIMIT,
 )
 from .ui_parts import (  # noqa: F401
     Toast,
