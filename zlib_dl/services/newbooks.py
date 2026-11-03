@@ -108,6 +108,7 @@ class NewBookService:
         fresh = [book for book in result.books if (new_ids.get(book.id) or (0.0, 0.0))[1] > 0]
         result.new_count = len(fresh)
         result.new_titles = [book.title for book in fresh if book.title]
+        result.new_ids = [str(book.id) for book in fresh]
         self._order_by_arrival(result)
         self._record_refresh(result, new_ids=new_ids, when=when, source=source, year_from=start, year_to=end,
                              languages=languages, wanted=wanted)

@@ -183,6 +183,7 @@ class SearchPage:
     # 仅本次联网刷新填写，用于“发现新书”提示；不写入缓存
     new_count: int = 0
     new_titles: List[str] = field(default_factory=list)
+    new_ids: List[str] = field(default_factory=list)   # 本次刷新确认新出现的书（收录规则只处理这些）
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -535,6 +536,8 @@ class Settings:
     recent_searches: List[str] = field(default_factory=list)
     saved_searches: List[Dict[str, Any]] = field(default_factory=list)
     watches: List[Dict[str, Any]] = field(default_factory=list)   # 关注作者 / 关键词（见 watches.py）
+    newbook_rules: List[Dict[str, Any]] = field(default_factory=list)   # 收录规则（见 newbook_rules.py）
+    newbooks_rule_only: bool = False   # 最近收录只看符合规则的书
     external_tools: List[Dict[str, Any]] = field(default_factory=list)   # 书库右键“外部工具”（见 external_tools.py）
     cover_cache_mb: int = 100
     cover_cache_days: int = 30
@@ -677,6 +680,9 @@ class Settings:
             data[key] = data[key][:50]
         from .watches import normalize_watches
         data["watches"] = normalize_watches(data.get("watches"))
+        from .newbook_rules import normalize_rules
+        data["newbook_rules"] = normalize_rules(data.get("newbook_rules"))
+        data["newbooks_rule_only"] = bool(data.get("newbooks_rule_only", False))
         from .external_tools import normalize_tools
         data["external_tools"] = normalize_tools(data.get("external_tools"))
         data["queue_status_filter"] = str(data.get("queue_status_filter") or "全部")

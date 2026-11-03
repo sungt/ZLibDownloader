@@ -488,10 +488,13 @@ class BookActionsMixin:
                 if getter().get(iid) is not book or not table.exists(iid):
                     continue
                 table.tree.set(iid, "title", table.title_text(book_status_title(book, marker)))
+                # 收录列表：还没下载、也不在队列的书，若符合收录规则，在“下载状态”列标出“◆ 规则名”
+                rule_text = self.rule_status(book) if (not marker and table is self.newbooks_table) else ""
                 if "status" in table.tree["columns"]:
-                    table.tree.set(iid, "status", marker)
-                tags = tuple(tag for tag in table.tree.item(iid, "tags") if tag not in ("downloaded", "download_missing", "queued"))
-                table.tree.item(iid, tags=tags + book_status_tags(marker))
+                    table.tree.set(iid, "status", marker or rule_text)
+                tags = tuple(tag for tag in table.tree.item(iid, "tags")
+                             if tag not in ("downloaded", "download_missing", "queued", "rule_match"))
+                table.tree.item(iid, tags=tags + book_status_tags(marker) + (("rule_match",) if rule_text else ()))
 
         self.run_async(work, on_done=done, name="刷新文件状态", silent_error=True)
 

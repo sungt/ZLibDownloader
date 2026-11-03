@@ -398,6 +398,12 @@ class NewBooksMixin:
             if not offline and source in ('manual', 'auto'):
                 self._notify_newbooks_found(page)
                 self._note_newbooks_refresh_result(page, source)
+            if not offline:
+                # 收录规则：只处理本次刷新确认新出现的书（page.new_ids）；出错不影响收录显示
+                try:
+                    self.apply_newbook_rules(page)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("执行收录规则失败：%s", exc)
             if offline:
                 log.info('最近收录刷新（离线）%s：读取当天缓存，取到 %d 本', _now_text(), len(page.books))
 

@@ -130,6 +130,7 @@ def build_commands(host) -> List[Command]:
         ("按 ISBN 批量查找", host.import_isbn_list, "isbn 查找 批量"),
         ("按书名清单批量匹配", host.import_title_list, "书名 清单 书单 批量 匹配 豆列"),
         ("管理关注作者 / 关键词", host.show_watches, "关注 追更 订阅 作者 新书 提醒"),
+        ("收录规则：自动挑选新书", host.show_newbook_rules, "收录 规则 自动 新书 筛选 待开始 订阅"),
         ("立即检查关注", lambda: host.check_due_watches(force=True), "关注 检查 新书"),
         ("查看跨页清单", host.show_book_basket, "清单 暂存 basket"),
         ("保存本次搜索", host.save_search_preset, "搜索 预设 保存"),

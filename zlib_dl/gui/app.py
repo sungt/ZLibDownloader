@@ -39,6 +39,7 @@ from .epub_preview import EpubPreviewMixin
 from .about_view import AboutMixin
 from .settings_view import SettingsMixin
 from .watch_view import WatchMixin
+from .newbook_rules_view import NewbookRulesMixin
 from .window_tray import WindowTrayMixin
 from .app_shortcuts import ShortcutsMixin
 from .app_notify import NotifyMixin
@@ -59,7 +60,7 @@ from .tray import TrayIcon
 
 class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, TableLayoutMixin, BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
                    EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, NetworkMixin, LogsMixin, AboutMixin,
-                   WatchMixin, StatsMixin):
+                   WatchMixin, StatsMixin, NewbookRulesMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         # Tk 变量 / 图片 / 字体若在后台线程被回收，交回主线程释放（见 tk_threadsafe，防 Windows 崩溃）
         from . import tk_threadsafe

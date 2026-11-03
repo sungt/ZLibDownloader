@@ -61,6 +61,10 @@ def build_tools(host, parent, before, panel=None):
     host.newbooks_hide_downloaded = tk.BooleanVar(master=host.root, value=False)
     frame.add(ttk.Checkbutton(frame, text='隐藏本地可用', variable=host.newbooks_hide_downloaded, command=lambda: apply_local(host),
                               style='Panel.TCheckbutton' if panel is not None else 'TCheckbutton'))
+    host.newbooks_rule_only = tk.BooleanVar(master=host.root, value=bool(getattr(host.ctx.settings, 'newbooks_rule_only', False)))
+    frame.add(ttk.Checkbutton(frame, text='只看符合规则', variable=host.newbooks_rule_only,
+                              command=lambda: host.set_newbooks_rule_only(host.newbooks_rule_only.get()),
+                              style='Panel.TCheckbutton' if panel is not None else 'TCheckbutton'))
     frame.add(action_button(frame, text='更多筛选', command=lambda: show_local_filters(host)))
     frame.add(action_button(frame, text='应用本页', icon='search', command=lambda: apply_local(host)))
     if panel is None:
@@ -144,6 +148,9 @@ def clear_local_filters(host, *, apply=True):
     host.newbooks_format.set('全部格式')
     host.newbooks_year_filter.set('全部')
     host.newbooks_hide_downloaded.set(False)
+    if getattr(host, 'newbooks_rule_only', None) is not None and host.newbooks_rule_only.get():
+        host.newbooks_rule_only.set(False)
+        host.ctx.settings.newbooks_rule_only = False
     host.newbooks_sort.set('默认')
     from ..rating_filter import ANY_LABEL
     host.newbooks_rating.set(ANY_LABEL)
@@ -168,6 +175,8 @@ def filter_summary(host):
         parts.append('本页 ' + host.newbooks_year_filter.get())
     if host.newbooks_hide_downloaded.get():
         parts.append('本页隐藏本地可用')
+    if getattr(host, 'newbooks_rule_only', None) is not None and host.newbooks_rule_only.get():
+        parts.append('只看符合规则')
     from ..rating_filter import threshold
     if threshold(host.newbooks_rating.get()):
         hidden = getattr(host, '_newbooks_rating_hidden', 0)
@@ -203,6 +212,9 @@ def apply_local(host):
         except OSError as exc:
             log.warning('保存收录排序设置失败：%s', exc)
     hide = host.newbooks_hide_downloaded.get()
+    rule_only = bool(getattr(host, 'newbooks_rule_only', None) is not None and host.newbooks_rule_only.get())
+    from .. import newbook_rules
+    rules = list(getattr(host.ctx.settings, 'newbook_rules', []) or [])
     state = year_filter_state(host.newbooks_year_filter.get())
     from ..rating_filter import book_rating, filter_items, threshold
     minimum = threshold(host.newbooks_rating.get())
@@ -216,6 +228,8 @@ def apply_local(host):
             and (not high or 0 < b.filesize <= high)]
         if hide:
             books = [b for b in books if not book_download_status(b, host.ctx.db, host.ctx.downloads.queue).startswith('✓')]
+        if rule_only:
+            books = [b for b in books if newbook_rules.first_match(rules, b) is not None]
         if state == 'none':
             books = [b for b in books if not normalize_year(b.year)]
         elif state == 'has':
@@ -276,6 +290,7 @@ def more_menu(host, button):
         ('保存搜索与收录条件', host.save_search_preset, True),
         ('只看简体中文', lambda: host._quick_language(config.LANGUAGE_ZH_HANS), True),
         ('只看繁体中文', lambda: host._quick_language(config.LANGUAGE_ZH_HANT), True),
+        ('收录规则…', host.show_newbook_rules, True),
         ('封面墙', host.newbooks_cover_grid, bool(host.newbooks_table.tree.get_children())),
         ('刷新记录', lambda: host.show_refresh_log(), True)]:
         menu.add_command(label=text, command=callback, state='normal' if enabled else 'disabled')

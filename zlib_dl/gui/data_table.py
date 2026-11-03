@@ -111,6 +111,7 @@ class DataTable:
         self.tree.tag_configure("download_missing", foreground=P["warning"])
         self.tree.tag_configure("queued", foreground=P["accent"])
         self.tree.tag_configure("record_pending", foreground=P["warning"])
+        self.tree.tag_configure("rule_match", foreground=P["ochre"])   # 符合收录规则（见 newbook_rules_view）
         # 正在下载的任务用黛青粗体，在一长串“等待”“完成”里一眼能找到
         self.tree.tag_configure("downloading", foreground=P["accent"], font=current_row_font(self.tree))
 
