@@ -91,7 +91,14 @@ class WindowTrayMixin:
         if self._closing:
             return
         try:
+            # 一次单击会同时带来 WM_LBUTTONUP、NIN_SELECT 等多条“显示”消息：同一批里只恢复一次，
+            # 连续多次 deiconify/focus_force 在别的程序抢焦点时可能让 Tk 崩溃（v1.32.1 定位）
+            restored = False
             for event in self.tray.poll():
+                if event == "show":
+                    if restored:
+                        continue
+                    restored = True
                 self._handle_tray_event(event)
         except Exception as exc:  # noqa: BLE001 - 托盘事件处理失败不能停定时器
             log.debug("处理托盘事件失败：%s", exc)
@@ -167,6 +174,7 @@ class WindowTrayMixin:
         except tk.TclError:
             self._tray_zoomed = False
         self._save_window_state()   # 在隐藏前记住尺寸/位置/最大化状态
+        self._cancel_tray_focus()
         try:
             self.root.withdraw()
         except tk.TclError:
@@ -179,16 +187,41 @@ class WindowTrayMixin:
         return True
 
     def restore_from_tray(self) -> None:
-        """从托盘恢复主窗口，并还原收起前的最大化状态。"""
+        """从托盘恢复主窗口，并还原收起前的最大化状态。
+
+        先显示窗口；置顶和抢焦点放到 Tk 空闲时、且窗口确实已映射才做。
+        恢复还没收尾时再次调用（托盘一次点击常连发几条消息）直接忽略。
+        """
+        if getattr(self, "_closing", False) or getattr(self, "_after_tray_focus", None):
+            return
         try:
             self.root.deiconify()
             if getattr(self, "_tray_zoomed", False):
                 self.root.state("zoomed")
-            self.root.lift()
-            self.root.focus_force()
+            self._after_tray_focus = self.root.after_idle(self._finish_tray_restore)
         except tk.TclError:
             return
         log.debug("已从系统托盘恢复窗口")
+
+    def _finish_tray_restore(self) -> None:
+        self._after_tray_focus = None
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if self.root.winfo_viewable():
+                self.root.lift()
+                self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _cancel_tray_focus(self) -> None:
+        job = getattr(self, "_after_tray_focus", None)
+        self._after_tray_focus = None
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
 
     def _update_tray_tooltip(self, stats) -> None:
         """托盘悬停提示：空闲显示程序名，下载中显示任务数，收起时说明仍在后台。"""

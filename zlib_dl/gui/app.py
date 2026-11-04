@@ -88,6 +88,10 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
         self._after_poll: Optional[str] = None
         self._after_status: Optional[str] = None
         self._after_tray: Optional[str] = None
+        self._after_quota_probe: Optional[str] = None
+        self._quota_probe_running = False
+        self._quota_probe_failures = 0
+        self._quota_probe_delay = self.QUOTA_UNKNOWN_RETRY_MS
         self._after_startup: List[str] = []
         self.root.report_callback_exception = self._report_callback_exception
 
@@ -119,6 +123,9 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
         # 启动时刷新账户额度（设置开关）与后台域名探测
         if self.ctx.settings.refresh_quota_on_start:
             self._after_startup.append(self.root.after(800, self._startup_refresh))
+        # 额度未知（跨天重置、启动刷新失败、设置里关掉了启动刷新）时后台自动补刷，让首页尽快显示准确数字
+        self._after_startup.append(self.root.after(self.QUOTA_UNKNOWN_FIRST_DELAY_MS,
+                                                   self._schedule_quota_probe))
         if self.ctx.settings.auto_detect_domain:
             self._after_startup.append(self.root.after(1200, self._startup_detect_domains))
         # 用本机已有数据为旧记录回补出版年份（不联网）
@@ -769,6 +776,89 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
 
         self.run_async(work, on_done=done, name="刷新账户额度", silent_error=True)
 
+    # 额度未知时后台补刷：首次延迟、之后每次的间隔、连续失败的退避上限
+    QUOTA_UNKNOWN_FIRST_DELAY_MS = 3000
+    QUOTA_UNKNOWN_RETRY_MS = 60 * 1000
+    QUOTA_UNKNOWN_BACKOFF_MAX_MS = 15 * 60 * 1000
+
+    def _schedule_quota_probe(self, delay_ms: int = 0) -> None:
+        """排一次“额度未知就补刷”的检查。已排过就不重复排。"""
+        if self._closing or self._after_quota_probe:
+            return
+        try:
+            self._after_quota_probe = self.root.after(max(0, int(delay_ms)), self._quota_probe_tick)
+        except tk.TclError:
+            self._after_quota_probe = None
+
+    def _quota_probe_tick(self) -> None:
+        """首页显示“未知”时到点问一次网站，让剩余额度变成准确的数字。
+
+        `apply_daily_reset` 跨天后把 `downloads_remaining` 置回 -1（网站没说过今天还剩多少，
+        不能拿昨天的数字冒充），此后除重启或手动刷新就没人再去问。程序常年开着时，
+        首页会一直停在“未知”。这里先做一次跨天检查，再在后台只补刷“额度未知”的账户，
+        不动其它账户；失败按指数退避（最长 15 分钟）重试，成功后恢复正常节奏。
+        """
+        self._after_quota_probe = None
+        if self._closing:
+            return
+        try:
+            # 跨天时把额度标记为未知（与 select_available_account 同一条路径）；
+            # 否则零点后 downloads_remaining 还留着昨天的数字，探测永远不触发。
+            if self.ctx.accounts.apply_daily_reset() and self.current_page == 'home':
+                self._refresh_home_cards()
+        except Exception as exc:  # noqa: BLE001 - 跨天检查失败不影响界面
+            log.debug("额度跨天检查失败：%s", exc)
+        try:
+            ids = self.ctx.accounts.quota_unknown_ids()
+        except Exception as exc:  # noqa: BLE001 - 探测失败不影响界面
+            log.debug("查询未知额度账户失败：%s", exc)
+            ids = []
+        if not ids:
+            self._quota_probe_failures = 0
+            self._quota_probe_delay = self.QUOTA_UNKNOWN_RETRY_MS
+            self._schedule_quota_probe(self.QUOTA_UNKNOWN_RETRY_MS)
+            return
+        if getattr(self, "_quota_probe_running", False):
+            self._schedule_quota_probe(self.QUOTA_UNKNOWN_RETRY_MS)
+            return
+        self._quota_probe_running = True
+        log.info("剩余额度未知，后台补刷 %d 个账户：%s", len(ids), ", ".join(ids))
+
+        def work():
+            return self.ctx.accounts.refresh_all(force=True, ids=ids, max_workers=4)
+
+        def done(results):
+            self._quota_probe_running = False
+            ok = any(self.ctx.accounts.get(aid) is not None
+                     and self.ctx.accounts.get(aid).quota_known for aid in ids)
+            if ok:
+                self._quota_probe_failures = 0
+                self._quota_probe_delay = self.QUOTA_UNKNOWN_RETRY_MS
+                log.info("额度补刷完成：%s", results)
+            else:
+                self._quota_probe_failures = int(getattr(self, "_quota_probe_failures", 0)) + 1
+                delay = min(self.QUOTA_UNKNOWN_BACKOFF_MAX_MS,
+                            self.QUOTA_UNKNOWN_RETRY_MS * (2 ** self._quota_probe_failures))
+                self._quota_probe_delay = delay
+                log.info("额度补刷没有取到新数字（第 %d 次），%d 秒后再试：%s",
+                         self._quota_probe_failures, delay // 1000, results)
+            if self.current_page == 'home':
+                self._refresh_home_cards()
+            elif hasattr(self, "_refresh_accounts_table"):
+                self._refresh_accounts_table()
+            self._schedule_quota_probe(self._quota_probe_delay)
+
+        def failed(exc):
+            self._quota_probe_running = False
+            self._quota_probe_failures = int(getattr(self, "_quota_probe_failures", 0)) + 1
+            delay = min(self.QUOTA_UNKNOWN_BACKOFF_MAX_MS,
+                        self.QUOTA_UNKNOWN_RETRY_MS * (2 ** self._quota_probe_failures))
+            self._quota_probe_delay = delay
+            log.debug("额度补刷异常（第 %d 次）：%s", self._quota_probe_failures, exc)
+            self._schedule_quota_probe(delay)
+
+        self.run_async(work, on_done=done, on_error=failed, name="补刷剩余额度", silent_error=True)
+
     def _startup_detect_domains(self) -> None:
         def done(checks):
             usable = [c for c in checks if c.usable]
@@ -838,6 +928,8 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
         if getattr(self, "_toast", None) is not None:
             self._toast.hide()   # 取消自动隐藏计时，避免窗口销毁后回调报错
         for after_id in [self._after_poll, self._after_status, self._after_tray,
+                         getattr(self, '_after_quota_probe', None),
+                         getattr(self, '_after_tray_focus', None),
                          getattr(self, '_after_newbooks_refresh', None),
                          getattr(self, '_after_ratings_changed', None),
                          getattr(self, '_after_newbooks_retry', None),

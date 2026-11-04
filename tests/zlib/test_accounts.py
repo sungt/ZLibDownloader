@@ -260,6 +260,60 @@ class StatusTest(AccountTestCase):
         self.assertEqual(account.status, AccountStatus.QUOTA_EXHAUSTED)
 
 
+class QuotaUnknownTest(AccountTestCase):
+    """v1.31.0：额度未知（跨天重置后）要能被识别出来并只补刷这些账户。"""
+
+    def _account(self, name, *, enabled=True):
+        account = self.manager.add_account(name=name, cookies={"remix_userid": name, "remix_userkey": "K"})
+        if not enabled:
+            self.manager.set_enabled(account.record.id, False)
+        return account
+
+    def test_known_quota_is_not_reported_unknown(self):
+        account = self._account("A")
+        self.backend.set_profile(account.record.id, 2, 10)
+        self.manager.refresh_status(account.record.id)
+        self.assertEqual(self.manager.quota_unknown_ids(), [])
+
+    def test_daily_reset_makes_exactly_those_accounts_unknown(self):
+        refreshed = self._account("刚刷过的")
+        self.backend.set_profile(refreshed.record.id, 2, 10)
+        self.manager.refresh_status(refreshed.record.id)
+        stale = self._account("昨天的")
+        self.backend.set_profile(stale.record.id, 1, 10)
+        self.manager.refresh_status(stale.record.id)
+        stale.record.quota_refreshed_at = "2000-01-01 09:00:00"
+        self.assertTrue(self.manager.apply_daily_reset())
+        self.assertEqual(self.manager.quota_unknown_ids(), [stale.record.id])
+
+    def test_disabled_and_logged_out_accounts_are_skipped(self):
+        disabled = self._account("禁用", enabled=False)
+        logged_out = self._account("没登录")
+        logged_out.record.downloads_remaining = -1
+        logged_out.set_status(AccountStatus.NOT_LOGGED_IN)
+        self.manager.save()
+        self.assertNotIn(disabled.record.id, self.manager.quota_unknown_ids())
+        self.assertNotIn(logged_out.record.id, self.manager.quota_unknown_ids())
+
+    def test_refresh_all_with_ids_only_touches_those_accounts(self):
+        wanted = self._account("要刷的")
+        other = self._account("别动的")
+        wanted.record.downloads_remaining = -1
+        other.record.downloads_remaining = -1
+        self.manager.save()
+        before = self.backend.profile_calls
+        self.manager.refresh_all(force=True, ids=[wanted.record.id])
+        self.assertEqual(self.backend.profile_calls - before, 1, "只应请求被点名的那一个账户")
+        self.assertEqual(self.manager.get(wanted.record.id).record.downloads_remaining, 9)
+        self.assertEqual(self.manager.get(other.record.id).record.downloads_remaining, -1)
+
+    def test_refresh_all_with_unknown_ids_refreshes_nothing(self):
+        self._account("A")
+        before = self.backend.profile_calls
+        self.assertEqual(self.manager.refresh_all(force=True, ids=[]), {})
+        self.assertEqual(self.backend.profile_calls, before)
+
+
 class SchedulingTest(AccountTestCase):
     def _make(self, name, today, limit, cookies_key="K"):
         account = self.manager.add_account(name=name, cookies={"remix_userid": name, "remix_userkey": cookies_key})

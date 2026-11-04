@@ -68,6 +68,28 @@ class TrayUiTest(unittest.TestCase):
         self._pump(0.05)
         self.assertNotEqual(self.root.state(), "withdrawn")
 
+    def test_repeated_show_events_restore_once(self):
+        """一次单击托盘会连发几条“显示”消息：只恢复一次，置顶/抢焦点放到空闲时再做。"""
+        self.app._hide_to_tray("最小化")
+        self._pump(0.05)
+        self.app.tray.push("show", "show", "show")
+        with mock.patch.object(self.app, "restore_from_tray", wraps=self.app.restore_from_tray) as restore:
+            self.app._poll_tray()
+        self.assertEqual(restore.call_count, 1, "同一批的多条显示消息只恢复一次")
+        self.assertIsNotNone(self.app._after_tray_focus, "置顶与抢焦点排到空闲时")
+        with mock.patch.object(self.root, "deiconify") as deiconify:
+            self.app.restore_from_tray()   # 收尾前再次调用：忽略
+        deiconify.assert_not_called()
+        self._pump(0.1)
+        self.assertIsNone(self.app._after_tray_focus)
+        self.assertNotEqual(self.root.state(), "withdrawn")
+        self.app._hide_to_tray("最小化")   # 收起会取消尚未执行的抢焦点
+        self.app.restore_from_tray()
+        self.app._hide_to_tray("最小化")
+        self.assertIsNone(self.app._after_tray_focus)
+        self._pump(0.05)
+        self.assertEqual(self.root.state(), "withdrawn")
+
     def test_tray_menu_has_show_refresh_and_exit(self):
         with mock.patch("tkinter.Menu.tk_popup") as popup:
             self.app._handle_tray_event("menu")

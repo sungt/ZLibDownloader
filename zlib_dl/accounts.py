@@ -694,10 +694,16 @@ class AccountManager:
         return limit
 
     def refresh_all(self, *, force: bool = True, only_enabled: bool = True,
-                    max_workers: int = 4) -> Dict[str, str]:
-        """并发刷新多个账户；单个账户失败不影响其它账户。返回 {账户 id: 状态/错误文本}。"""
+                    max_workers: int = 4, ids: Optional[Iterable[str]] = None) -> Dict[str, str]:
+        """并发刷新多个账户；单个账户失败不影响其它账户。返回 {账户 id: 状态/错误文本}。
+
+        `ids` 给定时只刷这些账户（额度未知时的后台补刷用，不必连累其它正常的账户）。
+        """
         targets = [account for account in self.accounts()
                    if not (only_enabled and not account.record.enabled)]
+        if ids is not None:
+            wanted = set(ids)
+            targets = [account for account in targets if account.record.id in wanted]
         if not targets:
             return {}
 
@@ -849,6 +855,15 @@ class AccountManager:
             if account.record.downloads_remaining > 0 and remaining >= 0:
                 remaining += account.record.downloads_remaining
         return len(enabled), len(usable), remaining
+
+    def quota_unknown_ids(self) -> List[str]:
+        """返回“今天额度还不知道”的启用账户：跨天重置后、或从没刷成功过的。
+        这些账户让首页只能显示“未知”，需要后台补刷一次。"""
+        with self._lock:
+            accounts = list(self._accounts.values())
+        return [a.record.id for a in accounts
+                if a.record.enabled and a.has_session and not a.quota_known
+                and a.status in (AccountStatus.OK, AccountStatus.NETWORK_ERROR)]
 
     def close(self) -> None:
         if self._dirty:

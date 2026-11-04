@@ -6,7 +6,20 @@ import sys
 import zipfile
 from tkinter import ttk, filedialog, messagebox
 from .. import config
-from .widgets import action_button
+from .widgets import ScrollablePanel, action_button
+
+AUTHOR_EMAIL = '86768283@qq.com'
+DONATE_IMAGE = 'zlib_donate.png'   # 作者的微信赞赏码（随包放在程序目录 / _internal）
+SUPPORT_LINES = (
+    '这个小工具全靠作者业余时间和一杯接一杯的咖啡续命，已经迭代了几十个版本。',
+    '如果它帮你省下了逐页翻书、一本本点下载的工夫，不妨扫一扫左边的赞赏码，请作者喝杯咖啡——多少随意，一分也是爱。',
+    '先说清楚：赞赏不会解锁隐藏功能，也不会让下载变快（额度是网站定的），但能让作者修下一个 bug 时手更稳一点。',
+)
+
+
+def donate_image_path():
+    from . import icon_file
+    return icon_file(DONATE_IMAGE)
 
 
 def document_path(name):
@@ -19,9 +32,15 @@ def document_path(name):
 
 class AboutMixin:
     def _build_about_page(self, parent):
+        # 内容比最小窗口高（加了赞赏码之后），整页可滚动
+        panel = ScrollablePanel(parent, padding=0)
+        panel.pack(fill='both', expand=True)
+        self.about_panel = panel
+        parent = panel.content
         ttk.Label(parent, text='帮助与关于', style='Heading.TLabel').pack(anchor='w', pady=(0, 16))
         ttk.Label(parent, text='ZLibraryDownloader v%s' % config.APP_VERSION, style='Display.TLabel').pack(anchor='w')
         ttk.Label(parent, text='Windows x64 · 构建日期 %s' % config.BUILD_DATE, style='Muted.TLabel').pack(anchor='w', pady=(4, 10))
+        self._build_support_card(parent).pack(anchor='w', fill='x', pady=(6, 4))
         ttk.Label(parent, text='本版完善下载可靠性、批量选书、多语言最近收录、本地书库与数据维护。\n'
             '电子书的下载格式由具体版本决定。选择“仅 EPUB”可避免回退到其它格式。\n'
             '账户属于使用者本人；首次使用需登录自己的账户，分享包不附任何账户资料。',
@@ -41,6 +60,54 @@ class AboutMixin:
             wraplength=740, justify='left').pack(anchor='w', pady=18)
         ttk.Label(parent, text='快捷键：F1 / ? 快捷键帮助；Ctrl+K 命令面板；Ctrl+F 搜索；Ctrl+1…9 / Alt+1…9 切换页面；Ctrl+, / Alt+, 设置；Ctrl+Enter 下载勾选；Space 勾选；Shift 范围；Ctrl+A 全选本页；Ctrl+C 复制；Shift+F10 菜单；Ctrl+Q 退出',
             wraplength=740).pack(anchor='w', pady=8)
+
+    def _build_support_card(self, parent):
+        """“支持作者”卡片：左边赞赏码，右边作者邮箱与几句话。"""
+        outer = ttk.Frame(parent, style='CardBorder.TFrame', padding=1)
+        inner = ttk.Frame(outer, style='Card.TFrame', padding=(16, 14, 18, 14))
+        inner.pack(fill='both', expand=True)
+        photo = self._donate_photo(inner)
+        if photo is not None:
+            image = ttk.Label(inner, image=photo, style='Card.TLabel')
+            image.image = photo                  # 持有引用，避免图片被回收
+            image.pack(side='left', anchor='n', padx=(0, 20))
+            self.about_donate_label = image
+        text = ttk.Frame(inner, style='Card.TFrame')
+        text.pack(side='left', fill='both', expand=True)
+        ttk.Label(text, text='支持作者', style='CardValue.TLabel').pack(anchor='w')
+        email = ttk.Frame(text, style='Card.TFrame')
+        email.pack(anchor='w', pady=(8, 10))
+        ttk.Label(email, text='作者邮箱：%s' % AUTHOR_EMAIL, style='Card.TLabel').pack(side='left')
+        action_button(email, text='复制邮箱', icon='copy', command=self.copy_author_email).pack(side='left', padx=(12, 0))
+        action_button(email, text='写邮件', icon='external',
+                      command=lambda: self.open_url('mailto:%s?subject=%s' % (
+                          AUTHOR_EMAIL, 'ZLibraryDownloader%%20v%s' % config.APP_VERSION))).pack(side='left', padx=(6, 0))
+        lines = ttk.Label(text, text='\n'.join(SUPPORT_LINES), style='Card.TLabel', justify='left', wraplength=460)
+        lines.pack(anchor='w', fill='x')
+        ttk.Label(text, text='赠人玫瑰，手留余香。问题反馈、功能建议也欢迎写信。', style='CardTitle.TLabel').pack(
+            anchor='w', pady=(10, 0))
+        # 文字随卡片宽度换行：窗口拉宽时一行多放些字
+        text.bind('<Configure>', lambda event: lines.configure(wraplength=max(260, event.width - 40)), add='+')
+        return outer
+
+    def _donate_photo(self, master):
+        """读取赞赏码并按界面缩放调到约 200 像素见方（高分屏下更大，保证手机能扫）；缺图或没有 Pillow 时返回 None。"""
+        path = donate_image_path()
+        if not path:
+            return None
+        try:
+            from PIL import Image, ImageTk
+            size = max(160, round(200 * float(getattr(self, '_ui_scale', 1.0) or 1.0)))
+            with Image.open(path) as source:
+                image = source.convert('RGB').resize((size, size), Image.Resampling.LANCZOS)
+            return ImageTk.PhotoImage(image, master=master)
+        except Exception:  # noqa: BLE001 - 图片坏了不影响关于页其它内容
+            return None
+
+    def copy_author_email(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(AUTHOR_EMAIL)
+        self.toast('已复制作者邮箱：%s' % AUTHOR_EMAIL, 'success')
 
     def open_help(self, name='使用说明.txt'):
         path = document_path(name)

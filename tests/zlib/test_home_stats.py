@@ -155,6 +155,68 @@ class HomeStatsGuiTest(unittest.TestCase):
             theme.apply_palette("light")
             self.app._render_home_quota_bar()
 
+    def test_unknown_quota_triggers_background_probe(self):
+        """额度未知时后台自动补刷：卡面从“未知”变成数字，且不需要用户手动刷新。"""
+        from zlib_dl.models import AccountStatus
+        self.app.show_page("home")
+
+        # 造一个“额度未知”的账户：跨天重置后就是这个样子
+        account = self.ctx.accounts.add_account(name="测试账户", cookies={"remix_userid": "1", "remix_userkey": "K"},
+                                                auto_refresh=False)
+        account.record.downloads_remaining = -1
+        account.record.downloads_today = 3
+        account.record.downloads_limit = 10
+        account.set_status(AccountStatus.OK)
+        self.ctx.accounts.save()
+        self.app._refresh_home_cards()
+        self.assertEqual(self.app.home_cards["remaining"].cget("text"), "未知")
+
+        # 补刷动作应该只点名这个账户去问网站
+        calls = []
+
+        def fake_refresh_all(*, force=True, only_enabled=True, max_workers=4, ids=None):
+            calls.append(list(ids or []))
+            account.record.downloads_remaining = 7
+            account.record.quota_refreshed_at = "2026-11-04 10:30:00"
+            return {account.record.id: "正常"}
+
+        with mock.patch.object(self.ctx.accounts, "refresh_all", side_effect=fake_refresh_all):
+            self.app._quota_probe_tick()
+            self.assertTrue(self._wait_until(lambda: calls), "到点后应发起一次后台补刷")
+            self.assertEqual(calls[0], [account.record.id], "只补刷额度未知的账户")
+
+        self.assertTrue(self._wait_until(
+            lambda: self.app.home_cards["remaining"].cget("text") == "7"),
+            "补刷成功后首页应显示真实剩余额度，而不是停在“未知”")
+
+    def test_unknown_quota_caption_says_it_is_refreshing(self):
+        """额度未知时卡片下方要说明正在做什么，别让“未知”看着像卡住了。"""
+        self.app.show_page("home")
+        self.app._quota_probe_running = True
+        try:
+            caption = self.app._home_quota_caption({"remaining": -1, "account_today": 3})
+            self.assertIn("刷新", caption)
+        finally:
+            self.app._quota_probe_running = False
+
+    def test_probe_survives_failure_and_keeps_polling(self):
+        """补刷失败不能让定时器停掉：要退避后继续重试，否则额度会永远停在未知。"""
+        from zlib_dl.models import AccountStatus
+        self.app.show_page("home")
+        account = self.ctx.accounts.add_account(name="测试账户", cookies={"remix_userid": "1", "remix_userkey": "K"},
+                                                auto_refresh=False)
+        account.record.downloads_remaining = -1
+        account.set_status(AccountStatus.OK)
+        self.ctx.accounts.save()
+        with mock.patch.object(self.ctx.accounts, "refresh_all", return_value={}, side_effect=None) as refresh:
+            self.app._quota_probe_failures = 0
+            self.app._quota_probe_tick()
+            self.assertTrue(self._wait_until(lambda: refresh.called))
+            self.assertTrue(self._wait_until(lambda: self.app._after_quota_probe),
+                            "失败后也要重新排一次检查")
+            self.assertGreater(self.app._quota_probe_delay, self.app.QUOTA_UNKNOWN_RETRY_MS,
+                               "连续失败应退避，别每 10 秒打一次网站")
+
 
 if __name__ == "__main__":
     unittest.main()

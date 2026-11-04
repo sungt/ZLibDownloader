@@ -249,6 +249,9 @@ class HomeMixin:
     def _home_quota_caption(self, stats) -> str:
         """剩余额度卡片下方：今日已用，队列有待下载时加上预计几天下完（C5 额度规划）。"""
         text = '账户今日已用 %s' % stats['account_today']
+        if int(stats.get('remaining') or 0) < 0:
+            # 额度未知：说清楚在做什么，别让“未知”看着像卡住了
+            return '正在后台刷新账户额度…' if getattr(self, '_quota_probe_running', False) else text
         try:
             short = self.quota_plan().short()
         except Exception:  # noqa: BLE001 - 规划只是提示，失败不影响卡片

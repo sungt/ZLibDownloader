@@ -12,7 +12,7 @@ a = Analysis(
     ['ZLibraryDownloader_GUI.py'],
     pathex=[],
     binaries=[],
-    datas=[('zlib_icon.ico', '.'), ('zlib_icon.png', '.'), ('docs/使用说明.txt', '.'), ('docs/更新记录.txt', '.'), ('docs/version.json', '.')],
+    datas=[('zlib_icon.ico', '.'), ('zlib_icon.png', '.'), ('zlib_donate.png', '.'), ('docs/使用说明.txt', '.'), ('docs/更新记录.txt', '.'), ('docs/version.json', '.')],
     hiddenimports=['PIL._tkinter_finder', 'socks'],
     hookspath=[],
     hooksconfig={},

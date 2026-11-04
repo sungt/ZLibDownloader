@@ -188,8 +188,13 @@ class BookFeaturesTest(unittest.TestCase):
         task.status = TaskStatus.COMPLETED.value
         self.ctx.downloads.queue.add(task)
         self.app._evt_task("task_updated", {"task": task.to_dict()})
-        self._pump(.3)
         tree = self.app.search_table.tree
+        # 标记刷新走后台查询 + 主线程回填：机器繁忙时 0.3 秒不一定够，轮询等待（最多 5 秒）
+        import time as _time
+        deadline = _time.monotonic() + 5
+        self._pump(.3)
+        while tree.set("s-1-a", "status") != "✓ 已下载（EPUB）" and _time.monotonic() < deadline:
+            self._pump(.1)
         self.assertEqual(tree.set("s-1-a", "status"), "✓ 已下载（EPUB）")
         self.assertEqual(tree.set("s-3-c", "status"), "✓ 已下载其他版本")
         self.assertFalse(tree.set("s-2-b", "status"))

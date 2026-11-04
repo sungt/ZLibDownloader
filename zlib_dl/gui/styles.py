@@ -207,6 +207,18 @@ def _configure_styles(root, style, size, compact):
     style.configure("TEntry", padding=(8, 6))
     style.configure("TSpinbox", padding=(8, 5), arrowsize=12, background=P["subtle"])
     style.map("TSpinbox", background=[("active", P["subtle_hover"])])
+    # 分页条的跳页输入：比表单里的 Spinbox 窄一圈，给上下小箭头留出位置。
+    # 输入框的 -font 默认是 TkTextFont（不跟设置里的字号变），所以按“按钮行高 - 输入框行高”
+    # 补垂直内边距，让它和同一行的分页按钮一样高；量不到字体就用默认字号下的 8。
+    pad_y = 8
+    try:
+        import tkinter.font as tkfont
+        pad_y = max(3, int(round(7 + (tkfont.Font(root=root, family=FONT, size=size).metrics("linespace")
+                                     - tkfont.nametofont("TkTextFont", root=root).metrics("linespace")) / 2.0)))
+    except Exception:  # noqa: BLE001 - 量字体失败只影响观感，不能挡住主题安装
+        pad_y = 8
+    style.configure("Pager.TSpinbox", padding=(4, pad_y), arrowsize=15, background=P["subtle"])
+    style.map("Pager.TSpinbox", background=[("active", P["subtle_hover"])])
 
     for name in ("TCheckbutton", "TRadiobutton"):
         style.configure(name, background=P["bg"], foreground=P["text"], indicatorbackground=P["surface"],
