@@ -72,6 +72,9 @@ class AppContext:
                                     recovery_enabled=lambda: self.settings.douban_browser_recovery,
                                     route_provider=lambda: self.settings.douban_route)
         self.covers.douban_fetcher = self.douban.fetch_image
+        from .vision import BookVisionService   # 延后导入，避免 models → vision → models 的循环
+        self.vision = BookVisionService(settings_provider=self.get_settings,
+                                        api_key_provider=self.config_manager.vision_api_key)
         self.domain_manager = DomainManager(proxy=self.settings.proxy,
                                             health_path=os.path.join(self.paths.config_dir, "domain_health.json"),
                                             auto_failover=bool(getattr(self.settings, "auto_failover", True)),
@@ -428,6 +431,10 @@ class AppContext:
             self._late_cleanup.join(.2)
 
     def _close_resources(self):
+        try:
+            self.vision.close()
+        except Exception:
+            pass
         try:
             self.accounts.close()
         except Exception:

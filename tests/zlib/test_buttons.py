@@ -42,6 +42,7 @@ class ButtonAuditTest(unittest.TestCase):
         self.browser = self.enterContext(mock.patch("webbrowser.open", return_value=True))
         self.enterContext(mock.patch("tkinter.filedialog.askdirectory", return_value=self._tmp.name))
         self.enterContext(mock.patch('tkinter.filedialog.askopenfilename', return_value=''))
+        self.enterContext(mock.patch('tkinter.filedialog.askopenfilenames', return_value=()))
         self.enterContext(mock.patch('tkinter.simpledialog.askstring', return_value=''))
         self.enterContext(mock.patch('zlib_dl.gui.network_tools.test_network'))
         self.enterContext(mock.patch("tkinter.filedialog.asksaveasfilename", return_value=os.path.join(self._tmp.name, "saved.log")))

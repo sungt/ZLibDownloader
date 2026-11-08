@@ -188,6 +188,7 @@ class SearchToolsMixin:
             ('离线查看当前条件', lambda: self.do_search(1, offline=True), True),
             ('导入书目链接', self.import_book_links, True),
             ('按 ISBN 批量查找', self.import_isbn_list, True),
+            ('图片找书：AI 识别书架照片', lambda: self.show_page('vision'), True),
             ('按书名清单批量匹配…', self.import_title_list, True),
             ('关注当前搜索（有新书时提醒）', self.follow_current_search, True),
             ('管理关注…', self.show_watches, True),

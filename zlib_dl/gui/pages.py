@@ -29,6 +29,7 @@ PAGES = (
     PageSpec("accounts", "账户管理", "user", "_build_accounts_page", section="管理"),
     PageSpec("settings", "设置", "settings", "_build_settings_page"),
     # Ctrl+1…9 对应前 9 个页面：新页面加在设置之后，不打乱已有快捷键
+    PageSpec("vision", "图片找书", "camera", "_build_vision_page", section="工具"),
     PageSpec("stats", "下载统计", "history", "_build_stats_page", folded=True),
     PageSpec("network", "网络诊断", "globe", "_build_network_page", folded=True),
     PageSpec("logs", "日志", "file", "_build_logs_page", folded=True),

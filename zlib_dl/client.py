@@ -221,6 +221,14 @@ _LOGIN_MESSAGES = (
 )
 
 
+def _origin(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        return "%s://%s" % (parsed.scheme, parsed.hostname or "")
+    except ValueError:
+        return url
+
+
 def login_error_text(raw, fallback: str = "") -> str:
     """把登录接口的错误换成看得懂的中文；数字/布尔类的错误码改用 fallback（通常是 EAPI 的原因）。"""
     text = _to_text(raw).strip()
@@ -345,6 +353,25 @@ class ZLibraryClient:
         for name, value in found.items():
             self._cookies[str(name)] = str(value)
 
+    @staticmethod
+    def _is_mirror_url(url: str) -> bool:
+        """是否为 Z-Library 官方白名单域名（HTTPS）。镜像间跳转时可以保留请求方法与凭据。"""
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme != "https" or not host:
+            return False
+        return any(host == suffix or host.endswith("." + suffix) for suffix in config.ALLOWED_DOMAIN_SUFFIXES)
+
+    @staticmethod
+    def _host_equal(a: str, b: str) -> bool:
+        try:
+            return (urlparse(a).hostname or "").lower() == (urlparse(b).hostname or "").lower()
+        except ValueError:
+            return False
+
     def _same_host(self, url: str) -> bool:
         try:
             return (urlparse(url).hostname or "").lower() == (urlparse(self.domain).hostname or "").lower()
@@ -384,6 +411,7 @@ class ZLibraryClient:
         current_url = url
         current_method = method
         current_data = data
+        mirror_hop = False   # 已跟随“官方镜像 → 官方镜像”的整站跳转（如 zliba.ru → z-lib.by）
         request_timeout = timeout
         if request_timeout is None:
             connect = min(10.0, self.timeout)
@@ -393,7 +421,8 @@ class ZLibraryClient:
             request_headers = self._base_headers()
             if headers:
                 request_headers.update(headers)
-            if credentials and self._same_host(current_url):
+            if credentials and (self._same_host(current_url)
+                                or (mirror_hop and self._is_mirror_url(current_url))):
                 request_headers.update(self._credential_headers())
             try:
                 response = self._session.request(
@@ -416,10 +445,21 @@ class ZLibraryClient:
                 if not stream:
                     _ = response.content
                 response.close()
-                if status in (301, 302, 303) and current_method != "GET":
+                target_url = urljoin(current_url, location)
+                # 官方镜像整站迁移（同一路径跳到另一个白名单域名）：保留 POST 与表单，
+                # 否则搜索 POST 会被降级成 GET，服务端回“Requested book not found”。
+                same_path = (urlparse(target_url).path or "/") == (urlparse(current_url).path or "/")
+                cross_mirror = (same_path and not self._host_equal(current_url, target_url)
+                                and self._is_mirror_url(current_url) and self._is_mirror_url(target_url))
+                if cross_mirror:
+                    if not mirror_hop:
+                        log.info("域名 %s 已跳转到 %s，按原请求方式继续",
+                                 _origin(current_url), _origin(target_url))
+                    mirror_hop = True
+                elif status in (301, 302, 303) and current_method != "GET":
                     current_method = "GET"
                     current_data = None
-                current_url = urljoin(current_url, location)
+                current_url = target_url
                 continue
             return response
         raise RedirectLoopError("超过 %d 次重定向：%s" % (max_redirects, url))

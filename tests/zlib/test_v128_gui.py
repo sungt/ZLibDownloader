@@ -112,6 +112,20 @@ class V128GuiTest(unittest.TestCase):
             search.assert_called_once_with(1)
             self.assertEqual(self.app.search_var.get(), "傳統十論")
 
+    def test_ctrl_v_image_continues_current_vision_results(self):
+        """已有识别结果时，Ctrl+V 粘贴图片也必须弹出保留/清空询问。"""
+        from PIL import Image
+        self.show("vision")
+        from zlib_dl.vision import DetectedBook
+        self.app._vision_show_books([DetectedBook(title="民主")])
+        image = Image.new("RGB", (40, 30), (10, 40, 70))
+        with mock.patch("zlib_dl.vision.clipboard_image", return_value=image),                 mock.patch.object(self.app, "_vision_ask_add_mode", return_value="cancel") as ask,                 mock.patch.object(self.app, "toast"):
+            self.assertEqual(self.app.smart_paste(), "break")
+        # 选择「取消」后旧结果不变，也没有把剪贴板图片加入列表
+        ask.assert_called_once()
+        self.assertEqual(self.app.vision_text.get("1.0", "end-1c"), "民主")
+        self.assertEqual(self.app._vision_state["paths"], [])
+
     def test_ctrl_v_in_entry_is_normal_paste(self):
         self.show("search")
         self.app.search_entry.focus_force()

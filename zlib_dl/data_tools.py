@@ -72,6 +72,10 @@ def safe_proxy(proxy):
 def create_backup(context, path):
     settings = context.settings.to_dict()
     settings['proxy'] = safe_proxy(settings.get('proxy', ''))
+    # AI API Key 与代理凭据一样不进备份：只保留非敏感的服务地址/模型/开关。
+    from .vision_profiles import public_profiles
+    settings['vision_api_key'] = ''
+    settings['vision_profiles'] = public_profiles(settings.get('vision_profiles') or [])
     with tempfile.TemporaryDirectory() as temp:
         database = os.path.join(temp, 'zlibrary.db')
         context.db.backup_to(database)
@@ -140,11 +144,14 @@ def diagnostic_summary(context):
         'platform': 'Windows x64', 'network': context.network.snapshot(),
         'settings': {'download_mode': settings.download_mode, 'max_concurrent': settings.max_concurrent,
                      'network_timeout': settings.network_timeout, 'max_retries': settings.max_retries,
-                     'proxy_configured': bool(settings.proxy), 'resume_enabled': settings.resume_enabled},
+                     'proxy_configured': bool(settings.proxy), 'resume_enabled': settings.resume_enabled,
+                     'vision_model': settings.vision_model,
+                     'vision_profile_count': len(getattr(settings, 'vision_profiles', ()) or ()),
+                     'vision_configured': bool(settings.vision_api_key)},
         'tasks': [{'task_id': t.id, 'status': t.status, 'error_kind': t.error_kind, 'retries': t.retries,
                    'downloaded': t.downloaded, 'total': t.total} for t in tasks[-100:]],
         'accounts': {'count': context.accounts.count(), 'statuses': [a.status.value for a in context.accounts.accounts()]},
-        'excluded': ['Cookie', '密码', '代理认证', '邮箱', '书名', '本地路径', '完整日志', '登录会话', '数据库']}
+        'excluded': ['Cookie', '密码', 'AI API Key', '代理认证', '邮箱', '书名', '本地路径', '完整日志', '登录会话', '数据库']}
 
 
 def diagnostic_text(context, text):

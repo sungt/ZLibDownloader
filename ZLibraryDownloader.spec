@@ -13,7 +13,10 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('zlib_icon.ico', '.'), ('zlib_icon.png', '.'), ('zlib_donate.png', '.'), ('docs/使用说明.txt', '.'), ('docs/更新记录.txt', '.'), ('docs/version.json', '.')],
-    hiddenimports=['PIL._tkinter_finder', 'socks'],
+    # 图片找书用 Pillow 读取/压缩/预览，ImageGrab + ImageTk 在 Windows 无独立 wheel 入口，
+    # 显式列出避免 PyInstaller 漏掉动态导入的子模块。
+    hiddenimports=['PIL._tkinter_finder', 'PIL.Image', 'PIL.ImageDraw', 'PIL.ImageOps',
+                   'PIL.ImageGrab', 'PIL.ImageTk', 'socks'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

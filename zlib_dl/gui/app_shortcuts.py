@@ -9,7 +9,7 @@ from .pages import PAGES
 
 class ShortcutsMixin:
     def smart_paste(self, event=None):
-        """主窗口 Ctrl+V：按剪贴板内容走对应的批量功能。"""
+        """主窗口 Ctrl+V：按剪贴板内容走对应的批量功能；图片则打开图片找书。"""
         try:
             focus = self.root.focus_get()
         except (tk.TclError, KeyError):
@@ -18,6 +18,13 @@ class ShortcutsMixin:
             return None
         if focus is not None and focus.winfo_toplevel() is not self.root:
             return None   # 弹窗里不接管
+        from ..vision import clipboard_image
+        image = clipboard_image()
+        if image is not None:
+            self.show_page('vision')
+            # 统一走图片页的添加流程：有旧结果时询问保留/清空，保留时可直接识别新增图片。
+            self.vision_paste_image(image=image, auto_recognize=True)
+            return 'break'
         try:
             text = self.root.clipboard_get()
         except tk.TclError:

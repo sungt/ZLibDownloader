@@ -544,6 +544,28 @@ class Settings:
     douban_ratings: bool = True   # 书单中的豆瓣评分（联网获取，结果缓存在本地）
     douban_browser_recovery: bool = True  # 仅 sec.douban.com PoW 的 Chrome 自动恢复
     douban_route: str = "auto"   # 豆瓣连接方式：auto 先直连、连不上再走代理；direct 只直连；proxy 只走代理
+    # 书架照片 AI 识别（OpenAI 兼容视觉接口）。密钥在 settings.json 里只显示 ***，密文单独保存。
+    vision_base_url: str = "https://api.deepseek.com"
+    vision_model: str = "deepseek-flash"
+    vision_api_key: str = ""
+    vision_timeout: float = 120.0
+    vision_max_side: int = 3000
+    vision_split: bool = True      # 宽幅书架照切成左右两半，提高竖排书脊识别率
+    vision_use_proxy: bool = False  # 是否让 AI 请求走「网络」页设置的代理（默认直连，国内 DeepSeek 更快）
+    vision_json_mode: bool = True   # 默认强制 JSON 输出；部分中转站报 400 / 422 时可关闭
+    vision_auto_match: bool = True  # 识别后自动开始逐条到 Z-Library 匹配
+    # 多套 AI 配置：每套保存地址/模型/开关/密钥密文；active 为当前套的索引。
+    vision_profiles: List[Dict[str, Any]] = field(
+        default_factory=lambda: [{"name": "DeepSeek 官方", "vision_base_url": "https://api.deepseek.com",
+                                  "vision_model": "deepseek-flash", "vision_timeout": 120.0,
+                                  "vision_max_side": 3000, "vision_split": True,
+                                  "vision_use_proxy": False, "vision_json_mode": True,
+                                  "vision_auto_match": True, "key_blob": "", "has_key": False}])
+    vision_active_profile: int = 0
+    vision_profile_name: str = "DeepSeek 官方"
+    # 图片找书页可拖动分隔条：左栏宽度（px）、上下两块的高度比例（0.2–0.8）。
+    vision_preview_width: int = 270
+    vision_top_ratio: float = 0.36
     queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
     queue_year_filter: str = "全部"     # 下载队列年份筛选
     # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
@@ -674,6 +696,24 @@ class Settings:
         data["douban_browser_recovery"] = bool(data.get("douban_browser_recovery", True))
         if data.get("douban_route") not in ("auto", "direct", "proxy"):
             data["douban_route"] = "auto"
+        from .vision import normalize_vision_settings
+        from .vision_profiles import normalize_profiles
+        data = normalize_vision_settings(data)
+        profiles, active = normalize_profiles(data.get("vision_profiles"),
+                                              active=data.get("vision_active_profile"))
+        data["vision_profiles"] = profiles
+        data["vision_active_profile"] = active
+        data["vision_profile_name"] = profiles[active]["name"]
+        try:
+            width = int(float(data.get("vision_preview_width", 270)))
+        except (TypeError, ValueError):
+            width = 270
+        data["vision_preview_width"] = max(180, min(700, width))
+        try:
+            ratio = float(data.get("vision_top_ratio", 0.36))
+        except (TypeError, ValueError):
+            ratio = 0.36
+        data["vision_top_ratio"] = max(0.20, min(0.80, ratio))
         for key in ("recent_searches", "saved_searches"):
             if not isinstance(data.get(key), list):
                 data[key] = []

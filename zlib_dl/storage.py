@@ -26,6 +26,8 @@ from . import config
 from .logs import log
 from .models import Settings
 from .secrets import protect, unprotect
+from .vision_secrets import (VISION_SECRET_FIELD, VISION_SECRET_SENTINEL,
+                             decode_api_key, split_key_for_save)
 
 PROXY_SECRET_FIELD = "proxy_protected"   # settings.json 里保存 DPAPI 密文的字段
 PROXY_SECRET_SENTINEL = "***"           # 磁盘/界面里代替密码的占位符
@@ -218,6 +220,10 @@ class ConfigManager:
         self._protected_proxy_blob = ""   # 磁盘上现有的密文
         self._secret_proxy_url = ""        # 解密得到的完整代理地址
         self._loaded_proxy = ""            # 磁盘上的脱敏地址（用于判断主机是否被改过）
+        self._vision_key_blob = ""        # 兼容旧版：单套 AI API Key 的 DPAPI 密文
+        self._vision_key = ""             # 解密后的完整密钥（只在内存）
+        self._vision_key_cleared = False  # 用户明确点「清除」时允许一次 save 清空密钥
+        self._vision_keys = {}            # 多套配置：索引 → 明文密钥（只在本次会话内存）
         self._extra_fields: Dict[str, Any] = {}   # 本版不认识的字段：保存时原样写回
         self.recovered_from_backup = False
 
@@ -274,12 +280,32 @@ class ConfigManager:
         raw = dict(raw)
         raw.pop("schema_version", None)
         protected = str(raw.pop(PROXY_SECRET_FIELD, "") or "")
+        vision_blob = str(raw.pop(VISION_SECRET_FIELD, "") or "")
+        # 旧版单密钥迁移：把密文挂到第一套配置上，避免升级后要求重新填 Key。
+        from .vision_profiles import default_profile
+        profiles = raw.get("vision_profiles")
+        if vision_blob and isinstance(profiles, list) and profiles and not profiles[0].get("key_blob"):
+            profiles = [dict(item) for item in profiles]
+            profiles[0] = dict(profiles[0], key_blob=vision_blob, has_key=True)
+            raw = dict(raw, vision_profiles=profiles)
         known = {item.name for item in dataclass_fields(Settings)}
         self._extra_fields = {key: value for key, value in raw.items() if key not in known}
         settings = Settings.from_dict(raw)
         self._loaded_proxy = settings.proxy
         self._protected_proxy_blob = protected
         self._secret_proxy_url = ""
+        self._vision_key_blob = vision_blob
+        self._vision_key = ""
+        if vision_blob:
+            try:
+                self._vision_key = decode_api_key(vision_blob)
+            except Exception as exc:  # noqa: BLE001 - 换用户/密文损坏不猜密钥
+                log.warning("无法解密已保存的 AI API Key（%s）；请重新填写", exc)
+            if not settings.vision_api_key or settings.vision_api_key == VISION_SECRET_SENTINEL:
+                settings.vision_api_key = VISION_SECRET_SENTINEL   # 只放占位符，明文由 vision_api_key() 提供
+        self._vision_keys = {}
+        if self._vision_key and settings.vision_profiles:
+            self._vision_keys[int(settings.vision_active_profile)] = self._vision_key
         if protected:
             try:
                 secret = decode_proxy_secret(protected)
@@ -305,6 +331,52 @@ class ConfigManager:
         for key, value in self._extra_fields.items():
             data.setdefault(key, value)
         data["schema_version"] = SETTINGS_SCHEMA_VERSION
+        # 多套 AI 配置的密钥保存在各 profile 的 key_blob 里；
+        # 顶层 vision_api_key 只是当前配置「有没有密钥」的占位符，绝不能写明文。
+        from .vision_profiles import normalize_profile
+        active = max(0, min(len(data.get("vision_profiles") or []) - 1,
+                            int(data.get("vision_active_profile") or 0)))
+        profiles = [normalize_profile(item, index=i)
+                    for i, item in enumerate(data.get("vision_profiles") or [])]
+        if not profiles:
+            profiles = [normalize_profile({}, 0)]
+        current_key = self._vision_keys.get(active, "") or (
+            self._vision_key if active == 0 else "")
+        form_key = str(data.get("vision_api_key") or "").strip()
+        if form_key and form_key != VISION_SECRET_SENTINEL:
+            current_key = form_key
+        # 明文密钥（无论来自表单还是 _vision_keys）都要确保当前 profile 有密文；
+        # 这样重启后仍能解密，换配置也不会丢。
+        from .vision_profiles import encrypt_key
+        if current_key and not profiles[active].get("key_blob"):
+            blob, stored = encrypt_key(current_key)
+            profiles[active]["key_blob"] = blob if stored else ""
+        if form_key and form_key != VISION_SECRET_SENTINEL:
+            self._vision_keys[active] = form_key
+            if active == 0:
+                self._vision_key = form_key
+            blob, stored = encrypt_key(form_key)
+            profiles[active]["key_blob"] = blob if stored else ""
+        if getattr(self, "_vision_key_cleared", False):
+            current_key = ""
+            self._vision_keys.pop(active, None)
+            if active == 0:
+                self._vision_key = ""
+                self._vision_key_blob = ""
+            profiles[active]["key_blob"] = ""
+            self._vision_key_cleared = False
+        profiles[active]["has_key"] = bool(profiles[active]["key_blob"]) or bool(current_key)
+        data["vision_profiles"] = profiles
+        settings.vision_profiles = profiles   # 内存与磁盘保持一致，避免下次 save 把密文冲掉
+        settings.vision_api_key = VISION_SECRET_SENTINEL if profiles[active]["has_key"] else ""
+        data["vision_active_profile"] = active
+        data["vision_api_key"] = VISION_SECRET_SENTINEL if profiles[active]["has_key"] else ""
+        # 兼容旧版单密钥字段：当前套的密文同时写一份，降级时不会丢密钥。
+        if active == 0 and profiles[active]["key_blob"]:
+            data[VISION_SECRET_FIELD] = profiles[active]["key_blob"]
+            self._vision_key_blob = profiles[active]["key_blob"]
+        else:
+            data.pop(VISION_SECRET_FIELD, None)
         full = self._resolve_proxy_for_save(str(data.get("proxy") or ""))
         if proxy_parts(full) and proxy_parts(full)[1] is not None:
             try:
@@ -364,6 +436,15 @@ class ConfigManager:
         settings = self.load()
         data = settings.to_dict()
         data.update(changes)
+        # 明文 AI API Key 只由 save() 加密进 profile；内存 Settings 永远只留占位符。
+        key = str(data.get('vision_api_key') or '').strip()
+        if key and key != VISION_SECRET_SENTINEL:
+            active = max(0, min(len(data.get('vision_profiles') or []) - 1,
+                                int(data.get('vision_active_profile') or 0)))
+            self._vision_keys[active] = key
+            if active == 0:
+                self._vision_key = key
+            data['vision_api_key'] = VISION_SECRET_SENTINEL
         self._settings = Settings.from_dict(data)
         self.save(self._settings)
         return self._settings
@@ -371,6 +452,60 @@ class ConfigManager:
     @property
     def settings(self) -> Settings:
         return self.load()
+
+    def vision_api_key(self, index: Optional[int] = None) -> str:
+        """供视觉服务取当前（或指定）AI 配置的完整密钥；明文只存在内存。"""
+        self.load()   # 新建的 ConfigManager 还没读 settings.json 时先把密文载入内存
+        settings = self._settings
+        chosen = int(getattr(settings, "vision_active_profile", 0)) if index is None else int(index)
+        if chosen in self._vision_keys:
+            return self._vision_keys[chosen]
+        profiles = list(getattr(settings, "vision_profiles", ()) or ())
+        if 0 <= chosen < len(profiles):
+            from .vision_profiles import profile_key
+            key = profile_key(profiles[chosen])
+            if key:
+                self._vision_keys[chosen] = key
+                return key
+        # 旧版迁移路径：单套密钥密文不在 profiles 里时仍能取到。
+        if chosen == 0 and not self._vision_key and self._vision_key_blob:
+            try:
+                self._vision_key = decode_api_key(self._vision_key_blob)
+            except Exception:  # noqa: BLE001 - 换用户/密文损坏，交给环境变量或提示重填
+                self._vision_key = ""
+        return self._vision_key if chosen == 0 else ""
+
+    def set_vision_api_key(self, key: str, index: Optional[int] = None) -> None:
+        """保存当前（或指定）AI 配置的密钥：写入密文，不写明文。"""
+        settings = self.load()
+        chosen = int(settings.vision_active_profile) if index is None else int(index)
+        profiles = [dict(item) for item in settings.vision_profiles]
+        if not 0 <= chosen < len(profiles):
+            return
+        from .vision_profiles import encrypt_key, normalize_profile
+        blob, stored = encrypt_key(key)
+        text = str(key or "").strip()
+        if text and text != VISION_SECRET_SENTINEL:
+            self._vision_keys[chosen] = text
+            if chosen == 0:
+                self._vision_key = text
+            if stored:
+                profiles[chosen]["key_blob"] = blob
+            else:
+                # DPAPI 不可用时只保留本次会话内存，密文字段不动或不落盘。
+                profiles[chosen]["key_blob"] = ""
+        elif not text:
+            self._vision_keys.pop(chosen, None)
+            if chosen == 0:
+                self._vision_key = ""
+                self._vision_key_blob = ""
+            profiles[chosen]["key_blob"] = ""
+        profiles[chosen]["has_key"] = bool(profiles[chosen].get("key_blob")) or bool(
+            self._vision_keys.get(chosen))
+        settings.vision_profiles = [normalize_profile(item, index=i)
+                                    for i, item in enumerate(profiles)]
+        settings.vision_api_key = VISION_SECRET_SENTINEL if settings.vision_profiles[chosen]["has_key"] else ""
+        self.save(settings)
 
 
 def load_accounts_document(paths: Optional[AppPaths] = None) -> Dict[str, Any]:

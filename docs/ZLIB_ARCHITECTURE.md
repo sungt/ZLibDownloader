@@ -338,3 +338,90 @@ HTTP 至少间隔 1.6 秒，GUI 每本仍间隔 4 秒；不能把带 __DATA__ �
 
 这不是免封方案。仅支持该 PoW 形态，仍须遵守站点 robots、使用规则与频率限制；
 缺少 Chrome / Chromium 或浏览器代理包含认证时，显示原因并保持退避。
+
+## 21. v1.33.0 新增：图片找书（AI 视觉识别 → 书名匹配 → 下载）
+
+| 模块 | 职责 |
+|---|---|
+| `zlib_dl/vision.py` / `BookVisionService` | 本地图片预处理（EXIF 方向、旋转、最长边缩小、宽幅切分、统一 JPEG）、OpenAI 兼容 Chat Completions 视觉请求、书名 JSON 解析与去重；不 import tkinter、不碰数据库 |
+| `zlib_dl/vision_secrets.py` + `storage.ConfigManager` | API Key 的 DPAPI 加解密；`settings.json` 只写 `***` 与密文，完整密钥仅在 `ConfigManager.vision_api_key()` 内存里 |
+| `gui/vision_view.py` / `VisionMixin` | 图片找书页：照片预览、可编辑识别清单、逐条 Z-Library 搜索结果、勾选入队；后台线程只通过 `run_async` / `post_to_ui` 回主线程 |
+| `gui/settings_tools.py`（AI 识别页） | 服务地址/模型/密钥/超时/图片尺寸/代理/JSON 模式/自动匹配等设置；`settings_view.py` 提供表单未保存时的连接测试与清除密钥 |
+| `title_match.py` / `SearchService` / `DownloadManager` | 复用既有书名匹配、格式偏好、域名与账户调度、队列与断点续传；图片找书不新增网站接口 |
+
+请求格式以 DeepSeek 官方文档为准（2026-11 核对）：`base_url=https://api.deepseek.com`，
+`POST /chat/completions`，`model=deepseek-flash`，`messages[].content` 数组使用
+`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,...","detail":"high"}}`。
+中转站按 `/v1` 之类的根地址自动补 `/chat/completions`。官方单图 32 MiB / 请求体 48 MiB；
+本工具统一转 JPEG、默认最长边 3000 px，并把多图（含切分）限制为 8 张。
+`response_format=json_object` 为可选项，服务端报 400/422 时去掉该字段自动重试一次。
+
+数据流：
+```
+照片 → prepare_images() → 一次视觉请求 → DetectedBook[]
+     → 可编辑书名清单（用户确认） → match_titles(search, delay=0.8s)
+     → SearchPage.books → 用户勾选 → add_books_to_queue() → 既有下载队列
+```
+AI 结果绝不当成网站资源，也不自动下载；书名一致且作者不冲突才自动勾选，
+相近结果标“请核对”。服务地址强制远程 HTTPS（http 仅限本机/内网），
+`trust_env=False` 避免系统代理偷偷改出口；可显式选择走程序代理。
+API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary()`。
+
+测试：`tests/zlib/test_vision.py` 用 `fake_http.FakeSession` 覆盖官方/中转站 URL、
+图片切分与旋转、请求体、400 重试、错误脱敏、密钥加密/备份/诊断、页面与整合流程（不联网）。
+
+### v1.33.1：识别成功后继续添加
+
+`_vision_state` 增加 `recognized_paths / matched_keys / row_iids`：
+- 两个添加入口在已有结果时改名为「继续添加图片…」/「继续粘贴图片」，并先通过
+  `_vision_ask_add_mode()` 询问 `keep / clear / cancel`；Ctrl+V 也复用 `vision_paste_image()`。
+- `keep`：旧图片、书名清单、手工修改、匹配表与勾选状态全部保留；`vision_recognize()`
+  只把 `paths - recognized_paths` 发给 AI，识别完成后把去重书名追加进可编辑清单；
+  `vision_start_match(incremental=True)` 只处理 `matched_keys` 里没有的标题，按规范化书名生成稳定行 ID。
+- `clear`：调用 `vision_clear()` 清掉照片、清单、匹配表与关联状态后再加入新图片。
+- 多图预览把所有图片路径一起交给缩略图画布，新增后全部重排显示（不再只存 `preview_index` 轮换）。
+- AI 连接测试状态改用 `vision_connection_status_var`，不与图片页的 `vision_status_var` 共用。
+
+### v1.34.0：多套 AI 配置与可调整的图片找书布局
+
+- `zlib_dl/vision_profiles.py`：配置规范化、地址/模型/数值校验、名称去重、每套密钥密文的加解密与公开摘要。
+  `models.Settings` 增加 `vision_profiles / vision_active_profile / vision_profile_name`，
+  `ConfigManager` 按 profile 索引保存/读取 DPAPI 密文；`vision_api_key(index)` 只把明文留在内存。
+- `gui/vision_profiles.py`：设置页与图片找书页共用的切换、另存、删除动作；切换时把当前表单写回旧配置，
+  再把目标配置的地址/模型/开关写入 `ctx.settings`，并同步两组下拉框和表单。
+- 图片找书主体改用两层 `ttk.PanedWindow`：外层左右分栏（照片预览宽度），内层上下分栏（书名清单 / 匹配结果）。
+  `vision_preview_width / vision_top_ratio` 持久化；`vision_photo_preview.py` 把所有图片排成缩略图同时显示，
+  点击任一张才在独立 `Toplevel` 里后台解码一次，用 `Canvas.scale` 做缩放（不重采样大位图），
+  取消原悬停浮窗与点击轮换，消除连续重绘卡顿。
+- 缩略图解码缓存 `set_images()`：`(path, rotate) → PIL.Image`，`redraw()` 纯主线程按当前画布宽度
+  排版并从缓存贴 `PhotoImage`；`<Configure>` 合并成一次 `after(25)` 重画。窗口缩放只重排、
+  不丢照片，也不会重复解码。主题切换经 `on_theme_change` 重配色。
+- 单图状态放在 `_vision_state`：`results[path]`、`book_sources[书名]`、`row_sources[iid]`、
+  `excluded`（不参与识别）、`focus_path`（聚焦）。缩略图左上角勾选切换 `excluded`、右上角 ×
+  调 `_vision_delete_image(path)`（同步清理清单、匹配表与 temp 文件，单张也可删），
+  点主体调 `_vision_focus_image(path)` 并放大。`vision_recognize()` 逐张调用服务，只发
+  `未识别 ∩ 未排除` 的照片；每张结果独立保存，避免一次批量返回无法追溯来源。
+- 分组着色：`VISION_IMAGE_COLORS/TINTS` 按图片序号取色，`_vision_tag(path[, focus])` 给
+  `Text` 与 `Treeview` 登记同色标签。多图时 `_vision_rebuild_text()` 写「── 图片 N ──」
+  分隔线并按行打标签；`_vision_book_text()` 过滤标题行，保证复制 / 匹配 / 批量打开只用纯书名，
+  且以用户可编辑文本为准。`_vision_apply_focus()` 给聚焦照片对应的清单范围与结果表行换高亮标签。
+- `SettingsMixin._sync_vision_key_display()`：按「显示 API Key」勾选状态把表单里的 `***`
+  换成 `ConfigManager.vision_api_key()` 的明文（取消勾选恢复占位符）；`snapshot()` 把未改动的
+  明文归一化成 `***`，避免误判脏表单或重复写盘。明文只存在窗口内存，不进入日志 / 配置 / 备份。
+  `build_settings()` 把「测试 AI 连接」加入窗口底部 `FlowToolbar`，与保存 / 恢复默认同排。
+- 强制 JSON 输出默认 `True`；`BookVisionService` 遇到 400/422 自动去掉 `response_format` 重试一次。
+- 视觉响应兼容层：`_message_fields()` 按 `message.content → reasoning_content / reasoning → choices[0].text → 顶层 content`
+  收集候选字段，`_content_text()` 展开多模态文本块，`_json_candidates()` 兼容纯 JSON、```json 围栏、
+  前后说明文字与未闭合围栏。`_parse_response()` 依次尝试各字段；合法 JSON 但 `books=[]` 用
+  `VisionNoBooksError` 区分，不误触发兼容重试。只有所有字段都解析失败才抛「不是 JSON」。
+- 标准请求解析失败时用 `build_messages(..., compact=True)` 重试一次：单条 user 消息、图片只保留
+  `image_url.url`、不传 `response_format`、`max_tokens` 从 4096 放宽到 8192。连接测试仍用
+  `max_tokens=4` 的文本请求，不受影响。
+- `_preview()` 对所有日志预览统一脱敏：图片 data URL、Bearer / sk- 令牌、超长 base64、
+  `redact()` 已覆盖的凭据字段；日志分别记录连接、HTTP、响应体、字段解析、兼容重试环节，
+  不写完整响应、不写图片、不写密钥。`data_tools.create_backup()` 用 `public_profiles()`
+  清理 `key_blob / has_key`，诊断摘要只报告配置数量。
+- 回归：`tests/zlib/test_vision.py` 用 FakeSession 覆盖 WorkBuddy 中转 `content + reasoning_content`、
+  Markdown 围栏、content 文本块 / 旧式 `choices[0].text`、兼容重试、日志脱敏与官方 DeepSeek 正常路径；
+  另用真实 Tk 覆盖窗口缩放后缩略图仍在、单/多图删除、只识别勾选图片、分组颜色与聚焦高亮、
+  结果表来源标签，以及手工编辑清单仍驱动匹配。

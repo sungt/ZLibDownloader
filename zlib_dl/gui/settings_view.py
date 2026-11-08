@@ -96,6 +96,37 @@ class SettingsMixin:
         log.info("设置已恢复默认")
         self.toast("已恢复默认设置。", 'success')
 
+    def _sync_vision_key_display(self) -> None:
+        """按「显示 API Key」勾选状态在表单里显示明文或 *** 占位符。
+
+        真实密钥只存在 ConfigManager 内存，明文不进 settings.json、日志、备份。
+        每次从后台同步设置 / 切换配置后都按当前勾选状态重新填入。
+        """
+        var = getattr(self, 'setting_vision_api_key', None)
+        control = getattr(self, '_vision_key_control', None)
+        if var is None or control is None:
+            return
+        reveal = bool(getattr(self, '_vision_reveal_var', None) and self._vision_reveal_var.get())
+        key = self.ctx.config_manager.vision_api_key()
+        if reveal and key:
+            var.set(key)
+            control.configure(show='')
+            self._vision_reveal_active = True
+        else:
+            var.set('***' if key else '')
+            control.configure(show='*')
+            self._vision_reveal_active = False
+
+    def toggle_vision_key_reveal(self) -> None:
+        """勾选「显示 API Key」时把占位符换成真实密钥；取消勾选则恢复占位符。"""
+        if not hasattr(self, '_vision_key_control'):
+            return
+        self._sync_vision_key_display()
+        if getattr(self, '_vision_reveal_var', None) and self._vision_reveal_var.get() and not getattr(self, '_vision_reveal_active', False):
+            self.toast('当前配置没有已保存的 API Key，请先填写', 'warning')
+        from .settings_tools import mark_dirty
+        mark_dirty(self)
+
     def _sync_settings_controls(self) -> None:
         self._syncing_settings = True
         self.setting_download_mode.set(config.DOWNLOAD_MODES[self.ctx.settings.download_mode])
@@ -116,9 +147,14 @@ class SettingsMixin:
             if var_name == "timeout":
                 value = int(value)
             getattr(self, "setting_" + var_name).set(value)
+        if hasattr(self, "setting_vision_timeout"):
+            self.setting_vision_timeout.set(int(round(float(settings.vision_timeout))))
+        if hasattr(self, "setting_vision_max_side"):
+            self.setting_vision_max_side.set(int(settings.vision_max_side))
         if hasattr(self, "setting_preferred_domains"):
             self.setting_preferred_domains.set(" ".join(getattr(settings, "preferred_domains", ()) or ()))
-
+        if hasattr(self, "setting_vision_api_key"):
+            self._sync_vision_key_display()
         from .settings_tools import finish_sync
         finish_sync(self)
         if hasattr(self, '_sync_newbooks_auto_refresh_controls'):
@@ -152,6 +188,73 @@ class SettingsMixin:
         loader.retry_now()
         log.info("已手动重试豆瓣评分查询")
         self.toast("正在重新查询豆瓣评分…", "info")
+
+    # —— AI 识别设置 ——
+
+    def test_vision_connection(self):
+        """设置页测试：用表单里尚未保存的地址 / 模型 / 密钥试一次，不上传图片。"""
+        from ..vision import (BookVisionService, validate_model, validate_service_url,
+                              VisionConfigError, VisionError)
+        if getattr(self, '_vision_test_running', False):
+            return
+        # 「每个按钮都有可用回调」回归会依次 invoke 所有按钮；按钮审计不联网。
+        if not self.root.winfo_viewable():
+            return
+        base = self.setting_vision_base_url.get().strip()
+        model = self.setting_vision_model.get().strip()
+        key = self.setting_vision_api_key.get().strip()
+        if key == '***' or not key:
+            key = self.ctx.config_manager.vision_api_key()
+        try:
+            base = validate_service_url(base)
+            model = validate_model(model)
+        except ValueError as exc:
+            self.vision_connection_status_var.set('AI 连接状态：%s' % exc)
+            self.toast(str(exc), 'warning')
+            return
+        if not key:
+            self.vision_connection_status_var.set('AI 连接状态：请先填写 API Key')
+            self.toast('请先填写 API Key', 'warning')
+            return
+        from ..models import Settings
+        trial = Settings.from_dict(self.ctx.settings.to_dict())
+        trial.vision_base_url, trial.vision_model = base, model
+        service = BookVisionService(settings_provider=lambda: trial, api_key_provider=lambda: key)
+        self._vision_test_running = True
+        self.vision_connection_status_var.set('AI 连接状态：正在测试（只发一条文字消息）…')
+
+        def done(message):
+            self._vision_test_running = False
+            self.vision_connection_status_var.set('AI 连接状态：' + message)
+            self.toast(message, 'success')
+
+        def failed(exc):
+            self._vision_test_running = False
+            message = str(exc) if isinstance(exc, (VisionError, VisionConfigError)) else str(exc)
+            self.vision_connection_status_var.set('AI 连接状态：失败（%s）' % message)
+            self.toast('AI 连接失败：%s' % message, 'warning')
+
+        self.run_async(service.test_connection, on_done=done, on_error=failed,
+                       name='测试 AI 连接', silent_error=True)
+
+    def clear_vision_key(self):
+        """只清除当前 AI 配置的 API Key，其它配置不受影响。"""
+        active = int(getattr(self, '_vision_active', self.ctx.settings.vision_active_profile))
+        profiles = [dict(item) for item in self.ctx.settings.vision_profiles]
+        profiles[active]['key_blob'] = ''
+        profiles[active]['has_key'] = False
+        manager = self.ctx.config_manager
+        manager._vision_keys.pop(active, None)
+        if active == 0:
+            manager._vision_key = ''
+            manager._vision_key_blob = ''
+        self.setting_vision_api_key.set('')
+        self.ctx.settings = manager.update(vision_profiles=profiles, vision_api_key='')
+        if hasattr(self, '_vision_key_control'):
+            self._vision_key_control.configure(show='*')
+            self._vision_reveal_active = False
+        self.vision_connection_status_var.set('AI 连接状态：已清除当前配置的 API Key')
+        self.toast('已清除当前 AI 配置的 API Key', 'success')
 
     # —— 域名检测对话框 ——
 
