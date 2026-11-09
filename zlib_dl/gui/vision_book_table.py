@@ -65,6 +65,7 @@ class VisionBookTable:
         self._column_order = list(self._default_display)
         self._default_widths = {key: width for key, _, width in self.COLUMNS}
         self._layout_callback = None
+        self._hover_row = ""
 
         self.tree.bind("<Button-3>", self._context, add="+")
         self.tree.bind("<Shift-F10>", self._context_keyboard, add="+")
@@ -81,6 +82,9 @@ class VisionBookTable:
         self.tree.bind("<ButtonRelease-1>", self._reorder_end, add="+")
         self._configure_rows()
         on_theme_change(self._configure_rows)
+        self.tree.bind("<Motion>", self._on_motion, add="+")
+        self.tree.bind("<Leave>", self._on_leave, add="+")
+        self.tree.bind("<Destroy>", self._on_leave, add="+")
         self.configure_layout()
 
     def _configure_selection_style(self):
@@ -105,10 +109,37 @@ class VisionBookTable:
         self._configure_selection_style()
         try:
             self.tree.tag_configure("odd", background=P["surface_alt"])
+            self.tree.tag_configure("hover", background=P["subtle_hover"])
             self.tree.tag_configure("vision_header", foreground=P["muted"],
                                     font=(FONT, 9, "bold"))
         except tk.TclError:
             pass
+
+    def _on_motion(self, event=None):
+        """鼠标悬停时临时标出所在行；离开行 / 离开表格立即恢复白色底。"""
+        try:
+            row = self.tree.identify_row(event.y) if event is not None else ""
+        except (tk.TclError, AttributeError):
+            return
+        if row == self._hover_row:
+            return
+        self._clear_hover()
+        if row and row in self._rows:
+            self._hover_row = row
+            self.tree.item(row, tags=tuple(self.tree.item(row, "tags")) + ("hover",))
+
+    def _on_leave(self, event=None):
+        self._clear_hover()
+
+    def _clear_hover(self):
+        row = getattr(self, "_hover_row", "")
+        self._hover_row = ""
+        if row and self.tree.exists(row):
+            try:
+                self.tree.item(row, tags=tuple(t for t in self.tree.item(row, "tags")
+                                               if t != "hover"))
+            except tk.TclError:
+                pass
 
     def grid(self, **kwargs):
         self.frame.grid(**kwargs)
@@ -412,6 +443,7 @@ class VisionBookTable:
 
     def set_rows(self, rows):
         """rows: [{no,title,author,status,photo,path,index,tag,focus}]，按顺序整表替换。"""
+        self._hover_row = ""
         self.tree.delete(*self.tree.get_children())
         self._rows = {}
         for number, row in enumerate(rows, 1):

@@ -437,6 +437,14 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
   `vision_start_match(items=..., force=True)` 支持只重查指定行：`_vision_selected_match_items()`
   从结果表取当前 wanted/author，`_vision_edit_and_rematch()` 弹输入框改完书名再重查，
   `VisionBookTable._rematch_rows()` 从清单表格取勾选行；重查只清理对应 iid，其它结果不动。
+- 行底色与悬停：`_vision_configure_table_tags()` 给每张照片的分组标签只配来源文字色，
+  不再配 `background`；普通行因此保持 `Treeview` 自己的 surface。选中由
+  `VisionBooks.Treeview` / `VisionResults.Treeview` 的 `style.map` 处理，聚焦照片与 `<Motion>`
+  悬停分别用 `vision_focus_*` 标签和 `hover` 标签着色，`<Leave>` / 重画时移除。
+  单张图片不会被默认聚焦，避免首行常带彩色底。
+- 预览栏配色：`VisionPane.TLabelframe` / `VisionSurface.TFrame` / `VisionNote.TLabel`
+  统一取 `P["surface"]`；经典 `tk.Canvas` 用 `_zlib_vision_canvas` 标记，主题切换时
+  `refresh_widgets()` 保持 surface，而非通用的 `P["bg"]`。
 - `SettingsMixin._sync_vision_key_display()`：按「显示 API Key」勾选状态把表单里的 `***`
   换成 `ConfigManager.vision_api_key()` 的明文（取消勾选恢复占位符）；`snapshot()` 把未改动的
   明文归一化成 `***`，避免误判脏表单或重复写盘。明文只存在窗口内存，不进入日志 / 配置 / 备份。

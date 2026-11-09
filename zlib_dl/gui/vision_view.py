@@ -145,12 +145,15 @@ class VisionMixin:
         # 左右分栏：分隔条可拖动；多张缩略图同时显示，点击任一张放大。
         body = self.vision_body_panes = ttk.PanedWindow(parent, orient="horizontal")
         body.pack(fill="both", expand=True)
-        left = self.vision_preview_frame = ttk.LabelFrame(body, text="照片预览", padding=8)
+        left = self.vision_preview_frame = ttk.LabelFrame(body, text="照片预览", padding=8,
+                                                          style="VisionPane.TLabelframe")
         body.add(left, weight=0)
-        preview_box = ttk.Frame(left)
+        preview_box = ttk.Frame(left, style="VisionSurface.TFrame")
         preview_box.pack(fill="both", expand=True)
         self.vision_preview_canvas = tk.Canvas(preview_box, width=300, height=320, highlightthickness=0,
-                                               borderwidth=0, cursor="hand2")
+                                               borderwidth=0, cursor="hand2",
+                                               background=P["surface"])
+        self.vision_preview_canvas._zlib_vision_canvas = True
         preview_scroll = ttk.Scrollbar(preview_box, orient="vertical",
                                         command=self.vision_preview_canvas.yview)
         self.vision_preview_canvas.configure(yscrollcommand=preview_scroll.set)
@@ -161,7 +164,7 @@ class VisionMixin:
         self._vision_wrap_labels = []
         for variable in (self.vision_preview_hint, None):
             label = ttk.Label(
-                left, textvariable=variable, style="Muted.TLabel", justify="left",
+                left, textvariable=variable, style="VisionNote.TLabel", justify="left",
                 text=("每张缩略图左上角勾选框决定「AI 识别书名」时是否识别该张（可只选一张或几张）；"
                       "右上角 × 删除该张；点图片本身放大并聚焦它对应的识别结果。"
                       "清单与结果表按照片分组、用不同颜色标出，聚焦的照片颜色更醒目。")
@@ -220,6 +223,10 @@ class VisionMixin:
         # 让「未找到 / 等待 / 出错」的行也能复制书名、打开豆瓣、按书名搜索。
         table.tree.bind("<Button-3>", self._vision_result_context, add="+")
         table.tree.bind("<Shift-F10>", self._vision_result_context, add="+")
+        self._vision_result_hover = ""
+        table.tree.bind("<Motion>", self._vision_result_motion, add="+")
+        table.tree.bind("<Leave>", self._vision_result_leave, add="+")
+        table.tree.bind("<Destroy>", self._vision_result_leave, add="+")
         status_label = ttk.Label(parent, textvariable=self.vision_status_var,
                                  style="Muted.TLabel", justify="left")
         status_label.pack(anchor="w", fill="x", pady=(8, 0))
@@ -280,9 +287,8 @@ class VisionMixin:
     def _vision_configure_table_tags(self) -> None:
         """两张表各自的行底色 + 各自不同的「选中行」颜色。
 
-        - 书名清单（VisionBooks.Treeview）：赭石暖色选中 + 组色浅暖底；
-        - 匹配结果（VisionResults.Treeview）：黛青冷色选中 + 组色浅青底。
-        这样同时看两个窗口时，哪几行被选中、属于哪个窗口一眼可分。
+        普通行（未选中、未聚焦、鼠标不在上面）保持表格自身的白色 surface；
+        只有选中 / 聚焦 / 悬停才着色，避免每行都铺一层彩色底。
         """
         dark = sum(int(P["bg"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)) < 360
         books = getattr(self, "vision_book_table", None)
@@ -295,24 +301,50 @@ class VisionMixin:
             tree = getattr(getattr(self, name, None), "tree", None)
             if tree is None or not tree.winfo_exists():
                 continue
+            focus_bg = (P["ochre_soft"] if warm else P["accent_soft_hover"])
+            if dark:
+                focus_bg = P["accent_border"]
             for path in self._vision_paths():
-                color, tint = self._vision_image_palette(path)
-                # 两个窗口的组底色用不同色系：书名清单偏赭石、匹配表偏黛青。
-                if warm:
-                    group_bg = P["ochre_soft"] if not dark else P["accent_soft"]
-                    focus_bg = P["subtle_hover"] if not dark else P["accent_border"]
-                else:
-                    group_bg = tint if not dark else P["accent_soft"]
-                    focus_bg = P["accent_soft_hover"] if not dark else P["accent_border"]
-                tree.tag_configure(self._vision_tag(path), foreground=color,
-                                   background=group_bg)
-                focus_name = self._vision_tag(path) + "_focus"
-                tree.tag_configure(focus_name, foreground=color, background=focus_bg,
-                                   font=(FONT, self._vision_font_size, "bold"))
-                tree.tag_configure(self._vision_tag(path, focus=True), foreground=color,
-                                   background=focus_bg,
-                                   font=(FONT, self._vision_font_size, "bold"))
+                color, _tint = self._vision_image_palette(path)
+                # 分组标签只标来源文字色，不铺底色；底色留给选中 / 聚焦 / 悬停。
+                tree.tag_configure(self._vision_tag(path), foreground=color)
+                for tag in (self._vision_tag(path) + "_focus",
+                            self._vision_tag(path, focus=True)):
+                    tree.tag_configure(tag, foreground=color, background=focus_bg,
+                                       font=(FONT, self._vision_font_size, "bold"))
             tree.tag_configure("odd", background=P["surface_alt"])
+            tree.tag_configure("hover", background=P["subtle_hover"] if not dark
+                               else P["accent_soft"])
+
+    def _vision_result_motion(self, event=None):
+        """匹配结果表：鼠标所在行悬停着色，离开后恢复白色底。"""
+        tree = getattr(getattr(self, "vision_table", None), "tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        try:
+            row = tree.identify_row(event.y) if event is not None else ""
+        except (tk.TclError, AttributeError):
+            return
+        if row == self._vision_result_hover:
+            return
+        self._vision_result_clear_hover()
+        if row and tree.exists(row):
+            self._vision_result_hover = row
+            tree.item(row, tags=tuple(tree.item(row, "tags")) + ("hover",))
+
+    def _vision_result_leave(self, event=None):
+        self._vision_result_clear_hover()
+
+    def _vision_result_clear_hover(self):
+        tree = getattr(getattr(self, "vision_table", None), "tree", None)
+        row = getattr(self, "_vision_result_hover", "")
+        self._vision_result_hover = ""
+        if tree is not None and row and tree.exists(row):
+            try:
+                tree.item(row, tags=tuple(t for t in tree.item(row, "tags")
+                                          if t != "hover"))
+            except tk.TclError:
+                pass
 
     @staticmethod
     def _vision_configure_result_style(tree, dark: bool) -> None:
@@ -637,11 +669,11 @@ class VisionMixin:
     def _vision_apply_focus(self) -> None:
         """聚焦某张照片：清单与结果表里该照片对应的行换成醒目高亮。"""
         text = getattr(self, "vision_text", None)
+        focus = self._vision_state.get("focus_path", "")
         if text is not None and text.winfo_exists():
             for tag in text.tag_names():
                 if tag.startswith("vision_focus_"):
                     text.tag_remove(tag, "1.0", "end")
-            focus = self._vision_state.get("focus_path")
             if focus:
                 tag = self._vision_tag(focus, focus=True)
                 group_tag = self._vision_tag(focus)
@@ -655,9 +687,12 @@ class VisionMixin:
                 if not tree.exists(iid):
                     continue
                 tags = [t for t in tree.item(iid, "tags")
-                        if t not in (self._vision_tag(path), self._vision_tag(path, focus=True))]
-                tags.append(self._vision_tag(path, focus=bool(
-                    self._vision_state["focus_path"] and path == self._vision_state["focus_path"])))
+                        if not t.startswith("vision_")]
+                # 单张图片默认不聚焦：只有点了缩略图才高亮，避免首行常带底色。
+                if focus and path == focus and len(self._vision_paths()) > 1:
+                    tags.append(self._vision_tag(path, focus=True))
+                else:
+                    tags.append(self._vision_tag(path))
                 tree.item(iid, tags=tuple(tags))
         self._vision_sync_book_table()
 
@@ -1440,7 +1475,8 @@ class VisionMixin:
         if table.exists(iid):
             table.set(iid, values)
             path = state["row_sources"].get(iid, "")
-            focused = bool(state["focus_path"] and path == state["focus_path"])
+            focused = bool(state["focus_path"] and path == state["focus_path"]
+                           and len(self._vision_paths()) > 1)
             group_tag = ((self._vision_tag(path, focus=focused),) if path else ())
             table.tree.item(iid, tags=group_tag)
             if item["status"] == "found":

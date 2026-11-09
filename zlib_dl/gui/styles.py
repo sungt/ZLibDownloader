@@ -155,6 +155,13 @@ def _configure_styles(root, style, size, compact):
     style.configure("TFrame", background=P["bg"])
     style.configure("TLabel", background=P["bg"], foreground=P["text"])
     style.configure("Muted.TLabel", foreground=P["muted"])
+    # 图片找书左栏：LabelFrame / 画布 / 说明文字同用 surface，不留一块突兀的窗口底色。
+    style.configure("VisionSurface.TFrame", background=P["surface"])
+    style.configure("VisionPane.TLabelframe", background=P["surface"],
+                    bordercolor=P["border"], lightcolor=P["surface"], darkcolor=P["surface"])
+    style.configure("VisionPane.TLabelframe.Label", background=P["surface"],
+                    foreground=P["ink"], font=bold)
+    style.configure("VisionNote.TLabel", foreground=P["muted"], background=P["surface"])
     style.configure("Hint.TLabel", foreground=P["muted"], font=small)
     style.configure("Info.TLabel", foreground=P["accent"], font=bold)
     style.configure("Error.TLabel", foreground=P["danger"])

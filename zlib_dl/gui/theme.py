@@ -424,6 +424,9 @@ def refresh_widgets(root) -> None:
             if getattr(widget, "_zlib_sidebar_canvas", False):
                 widget.configure(background=P["sidebar"])
                 continue
+            if getattr(widget, "_zlib_vision_canvas", False):
+                widget.configure(background=P["surface"])
+                continue
             if getattr(widget, "_zlib_keep_colors", False):
                 continue
             options = _classic_colors(widget)

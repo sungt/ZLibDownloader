@@ -61,6 +61,7 @@ FAST_MODULES = (
     "test_vision.VisionGuiTest.test_popup_has_maximize_minimize_and_restores",
     "test_vision.VisionGuiTest.test_thumbnails_resize_with_mouse_wheel",
     "test_vision.VisionGuiTest.test_wrap_labels_follow_preview_width",
+    "test_vision.VisionGuiTest.test_preview_pane_background_matches_table_surface",
     "test_vision.VisionGuiTest.test_edited_unmatched_book_can_be_rematched_from_context_menu",
     "test_vision.VisionGuiTest.test_two_tables_have_distinct_selection_styles",
     "test_v128_gui.V128GuiTest.test_ctrl_v_image_continues_current_vision_results",

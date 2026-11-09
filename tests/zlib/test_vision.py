@@ -1239,6 +1239,26 @@ class VisionGuiTest(unittest.TestCase):
         preview.reset_thumb_size()
         self.assertIsNone(preview._thumb_size)
 
+    def test_preview_pane_background_matches_table_surface(self):
+        """照片预览栏的画布 / 说明文字与表格同用 surface，不留灰色块。"""
+        from tkinter import ttk
+        from zlib_dl.gui.theme import PALETTE as P
+        app = self.app
+        app.show_page("vision")
+        self._pump(0.1)
+        style = ttk.Style(app.root)
+        self.assertEqual(str(app.vision_preview_canvas.cget("background")), P["surface"])
+        self.assertEqual(str(style.lookup("VisionNote.TLabel", "background")),
+                         P["surface"])
+        self.assertEqual(str(style.lookup("VisionPane.TLabelframe", "background")),
+                         P["surface"])
+        self.assertTrue(all(str(label.cget("style")) == "VisionNote.TLabel"
+                            for label in app._vision_wrap_labels))
+        # 主题切换后经典 Canvas 仍保持 surface，不被 refresh_widgets 改成窗口底色。
+        from zlib_dl.gui.theme import refresh_widgets
+        refresh_widgets(app.root)
+        self.assertEqual(str(app.vision_preview_canvas.cget("background")), P["surface"])
+
     def test_wrap_labels_follow_preview_width(self):
         """说明文字的折行宽度随预览栏宽度变化，不再固定 240。"""
         app = self.app
@@ -1300,8 +1320,11 @@ class VisionGuiTest(unittest.TestCase):
         self.assertIn("新书名", app._vision_book_text())
 
     def test_two_tables_have_distinct_selection_styles(self):
-        """书名清单与匹配结果表的选中行使用不同颜色 / 不同样式。"""
+        """两张表选中色不同；未交互的普通行回到表格自身的白色底。"""
         from tkinter import ttk
+        from zlib_dl.gui.theme import PALETTE as P
+        from zlib_dl.gui.vision_view import _vision_row_iid
+        from zlib_dl.title_match import normalize
         app = self.app
         app.show_page("vision")
         self._pump(0.1)
@@ -1313,11 +1336,49 @@ class VisionGuiTest(unittest.TestCase):
         result_map = style.map(str(results.cget("style")))
         self.assertNotEqual(book_map.get("background"), result_map.get("background"))
         self.assertNotEqual(book_map.get("foreground"), result_map.get("foreground"))
-        # 两张表的组底色也用不同色系
-        self._pump(0.1)
         self.assertNotEqual(style.lookup(str(books.cget("style")), "background"),
                             "")
+        # 真实数据：分组标签不再给未选中行铺彩色底，首行是 surface 白色。
+        path = os.path.join(self._tmp.name, "row-color.jpg")
+        sample_image(path, size=(700, 450))
+        app._vision_add_paths([path])
+        app._vision_state["results"] = {path: [vision.DetectedBook(title="甲书")]}
+        app._vision_state["detected"] = list(app._vision_state["results"][path])
+        app._vision_state["recognized_paths"] = [path]
+        app._vision_state["book_sources"] = {normalize("甲书"): path}
+        app._vision_rebuild_text(keep_manual=False)
+        iid = _vision_row_iid(normalize("甲书"))
+        app.vision_table.add(("甲书", "未找到", "", "", "", "", "", "没有书名相近的结果"),
+                             iid=iid)
+        app._vision_state["row_sources"][iid] = path
+        app.vision_table.tree.selection_remove(*app.vision_table.tree.selection())
+        app._vision_apply_focus()
+        self._pump(0.1)
         app._vision_configure_table_tags()
+        first_book = books.get_children()[0]
+        group_tag = app._vision_tag(path)
+        self.assertIn(group_tag, books.item(first_book, "tags"))
+        self.assertEqual(str(books.tag_configure(group_tag, "background")), "")
+        self.assertEqual(str(results.tag_configure(group_tag, "background")), "")
+        self.assertNotIn("hover", books.item(first_book, "tags"))
+        self.assertEqual(str(books.tag_configure("hover", "background")),
+                         P["subtle_hover"])
+        self.assertEqual(str(results.tag_configure("hover", "background")),
+                         P["subtle_hover"])
+        # 鼠标进入 / 离开：仅在悬停行临时加 hover 标签，离开后恢复白色。
+        bbox = books.bbox(first_book)
+        if bbox:
+            app.vision_book_table._on_motion(mock.Mock(y=bbox[1] + bbox[3] // 2))
+            self.assertIn("hover", books.item(first_book, "tags"))
+            app.vision_book_table._on_leave()
+            self.assertNotIn("hover", books.item(first_book, "tags"))
+        app._vision_result_hover = ""
+        result_bbox = results.bbox(iid)
+        if result_bbox:
+            app._vision_result_motion(mock.Mock(y=result_bbox[1] + result_bbox[3] // 2))
+            self.assertIn("hover", results.item(iid, "tags"))
+            app._vision_result_leave()
+            self.assertNotIn("hover", results.item(iid, "tags"))
 
     def test_page_builds_and_preview_copy_and_enqueue_are_wired(self):
         from zlib_dl.models import Book
