@@ -57,7 +57,11 @@ from .models import DomainCheck, DomainStatus
 PROBE_TIMEOUT = 10.0
 MAX_PROBE_REDIRECTS = 3
 MAX_PROBE_BODY = 64 * 1024
-SEARCH_PROBE_QUERY = "the"          # 匿名搜索探测词：思路与参考项目 doctor 一致
+# 匿名搜索探测词。2026-11-09 实测：新后端（z-lib.by 等）把 the/a/of/and 等停用词当作
+# “Search query is incorrect!”（HTTP 400）拒绝，用 the 会让所有候选域名都验证失败、无法切换。
+SEARCH_PROBE_QUERY = "history"
+# 服务端对探测词本身的拒绝：接口是活的，只是不接受这个词，不能据此判定域名不可用。
+_QUERY_REJECTED_MARKERS = ("search query is incorrect", "query is too short", "query is incorrect")
 SEARCH_PROBE_LIMIT = 1              # 只取 1 条，尽量少占用服务器带宽
 DEFAULT_PROBE_JITTER = 0.25         # 批量探测前的随机抖动，避免同时打满所有域名
 
@@ -407,6 +411,14 @@ def validate_search_payload(payload: Any) -> Tuple[bool, str, str, int]:
     return True, "ok", "", len(books)
 
 
+def _query_rejected(text: str) -> bool:
+    """响应是否为“搜索词不被接受”的 JSON 错误（接口本身正常）。"""
+    lowered = (text or "").lower()
+    if not lowered.lstrip().startswith("{"):
+        return False
+    return any(marker in lowered for marker in _QUERY_REJECTED_MARKERS)
+
+
 def probe_search_api(domain: str, *, proxy: str = "", timeout: float = PROBE_TIMEOUT,
                      session=None, query: str = SEARCH_PROBE_QUERY,
                      cancel_event: Optional[threading.Event] = None) -> SearchProbe:
@@ -463,6 +475,10 @@ def probe_search_api(domain: str, *, proxy: str = "", timeout: float = PROBE_TIM
         if is_login_page(text):
             probe.kind, probe.detail = "login_page", "HTTP %d 返回登录页，不能判定搜索接口可用" % probe.status
             return probe
+        if probe.status == 400 and _query_rejected(text):
+            probe.ok, probe.kind = True, "ok"
+            probe.detail = "搜索接口可用（服务端不接受探测词 %r）" % query
+            return probe
         if not 200 <= probe.status < 300:
             probe.kind = "http_error"
             probe.detail = "HTTP %d（%s）" % (probe.status, response.headers.get("Reason", "") or "无原因短语")
@@ -477,6 +493,10 @@ def probe_search_api(domain: str, *, proxy: str = "", timeout: float = PROBE_TIM
                             else "HTTP 200 不是合法 JSON（接口可能已变化）")
             return probe
 
+        if isinstance(payload, dict) and _query_rejected(text):
+            probe.ok, probe.kind = True, "ok"
+            probe.detail = "搜索接口可用（服务端不接受探测词 %r）" % query
+            return probe
         ok, kind, detail, count = validate_search_payload(payload)
         probe.ok, probe.kind, probe.detail, probe.book_count = ok, kind, detail, count
         return probe

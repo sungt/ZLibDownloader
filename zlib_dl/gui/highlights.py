@@ -13,6 +13,9 @@ from .. import config
 from .widgets import action_button
 
 RELEASE_HIGHLIGHTS = {
+    "1.34.2": [
+        "修复 Z-Library 服务器宕机后仍无法切换到可用域名：验证域名用的搜索词被新服务器拒绝，现已更换并加了保险。",
+    ],
     "1.34.1": [
         "修复 Z-Library 部分服务器宕机时无法自动换用可用域名：新增官方新域名 z-lib.by；镜像整站跳转时搜索不再报“Requested book not found”。",
     ],

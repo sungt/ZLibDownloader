@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 APP_NAME = "ZLibraryDownloader"
-APP_VERSION = "1.34.1"
+APP_VERSION = "1.34.2"
 BUILD_DATE = "2026-11-09"
 
 # 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。

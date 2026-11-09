@@ -1,4 +1,4 @@
-﻿ZLibraryDownloader v1.34.1 分享版使用说明
+﻿ZLibraryDownloader v1.34.2 分享版使用说明
 构建日期：2026-11-09
 
 一、解压后启动
