@@ -89,6 +89,7 @@ class VisionMixin:
             "excluded": set(),        # 用户取消勾选、不参与识别的照片
             "focus_path": "",         # 当前聚焦的照片（高亮它的识别结果）
             "recognized_paths": [], "matched_keys": set(), "row_iids": {},
+            "clear_snapshot": None,     # 「清空」前的完整状态，供「撤销」恢复
         }
         self._vision_state = state
 
@@ -110,6 +111,8 @@ class VisionMixin:
         toolbar.add(action_button(toolbar, text="删除选中结果", icon="trash",
                                   command=self._vision_delete_selected_results))
         toolbar.add(action_button(toolbar, text="清空", icon="close", command=self.vision_clear))
+        toolbar.add(action_button(toolbar, text="恢复清空", icon="refresh",
+                                  command=self.vision_restore))
         self.vision_recognize_button = toolbar.add(action_button(
             toolbar, text="AI 识别书名", icon="sparkle", role="primary",
             command=self.vision_recognize))
@@ -154,13 +157,19 @@ class VisionMixin:
         self.vision_preview_canvas.pack(side="left", fill="both", expand=True)
         preview_scroll.pack(side="right", fill="y")
         self.vision_preview_hint = tk.StringVar(master=self.root, value="支持 JPG / PNG / WebP 等；宽幅书架照会自动切分")
-        ttk.Label(left, textvariable=self.vision_preview_hint, style="Muted.TLabel",
-                  wraplength=240, justify="left").pack(fill="x", pady=(6, 0))
-        ttk.Label(left, text=(
-            "每张缩略图左上角勾选框决定「AI 识别书名」时是否识别该张（可只选一张或几张）；"
-            "右上角 × 删除该张；点图片本身放大并聚焦它对应的识别结果。"
-            "清单与结果表按照片分组、用不同颜色标出，聚焦的照片颜色更醒目。"),
-            style="Muted.TLabel", wraplength=240, justify="left").pack(fill="x", pady=(6, 0))
+        # 说明文字不能写死 wraplength：预览栏被拖宽 / 窗口放大后应按新宽度重新折行。
+        self._vision_wrap_labels = []
+        for variable in (self.vision_preview_hint, None):
+            label = ttk.Label(
+                left, textvariable=variable, style="Muted.TLabel", justify="left",
+                text=("每张缩略图左上角勾选框决定「AI 识别书名」时是否识别该张（可只选一张或几张）；"
+                      "右上角 × 删除该张；点图片本身放大并聚焦它对应的识别结果。"
+                      "清单与结果表按照片分组、用不同颜色标出，聚焦的照片颜色更醒目。")
+                if variable is None else "")
+            label.pack(fill="x", pady=(6, 0))
+            self._vision_wrap_labels.append(label)
+            label.bind("<Configure>", self._vision_fit_wraplabels, add="+")
+        left.bind("<Configure>", self._vision_fit_wraplabels, add="+")
 
         # 右侧上下分栏：书名清单（含补充说明） / Z-Library 匹配结果，可拖动高度。
         right = self.vision_right_panes = ttk.PanedWindow(body, orient="vertical")
@@ -179,13 +188,17 @@ class VisionMixin:
         text_frame.grid(row=1, column=0, sticky="nsew")
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
+        # 隐藏的 tk.Text 仍是纯书名清单的数据模型（复制 / 匹配 / 手工编辑 / 旧调用共用），
+        # 可见控件换成带序号、书名、作者、匹配结果、来源照片的表格。
         self.vision_text = tk.Text(text_frame, height=7, wrap="none", undo=False)
-        self.vision_text.grid(row=0, column=0, sticky="nsew")
-        text_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.vision_text.yview)
-        text_scroll.grid(row=0, column=1, sticky="ns")
-        self.vision_text.configure(yscrollcommand=text_scroll.set)
+        from .vision_book_table import VisionBookTable
+        self.vision_book_table = VisionBookTable(
+            text_frame, self, on_edit=self._vision_edit_book_row,
+            on_delete=self._vision_delete_book_rows, on_add=self._vision_add_book_row)
+        self.vision_book_table.grid(row=0, column=0, sticky="nsew")
         self._vision_configure_text_tags()
         on_theme_change(self._vision_configure_text_tags)
+        on_theme_change(self._vision_configure_table_tags)
         self.vision_hint_var = tk.StringVar(master=self.root, value="补充说明（可选，例如：只识别中间一排 / 这是牛津通识读本系列）")
         self.vision_hint_entry = ttk.Entry(top, textvariable=self.vision_hint_var)
         self.vision_hint_entry.grid(row=2, column=0, sticky="ew", pady=5)
@@ -203,12 +216,20 @@ class VisionMixin:
                               action_text="选择图片", command=self.vision_choose_images, icon="folder")
         state["checks"] = CheckSelection(table, mode=lambda: self.ctx.settings.selection_click_mode)
         self.bind_book_table_actions(table, lambda: state["mapping"], source="manual")
-        ttk.Label(parent, textvariable=self.vision_status_var, style="Muted.TLabel",
-                  wraplength=920, justify="left").pack(anchor="w", fill="x", pady=(8, 0))
+        # 没有匹配结果的书名不在 mapping 里，通用书目菜单会直接返回；补一个专用右键菜单，
+        # 让「未找到 / 等待 / 出错」的行也能复制书名、打开豆瓣、按书名搜索。
+        table.tree.bind("<Button-3>", self._vision_result_context, add="+")
+        table.tree.bind("<Shift-F10>", self._vision_result_context, add="+")
+        status_label = ttk.Label(parent, textvariable=self.vision_status_var,
+                                 style="Muted.TLabel", justify="left")
+        status_label.pack(anchor="w", fill="x", pady=(8, 0))
+        self._vision_status_label = status_label
+        status_label.bind("<Configure>", self._vision_status_fit, add="+")
         state["_panes_restore"] = self.root.after(80, self._vision_restore_panes)
         body.bind("<ButtonRelease-1>", self._vision_save_panes, add="+")
         right.bind("<ButtonRelease-1>", self._vision_save_panes, add="+")
         parent.bind("<Configure>", self._vision_fit_panes, add="+")
+        parent.bind("<Configure>", self._vision_status_fit, add="+")
         from .vision_photo_preview import VisionPhotoPreview
         state["preview"] = VisionPhotoPreview(
             self, self.vision_preview_canvas, self._vision_paths)
@@ -257,18 +278,60 @@ class VisionMixin:
             return 9
 
     def _vision_configure_table_tags(self) -> None:
-        """结果表：同一张照片的书目行用同一种浅色底 + 彩色左边框感，聚焦行更亮。"""
-        tree = getattr(getattr(self, "vision_table", None), "tree", None)
-        if tree is None or not tree.winfo_exists():
-            return
+        """两张表各自的行底色 + 各自不同的「选中行」颜色。
+
+        - 书名清单（VisionBooks.Treeview）：赭石暖色选中 + 组色浅暖底；
+        - 匹配结果（VisionResults.Treeview）：黛青冷色选中 + 组色浅青底。
+        这样同时看两个窗口时，哪几行被选中、属于哪个窗口一眼可分。
+        """
         dark = sum(int(P["bg"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)) < 360
-        for path in self._vision_paths():
-            color, tint = self._vision_image_palette(path)
-            tree.tag_configure(self._vision_tag(path), foreground=color,
-                               background=tint if not dark else P["accent_soft"])
-            tree.tag_configure(self._vision_tag(path, focus=True), foreground=color,
-                               background=P["accent_soft_hover"] if not dark else P["accent_border"],
-                               font=(FONT, self._vision_font_size, "bold"))
+        books = getattr(self, "vision_book_table", None)
+        results = getattr(self, "vision_table", None)
+        if books is not None and books.winfo_exists():
+            books._configure_selection_style()
+        if results is not None and results.tree.winfo_exists():
+            self._vision_configure_result_style(results.tree, dark)
+        for name, warm in (("vision_book_table", True), ("vision_table", False)):
+            tree = getattr(getattr(self, name, None), "tree", None)
+            if tree is None or not tree.winfo_exists():
+                continue
+            for path in self._vision_paths():
+                color, tint = self._vision_image_palette(path)
+                # 两个窗口的组底色用不同色系：书名清单偏赭石、匹配表偏黛青。
+                if warm:
+                    group_bg = P["ochre_soft"] if not dark else P["accent_soft"]
+                    focus_bg = P["subtle_hover"] if not dark else P["accent_border"]
+                else:
+                    group_bg = tint if not dark else P["accent_soft"]
+                    focus_bg = P["accent_soft_hover"] if not dark else P["accent_border"]
+                tree.tag_configure(self._vision_tag(path), foreground=color,
+                                   background=group_bg)
+                focus_name = self._vision_tag(path) + "_focus"
+                tree.tag_configure(focus_name, foreground=color, background=focus_bg,
+                                   font=(FONT, self._vision_font_size, "bold"))
+                tree.tag_configure(self._vision_tag(path, focus=True), foreground=color,
+                                   background=focus_bg,
+                                   font=(FONT, self._vision_font_size, "bold"))
+            tree.tag_configure("odd", background=P["surface_alt"])
+
+    @staticmethod
+    def _vision_configure_result_style(tree, dark: bool) -> None:
+        """匹配结果表：独立的冷色选中样式（书名清单用暖色）。"""
+        try:
+            style = ttk.Style(tree)
+            style.configure("VisionResults.Treeview",
+                            font=style.lookup("Treeview", "font"))
+            style.map("VisionResults.Treeview",
+                      background=[("selected", P["selection"])],
+                      foreground=[("selected", P["selection_fg"])])
+            style.configure("VisionResults.Treeview.Heading",
+                            background=style.lookup("Treeview.Heading", "background"),
+                            foreground=style.lookup("Treeview.Heading", "foreground"),
+                            font=style.lookup("Treeview.Heading", "font"),
+                            padding=(10, 7), relief="flat")
+            tree.configure(style="VisionResults.Treeview")
+        except (tk.TclError, ValueError):
+            pass
 
     def _vision_preview_info(self, path: str) -> Dict[str, Any]:
         """预览组件查询单张图片的显示状态（不持有业务数据）。"""
@@ -290,12 +353,61 @@ class VisionMixin:
         def apply():
             try:
                 total = max(1, self.vision_body_panes.winfo_width())
-                self.vision_body_panes.sashpos(0, max(180, min(width, total - 360)))
-                height = max(1, self.vision_right_panes.winfo_height())
+                # 窗口还没真正映射时 winfo_width() 可能是 1，此时别把分隔条压到最右
+                # （否则右侧两个窗格宽度变 0，整个页面看起来「消失」）。
+                if total <= 1:
+                    self.root.after(80, apply)
+                    return
+                target = max(180, min(width, total - 360))
+                self.vision_body_panes.sashpos(0, target)
+                height = self.vision_right_panes.winfo_height()
+                # 上下分栏同样要等右侧窗格真正有高度再设 sash，否则会被压成 0，
+                # 导致上方书名表格 / 下方匹配表其中一个完全不显示。
+                if height <= 1:
+                    self.root.after(80, apply)
+                    return
                 self.vision_right_panes.sashpos(0, max(90, int(height * ratio)))
             except (tk.TclError, ValueError):
                 pass
         self.root.after_idle(apply)
+
+    def _vision_status_fit(self, event=None) -> None:
+        """页脚状态文字按整个页面宽度折行，不写死 920。"""
+        label = getattr(self, "_vision_status_label", None)
+        if label is None or not label.winfo_exists():
+            return
+        try:
+            page = label.master
+            # 页脚是 pack(fill='x')，控件自身 winfo_width 可能为 1（还没拿到几何）；
+            # 用父容器宽度兜底，避免一直退回写死的最小 240。
+            container = max(label.winfo_width(), page.winfo_width())
+            width = max(240, container - 4)
+            if label.cget("wraplength") != width:
+                label.configure(wraplength=width)
+        except (tk.TclError, ValueError):
+            pass
+
+    def _vision_fit_wraplabels(self, event=None) -> None:
+        """按预览栏当前宽度给说明文字设置折行宽度（随窗口 / 分隔条自适应）。"""
+        labels = getattr(self, "_vision_wrap_labels", ())
+        if not labels:
+            return
+        owner = labels[0].master if labels else None
+        width = None
+        if owner is not None:
+            try:
+                width = max(120, owner.winfo_width() - 20)
+            except (tk.TclError, AttributeError):
+                width = None
+        for label in labels:
+            try:
+                if not label.winfo_exists():
+                    continue
+                target = width or max(120, label.winfo_width() - 4)
+                if label.cget("wraplength") != target:
+                    label.configure(wraplength=target)
+            except (tk.TclError, ValueError):
+                continue
 
     def _vision_fit_panes(self, event=None) -> None:
         """主窗口缩小时保证左右两块都还看得见。"""
@@ -440,7 +552,8 @@ class VisionMixin:
             return
         had_results = self._vision_has_results()
         if mode == "clear":
-            self.vision_clear(message="已清空旧结果；新图片已加入。")
+            # 用户已在「保留 / 清空」对话框里确认过，这里不再二次询问。
+            self.vision_clear(confirmed=True, message="已清空旧结果；新图片已加入。")
         added = []
         for path in selected:
             if path in state["paths"]:
@@ -546,6 +659,7 @@ class VisionMixin:
                 tags.append(self._vision_tag(path, focus=bool(
                     self._vision_state["focus_path"] and path == self._vision_state["focus_path"])))
                 tree.item(iid, tags=tuple(tags))
+        self._vision_sync_book_table()
 
     def _vision_delete_image(self, path: str) -> None:
         """删除单张图片（一张或多张时都可用），只移除属于它的识别结果与匹配结果。"""
@@ -630,8 +744,56 @@ class VisionMixin:
         self._vision_refresh_preview()
         self.toast("已删除勾选的 %d 条识别结果" % len(rows), "success")
 
-    def vision_clear(self, *, message: str = "已清空；可以重新选择图片") -> None:
+    # —— 清空 / 恢复 ——
+
+    _VISION_CLEAR_FIELDS = (
+        "paths", "detected", "results", "book_sources", "row_sources",
+        "row_iids", "recognized_paths", "matched_keys", "mapping",
+    )
+
+    def _vision_snapshot(self):
+        """把清空前的所有状态（含清单文字、匹配表行、勾选状态）完整复制一份。"""
+        import copy
         state = self._vision_state
+        snap = {key: copy.deepcopy(state[key]) for key in self._VISION_CLEAR_FIELDS}
+        snap.update({
+            "excluded": set(state["excluded"]),
+            "focus_path": state["focus_path"],
+            "rotate": state["rotate"],
+            "text": self.vision_text.get("1.0", "end-1c"),
+            "hint": self.vision_hint_var.get(),
+            "result_rows": [],
+            "result_checked": [iid for iid in self.vision_table.tree.get_children()
+                               if iid in self.vision_table.tree.selection()],
+        })
+        for iid in self.vision_table.tree.get_children():
+            snap["result_rows"].append({
+                "iid": iid,
+                "values": self.vision_table.tree.item(iid, "values"),
+                "tags": self.vision_table.tree.item(iid, "tags"),
+            })
+        return snap
+
+    def vision_clear(self, *, message: str = "已清空；可以重新选择图片",
+                     confirmed: bool = False) -> None:
+        """清空图片与识别结果；先确认，清空后提供「撤销」恢复。
+
+        confirmed=True 供「继续添加 → 清空已识别」内部调用（用户已经在对话框里确认过，
+        不重复弹窗、也不做撤销快照，因为紧接着就会加入新图片）。
+        """
+        state = self._vision_state
+        if self._vision_busy():
+            self.toast("正在处理当前任务，请先停止", "warning")
+            return
+        if not self._vision_has_results() and not state["paths"]:
+            self.toast("当前没有需要清空的内容", "info")
+            return
+        from tkinter import messagebox
+        if not confirmed and not messagebox.askyesno(
+                "清空图片找书", "确定清空所有照片、识别出的书名清单和 Z-Library 匹配结果吗？\n"
+                "清空后仍可通过提示条上的「撤销」恢复。", parent=self.root):
+            return
+        snapshot = None if confirmed else self._vision_snapshot()
         state["cancel"].set()
         state["paths"] = []
         state["detected"] = []
@@ -649,7 +811,10 @@ class VisionMixin:
         self.vision_text.delete("1.0", "end")
         for tag in [t for t in self.vision_text.tag_names() if t.startswith("vision_")]:
             self.vision_text.tag_delete(tag)
+        self.vision_hint_var.set("")
         self.vision_count_var.set("0 本")
+        if hasattr(self, "vision_book_table"):
+            self.vision_book_table.set_rows([])
         self.vision_table.clear()
         state["mapping"].clear()
         state["checks"].sync()
@@ -661,6 +826,54 @@ class VisionMixin:
         self._vision_sync_add_buttons()
         self.vision_status_var.set(message)
         self._vision_set_busy(False)
+        if snapshot is not None:
+            state["clear_snapshot"] = snapshot
+            self.toast("已清空；点这里可恢复", "success",
+                       action=("撤销", self.vision_restore))
+
+    def vision_restore(self) -> None:
+        """「撤销」：恢复清空前的图片、清单、匹配表与勾选状态。"""
+        state = self._vision_state
+        snap = state.get("clear_snapshot")
+        if not snap:
+            self.toast("没有可恢复的内容", "info")
+            return
+        if self._vision_busy():
+            self.toast("正在处理当前任务，请先停止", "warning")
+            return
+        import copy
+        for key in self._VISION_CLEAR_FIELDS:
+            state[key] = copy.deepcopy(snap[key])
+        state["excluded"] = set(snap["excluded"])
+        state["focus_path"] = snap["focus_path"]
+        state["rotate"] = snap["rotate"]
+        state["clear_snapshot"] = None
+        state["recognize_id"] += 1
+        state["match_id"] += 1
+        self.vision_text.delete("1.0", "end")
+        self.vision_text.insert("1.0", snap["text"])
+        self.vision_hint_var.set(snap["hint"])
+        self._vision_configure_text_tags()
+        self._vision_configure_table_tags()
+        table = self.vision_table
+        table.clear()
+        for row in snap["result_rows"]:
+            values = row["values"]
+            # 表格第一列是勾选标记，add() 会自己补上，这里去掉。
+            if values and str(values[0]) in ("☑", "☐"):
+                values = values[1:]
+            table.add(values, iid=row["iid"], tags=tuple(row["tags"] or ()))
+        checked = [iid for iid in snap["result_checked"] if table.exists(iid)]
+        if checked:
+            table.tree.selection_set(*checked)
+        state["checks"].sync()
+        self._vision_sync_book_table()
+        self._vision_apply_focus()
+        self._vision_refresh_preview()
+        self._vision_sync_add_buttons()
+        self.vision_status_var.set("已恢复清空前的 %d 张图片与 %d 条结果。" % (
+            len(state["paths"]), len(state["detected"])))
+        self.toast("已恢复清空前的内容", "success")
 
     def _vision_sync_add_buttons(self) -> None:
         """已有识别结果时，两个添加入口变成明确的「继续添加」。"""
@@ -872,11 +1085,197 @@ class VisionMixin:
                 if path:
                     text.tag_add(self._vision_tag(path), "%d.0" % line_no, "%d.end" % line_no)
                 line_no += 1
+        self._vision_sync_book_table()
         low = sum(1 for book in state["detected"] if book.confidence == "low")
         self.vision_count_var.set("%d 本%s" % (len(state["detected"]),
                                                "（其中 %d 本置信度低）" % low if low else ""))
         self._vision_sync_add_buttons()
         self._vision_apply_focus()
+
+    # —— 书名清单表格（序号 / 书名 / 作者 / 匹配结果 / 来源照片）——
+
+    def _vision_book_list_rows(self):
+        """把隐藏清单的每一行映射成表格行，附来源照片与匹配状态。
+
+        分组标题「── 图片 N ──」显示成分隔行；普通行拆出「书名 / 作者」，
+        「匹配结果」取下方 Z-Library 结果表的同名行结果。
+        """
+        from ..title_match import normalize, parse_title_list
+        state = self._vision_state
+        paths = self._vision_paths()
+        multi = len(paths) > 1
+        focus = state.get("focus_path", "")
+        status_by_key = {}
+        for iid in self.vision_table.tree.get_children():
+            wanted = self.vision_table.tree.set(iid, "wanted")
+            parsed = parse_title_list(wanted)
+            if parsed:
+                status_by_key[normalize(parsed[0]["title"])] = (
+                    self.vision_table.tree.set(iid, "result"))
+        rows = []
+        current_path = ""
+        number = 0
+        for raw in self.vision_text.get("1.0", "end-1c").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("──"):
+                # 分组标题：作为一条不可编辑的分隔行，仍显示来源照片的区隔。
+                import re as _re
+                found = _re.search(r"图片\s*(\d+)", line)
+                group_path = ""
+                if found and paths:
+                    group_index = int(found.group(1)) - 1
+                    if 0 <= group_index < len(paths):
+                        group_path = paths[group_index]
+                rows.append({"no": "", "title": line, "author": "",
+                             "status": "", "photo": "", "path": group_path,
+                             "header": True})
+                current_path = group_path
+                continue
+            match = parse_title_list(line)
+            item = match[0] if match else {"title": line, "author": ""}
+            key = normalize(item["title"])
+            path = state["book_sources"].get(key, "") or (current_path if multi else "")
+            label = ("图片 %d" % (self._vision_image_index(path) + 1)) if path else "手动补充"
+            number += 1
+            rows.append({"no": number, "title": item["title"], "author": item["author"],
+                         "status": status_by_key.get(key, "待匹配"),
+                         "photo": label, "path": path,
+                         "tag": self._vision_tag(path) if path else "",
+                         "focus": bool(focus and path == focus), "header": False})
+        return rows
+
+    def _vision_sync_book_table(self):
+        table = getattr(self, "vision_book_table", None)
+        if table is None or not table.winfo_exists():
+            return
+        self._vision_configure_table_tags()
+        rows = self._vision_book_list_rows()
+        display = []
+        for row in rows:
+            if row.get("header"):
+                display.append({"no": "", "title": row["title"], "author": "",
+                                "status": "", "photo": "", "path": row.get("path", ""),
+                                "tag": "vision_header", "focus": False})
+            else:
+                display.append(row)
+        table.set_rows(display)
+
+    def _vision_edit_book_row(self, iid, info):
+        """双击 / 右键「编辑此行」：改书名与作者，写回隐藏清单后重画表格。"""
+        from .widgets import ask_string
+        value = info.get("title", "")
+        if info.get("author"):
+            value += " / " + info["author"]
+        updated = ask_string(self.root, "编辑书名", "书名 / 作者（用 / 分隔）：", initial=value)
+        if updated is None:
+            return
+        self._vision_replace_line(info.get("title", ""), info.get("author", ""), updated)
+
+    def _vision_replace_line(self, old_title, old_author, new_line):
+        from ..title_match import normalize, parse_title_list
+        state = self._vision_state
+        old = (old_title + (" / " + old_author if old_author else "")).strip()
+        lines = self.vision_text.get("1.0", "end-1c").splitlines()
+        replaced = False
+        for index, line in enumerate(lines):
+            if line.strip() == old:
+                lines[index] = new_line.strip()
+                replaced = True
+                break
+        if replaced:
+            self.vision_text.delete("1.0", "end")
+            self.vision_text.insert("1.0", "\n".join(lines))
+            old_key = normalize(old_title)
+            source = state["book_sources"].pop(old_key, "")
+            parsed = parse_title_list(new_line)
+            if parsed:
+                state["book_sources"].setdefault(normalize(parsed[0]["title"]), source)
+            # 旧书名的匹配结果作废，新书名下次匹配时会重新查。
+            old_iid = _vision_row_iid(old_key)
+            if self.vision_table.exists(old_iid):
+                self.vision_table.delete(old_iid)
+            state["matched_keys"].discard(old_key)
+            state["row_sources"].pop(old_iid, None)
+            state["mapping"].pop(old_iid, None)
+        self._vision_configure_text_tags()
+        self._vision_sync_book_table()
+        self._vision_apply_focus()
+        state["checks"].sync()
+
+    def _vision_add_book_row(self):
+        from .widgets import ask_string
+        value = ask_string(self.root, "添加书名", "书名 / 作者（用 / 分隔）：")
+        if value is None or not value.strip():
+            return
+        lines = [line for line in self.vision_text.get("1.0", "end-1c").splitlines() if line.strip()]
+        lines.append(value.strip())
+        self.vision_text.delete("1.0", "end")
+        self.vision_text.insert("1.0", "\n".join(lines))
+        self._vision_configure_text_tags()
+        self._vision_sync_book_table()
+        self._vision_apply_focus()
+        self._vision_sync_add_buttons()
+
+    def _vision_delete_book_rows(self, iids):
+        """右键删除表格行：隐藏清单、results、detected、匹配表一起同步移除。"""
+        from ..title_match import normalize, parse_title_list
+        if self._vision_busy():
+            return
+        table = self.vision_book_table
+        wanted = []
+        for iid in iids:
+            info = table.row_info(iid)
+            if info.get("title"):
+                wanted.append(info["title"] + (" / " + info["author"] if info["author"] else ""))
+        if not wanted:
+            return
+        keys = {_vision_text_key(line) for line in wanted}
+        state = self._vision_state
+        # 分组标题只在对应组还有书时保留。
+        kept = []
+        pending_header = ""
+        for line in self.vision_text.get("1.0", "end-1c").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("──"):
+                pending_header = stripped
+                continue
+            if _vision_text_key(stripped) in keys or not stripped:
+                continue
+            if pending_header:
+                kept.append(pending_header)
+                pending_header = ""
+            kept.append(stripped)
+        self.vision_text.delete("1.0", "end")
+        self.vision_text.insert("1.0", "\n".join(kept))
+        state["detected"] = [b for b in state["detected"]
+                             if _vision_text_key(vision_core.books_as_text([b])) not in keys]
+        for path, books in list(state["results"].items()):
+            left = [b for b in books
+                    if _vision_text_key(vision_core.books_as_text([b])) not in keys]
+            if left:
+                state["results"][path] = left
+            else:
+                state["results"].pop(path, None)
+                state["recognized_paths"] = [p for p in state["recognized_paths"] if p != path]
+        for wanted_text in wanted:
+            parsed = parse_title_list(wanted_text)
+            if parsed:
+                key = normalize(parsed[0]["title"])
+                state["book_sources"].pop(key, None)
+                state["matched_keys"].discard(key)
+                iid = _vision_row_iid(key)
+                if self.vision_table.exists(iid):
+                    self.vision_table.delete(iid)
+                state["row_sources"].pop(iid, None)
+                state["mapping"].pop(iid, None)
+        self._vision_configure_text_tags()
+        self._vision_sync_book_table()
+        self._vision_apply_focus()
+        state["checks"].sync()
+        self._vision_sync_add_buttons()
+        self.toast("已删除 %d 条书名" % len(wanted), "success")
 
     def _vision_manual_text(self) -> List[str]:
         """当前清单里不由任何图片 results 提供的行（用户手工补充）。"""
@@ -915,21 +1314,40 @@ class VisionMixin:
             item["path"] = state["book_sources"].get(key, "")
         return items
 
-    def vision_start_match(self, *, incremental: bool = False) -> None:
-        """按清单匹配；incremental=True 时保留已有结果，只查新增书名。"""
+    def vision_start_match(self, *, incremental: bool = False,
+                           items: Optional[List[Dict[str, Any]]] = None,
+                           force: bool = False) -> None:
+        """按清单匹配；incremental=True 时保留已有结果，只查新增书名。
+
+        items/force 供「右键重新匹配」使用：只重查指定的书名（可含已匹配、
+        用户改正过的），每条先删掉旧结果行，不重跑整张清单。
+        """
         from ..title_match import normalize
 
         state = self._vision_state
         if self._vision_busy():
             self.toast("正在处理当前任务，请先停止", "warning")
             return
-        items = self._vision_items()
+        selected = items is not None
+        items = list(items) if items is not None else self._vision_items()
         if not items:
             self.toast("书名清单为空；请先 AI 识别或手动输入书名", "warning")
             return
         table = self.vision_table
         row_iids = state["row_iids"]
-        if incremental:
+        if selected or force:
+            # 只清理被重新匹配的这些行，其它结果原样保留。
+            for item in items:
+                key = normalize(item["title"])
+                iid = _vision_row_iid(key)
+                if table.exists(iid):
+                    table.delete(iid)
+                state["matched_keys"].discard(key)
+                state["row_sources"].pop(iid, None)
+                state["mapping"].pop(iid, None)
+                state["row_iids"].pop(key, None)
+                row_iids.pop(key, None)
+        elif incremental:
             items = [item for item in items
                      if normalize(item["title"]) not in state["matched_keys"]]
             if not items:
@@ -967,7 +1385,7 @@ class VisionMixin:
         state.update(total=len(items), done=0, found=0)
         self._vision_set_busy(True)
         self.vision_status_var.set("%s正在逐本查找 0 / %d…（每条之间稍作间隔，避免给网站压力）" % (
-            "继续添加：" if incremental else "", len(items)))
+            "重新匹配：" if selected else "继续添加：" if incremental else "", len(items)))
         preference = ["EPUB"] + list(self.ctx.settings.format_preference or [])
 
         def work():
@@ -983,10 +1401,12 @@ class VisionMixin:
                 return
             self._vision_set_busy(False)
             count = lambda *kinds: sum(1 for result in results if result["status"] in kinds)
-            self.vision_status_var.set("%s完成 %d / %d：一致 %d 本（已勾选），请核对 %d 本，未找到或出错 %d 条。"
-                                       % ("已停止，" if cancel.is_set() else "", state["done"], state["total"],
+            self.vision_status_var.set("%s%s完成 %d / %d：一致 %d 本（已勾选），请核对 %d 本，未找到或出错 %d 条。"
+                                       % ("已停止，" if cancel.is_set() else "",
+                                          "重新匹配" if selected else "", state["done"], state["total"],
                                           count("found"), count("guess"), count("missing", "error")))
             state["checks"].sync()
+            self._vision_sync_book_table()
 
         def failed(exc):
             if match_id != self._vision_state["match_id"]:
@@ -1029,6 +1449,7 @@ class VisionMixin:
                 state["checks"].sync()
         state["done"] += 1
         self.vision_status_var.set("正在逐本查找 %d / %d…" % (state["done"], state["total"]))
+        self._vision_sync_book_table()
 
     def vision_stop(self) -> None:
         state = self._vision_state
@@ -1078,6 +1499,163 @@ class VisionMixin:
 
         self.run_async(self.ctx.vision.test_connection, on_done=done, on_error=failed,
                        name="测试 AI 连接", silent_error=True)
+
+    # —— 匹配结果表右键（含没有匹配结果的书名）——
+
+    def _vision_selected_match_items(self):
+        """从结果表勾选行（或右键行）取当前显示的书名 / 作者，供重新匹配使用。"""
+        from ..title_match import normalize, parse_title_list
+        tree = self.vision_table.tree
+        rows = [iid for iid in tree.selection() if tree.exists(iid)]
+        if not rows:
+            focus = tree.focus()
+            rows = [focus] if focus and tree.exists(focus) else []
+        items, seen = [], set()
+        for iid in rows:
+            # 按列名取，避免「等待」阶段 add() 与 set() 的列数差异导致错位。
+            wanted = tree.set(iid, "wanted")
+            parsed = parse_title_list(wanted)
+            if not parsed:
+                continue
+            title = parsed[0]["title"]
+            key = normalize(title)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            items.append({"title": title, "author": parsed[0]["author"],
+                          "text": wanted, "line": 0,
+                          "path": self._vision_state["row_sources"].get(iid, "")})
+        return items
+
+    def _vision_rematch_selected(self):
+        """「重新匹配」：只重查右键 / 勾选行当前的书名，用户改正后随时可再查。"""
+        items = self._vision_selected_match_items()
+        if not items:
+            self.toast("请先勾选或指向要重新匹配的行", "warning")
+            return
+        self.vision_start_match(items=items, force=True)
+
+    def _vision_edit_and_rematch(self):
+        """右键「编辑书名后重新匹配」：改完立即只重查这一条，并同步清单。"""
+        from .widgets import ask_string
+        items = self._vision_selected_match_items()
+        if not items:
+            self.toast("请先指向要编辑的行", "warning")
+            return
+        item = items[0]
+        initial = item["title"] + (" / " + item["author"] if item["author"] else "")
+        updated = ask_string(self.root, "编辑书名并重新匹配",
+                             "书名 / 作者（用 / 分隔）：", initial=initial)
+        if updated is None or not updated.strip():
+            return
+        from ..title_match import normalize, parse_title_list
+        parsed = parse_title_list(updated.strip())
+        if not parsed:
+            self.toast("书名不能为空", "warning")
+            return
+        new_title = parsed[0]["title"]
+        new_author = parsed[0]["author"]
+        old_key = normalize(item["title"])
+        # 同步隐藏清单里的书名（存在才改；不在则追加），保证「开始匹配」也用新书名。
+        lines = self.vision_text.get("1.0", "end-1c").splitlines()
+        found = False
+        for index, line in enumerate(lines):
+            check = parse_title_list(line)
+            if check and normalize(check[0]["title"]) == old_key:
+                lines[index] = updated.strip()
+                found = True
+                break
+        if not found:
+            lines.append(updated.strip())
+        self.vision_text.delete("1.0", "end")
+        self.vision_text.insert("1.0", "\n".join(lines))
+        state = self._vision_state
+        source = state["book_sources"].pop(old_key, "")
+        state["book_sources"].setdefault(normalize(new_title), source)
+        # 清掉旧行，再用新书名重新检索这一条。
+        old_iid = _vision_row_iid(old_key)
+        if self.vision_table.exists(old_iid):
+            self.vision_table.delete(old_iid)
+        state["matched_keys"].discard(old_key)
+        state["row_sources"].pop(old_iid, None)
+        state["mapping"].pop(old_iid, None)
+        state["row_iids"].pop(old_key, None)
+        self._vision_configure_text_tags()
+        self._vision_sync_book_table()
+        self.vision_start_match(items=[{"title": new_title, "author": new_author,
+                                        "text": updated.strip(), "line": 0,
+                                        "path": source}], force=True)
+
+    def _vision_result_context(self, event=None):
+        """结果表右键：有 Book 的行沿用通用菜单，没匹配结果的行给书名级菜单。"""
+        tree = self.vision_table.tree
+        if event is not None and getattr(event, "type", "") == "3":
+            if tree.identify_region(event.x, event.y) in ("heading", "separator"):
+                return None
+            iid = tree.identify_row(event.y)
+        else:
+            iid = tree.focus()
+        if not iid:
+            return None
+        state = self._vision_state
+        if iid in state["mapping"]:
+            return None          # 通用书目菜单已经处理（详见 _book_context_menu）
+        if iid not in tree.selection():
+            tree.selection_set(iid)
+        tree.focus(iid)
+        values = tree.item(iid, "values")
+        wanted = tree.set(iid, "wanted")
+        if not wanted and len(values) > 1:
+            wanted = values[1]
+        from ..title_match import parse_title_list
+        parsed = parse_title_list(wanted)
+        title = parsed[0]["title"] if parsed else wanted
+        author = parsed[0]["author"] if parsed else ""
+        from ..models import Book
+        book = Book(title=title, author=author)
+        menu = getattr(self.vision_table, "vision_menu", None)
+        if menu is None:
+            menu = self.vision_table.vision_menu = tk.Menu(tree, tearoff=False)
+        menu.delete(0, "end")
+
+        def copy(value, label):
+            if not value:
+                self.toast("没有可复制的内容", "warning")
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(value)
+            self.toast("已复制%s" % label, "success")
+
+        menu.add_command(label="复制书名", command=lambda: copy(title, "书名"),
+                         state="normal" if title else "disabled")
+        menu.add_command(label="复制照片书名", command=lambda: copy(wanted, "照片书名"),
+                         state="normal" if wanted else "disabled")
+        menu.add_command(label="复制作者", command=lambda: copy(author, "作者"),
+                         state="normal" if author else "disabled")
+        menu.add_command(label="复制整行", command=lambda: copy(
+            "\t".join(str(v) for v in values), "整行"))
+        menu.add_separator()
+        menu.add_command(label="打开豆瓣链接", command=lambda: self.open_douban_page(book),
+                         state="normal" if title else "disabled")
+        menu.add_command(label="按书名搜索", command=lambda: self.search_by_book_title(book),
+                         state="normal" if title else "disabled")
+        menu.add_separator()
+        menu.add_command(label="重新匹配选中书名", command=self._vision_rematch_selected,
+                         state="normal" if title and not self._vision_busy() else "disabled")
+        menu.add_command(label="编辑书名后重新匹配…",
+                         command=self._vision_edit_and_rematch,
+                         state="normal" if title and not self._vision_busy() else "disabled")
+        menu.add_separator()
+        menu.add_command(label="删除选中结果", command=self._vision_delete_selected_results)
+        menu.add_command(label="取消选择", command=lambda: tree.selection_remove(
+            *tree.selection()))
+        try:
+            x = getattr(event, "x_root", tree.winfo_rootx() + 40)
+            y = getattr(event, "y_root", tree.winfo_rooty() + 40)
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
 
     @staticmethod
     def _select_settings_tab(host, title: str) -> None:

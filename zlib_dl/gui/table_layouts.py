@@ -48,6 +48,11 @@ class TableLayoutMixin:
             table.configure_layout(columns, saved=saved,
                                    column_widths=column_widths.get(key),
                                    on_change=lambda layout, name=key: self._save_table_layout(name, layout))
+        # 「图片找书 → 识别出的书名清单」表格与下方匹配表共用同一套列宽 / 列序逻辑，
+        # 布局保存在独立的 vision_books 键里（VisionBookTable.configure_layout 自己读取）。
+        books = getattr(self, "vision_book_table", None)
+        if books is not None:
+            books.configure_layout()
 
     def table_sort_state(self, key):
         """读取某页上次保存的排序：返回 (列名, 是否降序)；没保存过或数据异常时给 ('', False)。"""

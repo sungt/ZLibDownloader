@@ -15,6 +15,7 @@ from unittest import mock
 
 from PIL import Image
 from tkinter import ttk
+import tkinter as tk
 
 from tests.zlib import test_gui_smoke as gui_fixture
 from tests.zlib.fake_http import FakeResponse, FakeSession
@@ -1007,6 +1008,316 @@ class VisionGuiTest(unittest.TestCase):
             pv.click_at(mock.Mock(x=x, y=y))
         self.assertTrue(app._vision_state["focus_path"])
         self.assertTrue(opened.called)
+
+    def test_popup_wheel_changes_rendered_image_size(self):
+        """滚轮缩放必须真正改变位图尺寸；点弹出窗口外自动关闭。"""
+        from PIL import Image
+        app = self.app
+        app.show_page("vision")
+        preview = app._vision_state["preview"]
+        preview.source = Image.new("RGB", (640, 480), (80, 120, 160))
+        preview.window = mock.Mock()
+        preview.window.winfo_exists.return_value = True
+        preview._base_scale = 1.0
+        preview.scale = 1.0
+        sizes = []
+
+        def fake_render(*args, **kwargs):
+            sizes.append(preview.scale)
+
+        with mock.patch.object(preview, "_render", side_effect=fake_render):
+            preview.zoom(direction=1)
+            preview.zoom(direction=1)
+            preview.zoom(direction=-1)
+        self.assertEqual(len(sizes), 3)
+        self.assertGreater(sizes[1], sizes[0])
+        self.assertAlmostEqual(sizes[2], sizes[0], places=5)
+        # 真正生成位图的路径：不同倍率生成不同尺寸的 PhotoImage。
+        root = app.root
+        win = tk.Toplevel(root)
+        canvas = tk.Canvas(win, width=400, height=300)
+        canvas.pack()
+        win.geometry("500x400")
+        win.update_idletasks()
+        app.root.update()
+        preview.window = win
+        preview.image_canvas = canvas
+        preview._rendered_key = None
+        preview._base_scale = 0.0
+        preview.scale = 1.0
+        preview._render(force=True)
+        first = (preview.photo.width(), preview.photo.height())
+        preview.scale = 1.5
+        preview._render()
+        second = (preview.photo.width(), preview.photo.height())
+        self.assertGreater(second[0], first[0], "滚轮放大后位图必须真的变大")
+        self.assertGreater(second[1], first[1])
+        # 模拟点击主窗口其它位置 → 弹出窗口关闭。
+        preview._install_outside_click()
+        outside = mock.Mock()
+        outside.winfo_toplevel.return_value = root
+        preview._outside_click(outside)
+        self.assertIsNone(preview.window)
+        win.destroy()
+
+    def test_book_list_is_table_with_number_title_author_status(self):
+        """红框里的清单改为表格：序号、书名、作者、匹配结果、来源照片。"""
+        app = self.app
+        app.show_page("vision")
+        table = app.vision_book_table
+        headings = [table.tree.heading(c, "text") for c in table.tree["columns"]]
+        self.assertEqual(headings, ["序号", "书名", "作者", "匹配结果", "来源照片"])
+        paths = [os.path.join(self._tmp.name, "tbl%d.jpg" % n) for n in range(2)]
+        for n, path in enumerate(paths):
+            sample_image(path, size=(700, 450), color=(20 + n * 30, 60, 90))
+        app._vision_add_paths(paths)
+        app._vision_state["results"] = {
+            paths[0]: [vision.DetectedBook(title="民主", author="张三")],
+            paths[1]: [vision.DetectedBook(title="银行学")]}
+        app._vision_state["detected"] = [vision.DetectedBook(title="民主", author="张三"),
+                                         vision.DetectedBook(title="银行学")]
+        app._vision_state["book_sources"] = {"民主": paths[0], "银行学": paths[1]}
+        app._vision_rebuild_text(keep_manual=False)
+        rows = [table.tree.item(iid, "values") for iid in table.tree.get_children()]
+        self.assertTrue(any(r[1] == "民主" and r[2] == "张三" and r[0] == "1" for r in rows))
+        self.assertTrue(any(r[1] == "银行学" and r[0] == "2" for r in rows))
+        self.assertTrue(any("图片" in r[4] for r in rows))
+        # 每行都能通过表格复制书名。
+        self.assertTrue(any(r[1] == "民主" for r in rows))
+        menu = table.menu
+        iid = next(i for i in table.tree.get_children()
+                   if table.tree.item(i, "values")[1] == "民主")
+        with mock.patch.object(menu, "tk_popup"), mock.patch.object(app.root, "clipboard_clear"):
+            table._context(mock.Mock(x=10, y=10, x_root=10, y_root=10))
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                  if menu.type(i) != "separator"]
+        self.assertIn("复制书名", labels)
+        self.assertIn("复制整行", labels)
+        self.assertIn("打开豆瓣链接", labels)
+        with mock.patch.object(app, "open_douban_page") as douban:
+            table._copy("\n".join(table._titles(iid)), "书名")
+            # 直接验证菜单命令：复制书名命令可用且写入剪贴板。
+            with mock.patch.object(app.root, "clipboard_append") as clip:
+                table._copy("民主", "书名")
+                clip.assert_called_once_with("民主")
+            douban.assert_not_called()
+
+    def test_unmatched_result_rows_have_copy_and_douban_menu(self):
+        """没有匹配结果的书名也能右键复制书名 / 打开豆瓣 / 按书名搜索。"""
+        app = self.app
+        app.show_page("vision")
+        iid = "v-missing"
+        app.vision_table.add(("照片书名 / 作者", "未找到", "", "", "", "", "", "",
+                              "没有书名相近的结果"), iid=iid)
+        menu = app.vision_table.tree
+        event = mock.Mock(x=10, y=10, x_root=30, y_root=30, type="3")
+        with mock.patch.object(menu, "identify_region", return_value="cell"), \
+                mock.patch.object(menu, "identify_row", return_value=iid), \
+                mock.patch("tkinter.Menu.tk_popup"):
+            result = app._vision_result_context(event)
+        self.assertEqual(result, "break")
+        labels = [app.vision_table.vision_menu.entrycget(i, "label")
+                  for i in range(app.vision_table.vision_menu.index("end") + 1)
+                  if app.vision_table.vision_menu.type(i) != "separator"]
+        self.assertIn("复制书名", labels)
+        self.assertIn("打开豆瓣链接", labels)
+        self.assertIn("按书名搜索", labels)
+
+    def test_clear_asks_confirmation_and_can_restore(self):
+        """点「清空」先确认；取消不清空，确认后可通过撤销 / 恢复清空按钮还原。"""
+        app = self.app
+        app.show_page("vision")
+        paths = [os.path.join(self._tmp.name, "clr%d.jpg" % n) for n in range(2)]
+        for n, path in enumerate(paths):
+            sample_image(path, size=(700, 450), color=(20 + n * 30, 60, 90))
+        app._vision_add_paths(paths)
+        app._vision_state["results"] = {paths[0]: [vision.DetectedBook(title="民主", author="张三")]}
+        app._vision_state["detected"] = [vision.DetectedBook(title="民主", author="张三")]
+        app._vision_state["book_sources"] = {"民主": paths[0]}
+        app._vision_rebuild_text(keep_manual=False)
+        app.vision_table.add(("民主 / 张三", "未找到", "", "", "", "", "", "", ""), iid="v-rest")
+        app.vision_table.tree.selection_set("v-rest")
+        with mock.patch("tkinter.messagebox.askyesno", return_value=False):
+            app.vision_clear()
+        self.assertEqual(len(app._vision_state["paths"]), 2, "取消确认不能清空")
+        with mock.patch("tkinter.messagebox.askyesno", return_value=True), \
+                mock.patch.object(app, "toast") as toast:
+            app.vision_clear()
+        self.assertEqual(app._vision_state["paths"], [])
+        self.assertEqual(app.vision_text.get("1.0", "end-1c").strip(), "")
+        self.assertEqual(app.vision_book_table.tree.get_children(), ())
+        self.assertTrue(app._vision_state["clear_snapshot"])
+        self.assertTrue(toast.called and toast.call_args.kwargs.get("action"))
+        app.vision_restore()
+        self._pump(0.1)
+        self.assertEqual(len(app._vision_state["paths"]), 2)
+        self.assertIn("民主", app.vision_text.get("1.0", "end-1c"))
+        self.assertTrue(app.vision_book_table.tree.get_children())
+        self.assertTrue(app.vision_table.exists("v-rest"))
+        self.assertIn("v-rest", app.vision_table.tree.selection())
+
+    def test_book_table_column_resize_matches_datatable(self):
+        """拖动表头分隔线改列宽、布局持久化、拖表头换列序、恢复默认。"""
+        app = self.app
+        app.root.deiconify()
+        app.show_page("vision")
+        self._pump(0.2)
+        table = app.vision_book_table
+        # PanedWindow 的 pane 在测试环境里延迟布局，先逼出一次几何更新。
+        app.root.geometry("1280x820")
+        self._pump(0.3)
+        # 找到表头分隔线的真实 x 坐标（与 DataTable._resize_begin 的判定一致）。
+        hit = None
+        for x in range(1, 600):
+            if table.tree.identify_region(x, 5) == "separator":
+                hit = (x, table.tree.column(table.tree.identify_column(x), "id"))
+                break
+        self.assertIsNotNone(hit, "表头应能识别出分隔线")
+        x, key = hit
+        before = table.tree.column(key, "width")
+        table._resize_begin(mock.Mock(x=x, y=5))
+        table._resize_move(mock.Mock(x=x + 70, y=5))
+        table._resize_end(mock.Mock(x=x + 70, y=5))
+        self.assertEqual(table.tree.column(key, "width"), before + 70)
+        saved = app.ctx.settings.table_layouts.get("vision_books")
+        self.assertTrue(saved and saved["widths"][key] == before + 70)
+        # 拖表头换列序（与下方匹配表相同的 _reorder_* 逻辑）。
+        order_before = tuple(table.tree.cget("displaycolumns"))
+        table._reorder_begin(mock.Mock(x=10, y=5))
+        table._reorder_move(mock.Mock(x=400, y=5))
+        table._reorder_end(mock.Mock(x=400, y=5))
+        self.assertNotEqual(tuple(table.tree.cget("displaycolumns")), order_before)
+        table.reset_columns()
+        self.assertEqual(tuple(table.tree.cget("displaycolumns")), order_before)
+        self.assertEqual(table.tree.column(key, "width"),
+                         dict((k, w) for k, _, w in table.COLUMNS)[key])
+
+    def test_popup_has_maximize_minimize_and_restores(self):
+        """弹出大图窗口可最大化 / 还原 / 最小化，窗口仍保留。"""
+        from PIL import Image
+        app = self.app
+        app.root.deiconify()
+        app.show_page("vision")
+        preview = app._vision_state["preview"]
+        preview.source = Image.new("RGB", (640, 480), (90, 120, 150))
+        preview._show_window()
+        self._pump(0.4)
+        win = preview.window
+        self.assertEqual(str(preview._max_button.cget("text")), "最大化")
+        preview.toggle_maximize()
+        self._pump(0.1)
+        self.assertTrue(preview._maximized)
+        self.assertEqual(str(preview._max_button.cget("text")), "还原")
+        preview.toggle_maximize()
+        self._pump(0.1)
+        self.assertFalse(preview._maximized)
+        preview.minimize_window()
+        self._pump(0.1)
+        self.assertTrue(win.winfo_exists())
+        win.deiconify()
+        preview.hide()
+
+    def test_thumbnails_resize_with_mouse_wheel(self):
+        """预览画布上滚轮改变缩略图尺寸；反向滚动可缩回。"""
+        app = self.app
+        app.show_page("vision")
+        paths = [os.path.join(self._tmp.name, "wh%d.jpg" % n) for n in range(2)]
+        for path in paths:
+            sample_image(path, size=(700, 450))
+        app._vision_add_paths(paths)
+        preview = app._vision_state["preview"]
+        self.assertTrue(self._wait_until(lambda: len(preview._sources) == 2, timeout=5))
+        before = preview._tiles[0][2][2] - preview._tiles[0][2][0]
+        preview.thumb_zoom(direction=1)
+        self._pump(0.1)
+        bigger = preview._tiles[0][2][2] - preview._tiles[0][2][0]
+        self.assertGreater(bigger, before)
+        preview.thumb_zoom(direction=-1)
+        self._pump(0.1)
+        smaller = preview._tiles[0][2][2] - preview._tiles[0][2][0]
+        self.assertLessEqual(smaller, bigger)
+        preview.reset_thumb_size()
+        self.assertIsNone(preview._thumb_size)
+
+    def test_wrap_labels_follow_preview_width(self):
+        """说明文字的折行宽度随预览栏宽度变化，不再固定 240。"""
+        app = self.app
+        app.root.deiconify()
+        app.root.geometry("1280x820")
+        app.show_page("vision")
+        self._pump(0.3)
+        labels = app._vision_wrap_labels
+        self.assertTrue(labels)
+        app.vision_body_panes.sashpos(0, 420)
+        self._pump(0.3)
+        narrow = [int(label.cget("wraplength")) for label in labels]
+        app.vision_body_panes.sashpos(0, 620)
+        self._pump(0.3)
+        wide = [int(label.cget("wraplength")) for label in labels]
+        self.assertTrue(all(w > n for n, w in zip(narrow, wide)),
+                        "预览栏变宽后说明文字应重新折行")
+        self.assertGreater(max(wide), 300, "固定 240 的写法不会随宽度增长")
+        self.assertGreater(int(app._vision_status_label.cget("wraplength") or 0), 240)
+
+    def test_edited_unmatched_book_can_be_rematched_from_context_menu(self):
+        """未匹配的书名改正后可右键重新匹配；只重查这一条并同步清单。"""
+        from zlib_dl.gui import widgets
+        from zlib_dl.gui.vision_view import _vision_row_iid
+        from zlib_dl.title_match import normalize
+        app = self.app
+        app.show_page("vision")
+        path = os.path.join(self._tmp.name, "rematch.jpg")
+        sample_image(path, size=(700, 450))
+        app._vision_add_paths([path])
+        app.vision_text.delete("1.0", "end")
+        app.vision_text.insert("1.0", "旧书名")
+        iid = _vision_row_iid(normalize("旧书名"))
+        app.vision_table.add(("旧书名", "未找到", "", "", "", "", "",
+                              "没有书名相近的结果"), iid=iid)
+        app.vision_table.tree.selection_set(iid)
+        app.vision_table.tree.focus(iid)
+        app._vision_state["row_sources"][iid] = path
+        # 无结果行右键菜单里要有「重新匹配」「编辑后重新匹配」。
+        with mock.patch("tkinter.Menu.tk_popup"):
+            app._vision_result_context(mock.Mock(x=10, y=10, x_root=30,
+                                                 y_root=30, type="3"))
+        labels = [app.vision_table.vision_menu.entrycget(i, "label")
+                  for i in range(app.vision_table.vision_menu.index("end") + 1)
+                  if app.vision_table.vision_menu.type(i) != "separator"]
+        self.assertIn("重新匹配选中书名", labels)
+        self.assertIn("编辑书名后重新匹配…", labels)
+        with mock.patch.object(widgets, "ask_string", return_value="新书名 / 作者"), \
+                mock.patch.object(app.ctx.search, "search",
+                                  side_effect=lambda title, **kw: SearchPage(books=[])) as search:
+            app._vision_edit_and_rematch()
+            self.assertTrue(self._wait_until(lambda: not app._vision_state["running"],
+                                             timeout=8))
+        self._pump(0.2)
+        self.assertEqual([c.args[0] for c in search.call_args_list], ["新书名"])
+        self.assertIn("新书名", app.vision_text.get("1.0", "end-1c"))
+        self.assertTrue(app.vision_table.exists(_vision_row_iid(normalize("新书名"))))
+        # 书名表格也能重新匹配
+        self.assertIn("新书名", app._vision_book_text())
+
+    def test_two_tables_have_distinct_selection_styles(self):
+        """书名清单与匹配结果表的选中行使用不同颜色 / 不同样式。"""
+        from tkinter import ttk
+        app = self.app
+        app.show_page("vision")
+        self._pump(0.1)
+        books = app.vision_book_table.tree
+        results = app.vision_table.tree
+        self.assertNotEqual(str(books.cget("style")), str(results.cget("style")))
+        style = ttk.Style(books)
+        book_map = style.map(str(books.cget("style")))
+        result_map = style.map(str(results.cget("style")))
+        self.assertNotEqual(book_map.get("background"), result_map.get("background"))
+        self.assertNotEqual(book_map.get("foreground"), result_map.get("foreground"))
+        # 两张表的组底色也用不同色系
+        self._pump(0.1)
+        self.assertNotEqual(style.lookup(str(books.cget("style")), "background"),
+                            "")
+        app._vision_configure_table_tags()
 
     def test_page_builds_and_preview_copy_and_enqueue_are_wired(self):
         from zlib_dl.models import Book

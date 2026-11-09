@@ -25,6 +25,9 @@ MAX_ZOOM = 8.0
 ZOOM_STEP = 1.25
 MAX_TILES = 8                 # 与 vision.MAX_IMAGES 对齐
 THUMB_SOURCE_SIDE = 480       # 缓存的缩略图边长，足够容纳预览栏最大尺寸
+MIN_THUMB = 72                # 滚轮调整缩略图大小的范围
+MAX_THUMB = 320
+THUMB_STEP = 1.15
 
 
 class VisionPhotoPreview:
@@ -40,10 +43,10 @@ class VisionPhotoPreview:
         self.decode_id = 0
         self._thumb_decode_id = 0
         self._base_scale = 1.0
-        self._applied_scale = 1.0
-        self._photo_source = None
+        self._rendered_key = None        # 已渲染的显示倍率，相同倍率不重复生成位图
         self._image_item = None
         self._pan_origin = None
+        self._outside_func_id = None     # 主窗口「点击别处关闭」绑定，关闭时解绑
         self._bound = False
         self._tiles = []            # [(index, path, bbox)]
         self._hits = []             # [(bbox, kind, path)]，kind: check / delete / body
@@ -52,6 +55,9 @@ class VisionPhotoPreview:
         self._photo_cache = {}      # (path, rotate, size) -> PhotoImage
         self._rotate = 0
         self._redraw_job = None
+        self._thumb_size = None       # None = 按预览栏宽度自动；滚轮后为用户指定像素
+        self._thumb_zoom_job = None
+        self._maximized = False
         self.bind()
         on_theme_change(self._on_theme)
 
@@ -69,6 +75,10 @@ class VisionPhotoPreview:
         self.canvas.bind("<Configure>", self._schedule_redraw, add="+")
         self.canvas.bind("<Destroy>", self.close, add="+")
         self.canvas.bind("<Unmap>", self.hide, add="+")
+        # 滚轮（含 Ctrl+滚轮）调整缩略图大小，不滚动预览画布；画布放不下时仍可拖滚动条。
+        self.canvas.bind("<MouseWheel>", self.thumb_zoom, add="+")
+        self.canvas.bind("<Button-4>", lambda event: self.thumb_zoom(event, 1), add="+")
+        self.canvas.bind("<Button-5>", lambda event: self.thumb_zoom(event, -1), add="+")
 
     # —— 缩略图解码（后台）与缓存 ——
 
@@ -162,9 +172,13 @@ class VisionPhotoPreview:
             return
         paths = self.image_paths()
         width = max(120, self.canvas.winfo_width())
-        cols = max(1, min(3, int(width // 130) or 1))
         gap = 8
-        size = max(72, min(220, int((width - gap * (cols + 1)) / cols)))
+        if self._thumb_size is None:
+            cols = max(1, min(3, int(width // 130) or 1))
+            size = max(MIN_THUMB, min(MAX_THUMB, int((width - gap * (cols + 1)) / cols)))
+        else:
+            size = max(MIN_THUMB, min(MAX_THUMB, self._thumb_size))
+            cols = max(1, int((width - gap) // (size + gap)) or 1)
         self.canvas.delete("all")
         self._tiles = []
         self._hits = []
@@ -215,8 +229,43 @@ class VisionPhotoPreview:
                                     fill=outline if focused else P["muted"], tags="thumb")
             self._tiles.append((index, path, (x, y, x2, y2 + label_h)))
         total_h = gap + math.ceil(len(paths[:MAX_TILES]) / cols) * cell
-        self.canvas.configure(scrollregion=(0, 0, width, max(60, total_h)))
+        content_w = max(width, gap + cols * (size + gap))
+        self.canvas.configure(scrollregion=(0, 0, content_w, max(60, total_h)))
         self._sync_photo_state()
+
+    def thumb_zoom(self, event=None, direction=None):
+        """鼠标滚轮调整缩略图大小（放大后自动减少每行列数，可横向 / 纵向滚动查看）。
+
+        与弹出大图窗口的 zoom() 互不干扰：这里只作用于预览画布的缩略图。
+        """
+        if direction is None:
+            direction = 1 if getattr(event, "delta", 0) > 0 else -1
+        width = max(120, self.canvas.winfo_width())
+        if self._thumb_size is None:
+            cols = max(1, min(3, int(width // 130) or 1))
+            current = max(MIN_THUMB, min(MAX_THUMB, int((width - 24) / cols)))
+        else:
+            current = self._thumb_size
+        factor = THUMB_STEP if direction > 0 else 1 / THUMB_STEP
+        self._thumb_size = max(MIN_THUMB, min(MAX_THUMB, int(current * factor)))
+        if self._thumb_size in (MIN_THUMB, MAX_THUMB):
+            self.app.toast("缩略图已到%s" % ("最小" if direction < 0 else "最大"), "info")
+        if self._thumb_zoom_job is not None:
+            try:
+                self.canvas.after_cancel(self._thumb_zoom_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._thumb_zoom_job = self.canvas.after(15, self._thumb_zoom_now)
+        return "break"
+
+    def _thumb_zoom_now(self):
+        self._thumb_zoom_job = None
+        self.redraw(force=True)
+
+    def reset_thumb_size(self):
+        """恢复按预览栏宽度自动排版。"""
+        self._thumb_size = None
+        self.redraw(force=True)
 
     def _sync_photo_state(self):
         state = getattr(self.app, "_vision_state", None)
@@ -333,79 +382,213 @@ class VisionPhotoPreview:
                            name="预览大图", silent_error=True)
         return "break"
 
+    def _bind_wheel(self, widget):
+        """滚轮事件发给光标下的控件；Toplevel 上的绑定收不到子控件的滚轮事件。"""
+        try:
+            widget.bind("<MouseWheel>", self.zoom, add="+")
+            widget.bind("<Button-4>", lambda event: self.zoom(event, 1), add="+")
+            widget.bind("<Button-5>", lambda event: self.zoom(event, -1), add="+")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def toggle_maximize(self):
+        """弹出窗口在「最大化」与还原尺寸之间切换（Windows 用 zoomed 状态）。"""
+        win = self.window
+        if win is None or not win.winfo_exists():
+            return
+        try:
+            if not self._maximized:
+                self._normal_geometry = win.geometry()
+                win.state("zoomed")
+                self._maximized = True
+                self._max_button.configure(text="还原")
+            else:
+                win.state("normal")
+                win.geometry(self._normal_geometry or "1100x768")
+                self._maximized = False
+                self._max_button.configure(text="最大化")
+        except (tk.TclError, AttributeError):
+            # 非 Windows / 不支持 zoomed：退回按屏幕尺寸设置 geometry。
+            try:
+                if not self._maximized:
+                    self._normal_geometry = win.geometry()
+                    win.geometry("%dx%d+0+0" % (win.winfo_screenwidth(),
+                                                win.winfo_screenheight() - 48))
+                    self._maximized = True
+                    self._max_button.configure(text="还原")
+                else:
+                    win.geometry(self._normal_geometry or "1100x768")
+                    self._maximized = False
+                    self._max_button.configure(text="最大化")
+            except tk.TclError:
+                return
+        win.after_idle(lambda: win.winfo_exists() and self._render())
+
+    def minimize_window(self):
+        """最小化弹出窗口；从任务栏恢复后仍保留图片与缩放倍率。"""
+        win = self.window
+        if win is None or not win.winfo_exists():
+            return
+        try:
+            win.iconify()
+        except tk.TclError:
+            try:
+                win.withdraw()
+            except tk.TclError:
+                pass
+
+    def _install_outside_click(self):
+        """点击弹出窗口以外（主窗口任意位置）即关闭；缩略图自身交给 click_at 处理。"""
+        root = getattr(self.app, "root", None)
+        if root is None or self._outside_func_id is not None:
+            return
+        try:
+            self._outside_func_id = root.bind("<Button-1>", self._outside_click, add="+")
+        except tk.TclError:
+            self._outside_func_id = None
+
+    def _remove_outside_click(self):
+        root = getattr(self.app, "root", None)
+        if root is None or self._outside_func_id is None:
+            return
+        try:
+            root.unbind("<Button-1>", self._outside_func_id)
+        except tk.TclError:
+            pass
+        self._outside_func_id = None
+
+    def _outside_click(self, event=None):
+        if self.window is None or not self.window.winfo_exists():
+            return
+        widget = getattr(event, "widget", None)
+        try:
+            if widget is not None and widget.winfo_toplevel() is self.window:
+                return          # 点在弹出窗口内部
+            if widget is self.canvas:
+                return          # 点缩略图：由 click_at 换成新照片，不在这里抢先关闭
+        except (tk.TclError, AttributeError):
+            pass
+        self.hide()
+
     def _show_window(self):
         if self.source is None:
             return
         root = self.app.root
         if self.window is not None and self.window.winfo_exists():
             self.window.lift()
-        else:
-            self.window = tk.Toplevel(root)
-            self.window.title("照片预览")
-            self.window.transient(root)
-            self.window.geometry("%dx%d" % (
-                min(1100, max(560, int(root.winfo_screenwidth() * 0.72))),
-                min(820, max(420, int(root.winfo_screenheight() * 0.72)))))
-            self.window.protocol("WM_DELETE_WINDOW", self.hide)
-            self.window.bind("<Escape>", self.hide, add="+")
-            self.window.bind("<MouseWheel>", self.zoom, add="+")
-            self.window.bind("<Button-4>", lambda event: self.zoom(event, 1), add="+")
-            self.window.bind("<Button-5>", lambda event: self.zoom(event, -1), add="+")
-            bar = ttk.Frame(self.window, padding=6, style="Card.TFrame")
-            bar.pack(fill="x")
-            ttk.Label(bar, text="滚轮 / +/- 缩放 · 拖动平移 · Esc 关闭",
-                      style="Muted.TLabel").pack(side="left")
-            ttk.Button(bar, text="关闭", command=self.hide).pack(side="right")
-            self.image_canvas = tk.Canvas(self.window, highlightthickness=0,
-                                          background=P["bg"])
-            self.image_canvas.pack(fill="both", expand=True)
-            self.image_canvas.bind("<ButtonPress-1>", self._pan_start, add="+")
-            self.image_canvas.bind("<B1-Motion>", self._pan_move, add="+")
-            self.window.bind("<Key-plus>", lambda event: self.zoom(direction=1), add="+")
-            self.window.bind("<Key-equal>", lambda event: self.zoom(direction=1), add="+")
-            self.window.bind("<Key-minus>", lambda event: self.zoom(direction=-1), add="+")
-            self.window.bind("<Configure>", lambda event: self._render(), add="+")
-        self.window.update_idletasks()
-        self._render()
+            self._rendered_key = None      # 换了图片，强制重建位图
+            self._render(force=True)
+            self._install_outside_click()
+            return
+        self.window = tk.Toplevel(root)
+        self.window.title("照片预览")
+        self.window.transient(root)
+        self._normal_geometry = "%dx%d" % (
+            min(1100, max(560, int(root.winfo_screenwidth() * 0.72))),
+            min(820, max(420, int(root.winfo_screenheight() * 0.72))))
+        self.window.geometry(self._normal_geometry)
+        self.window.minsize(400, 300)
+        self.window.resizable(True, True)
+        self._maximized = False
+        self.window.protocol("WM_DELETE_WINDOW", self.hide)
+        self.window.bind("<Escape>", self.hide, add="+")
+        self.window.bind("<Key-plus>", lambda event: self.zoom(direction=1), add="+")
+        self.window.bind("<Key-equal>", lambda event: self.zoom(direction=1), add="+")
+        self.window.bind("<Key-minus>", lambda event: self.zoom(direction=-1), add="+")
+        bar = ttk.Frame(self.window, padding=6, style="Card.TFrame")
+        bar.pack(fill="x")
+        hint = ttk.Label(bar, text="滚轮 / +/- 缩放 · 拖动平移 · 点窗口外或 Esc 关闭",
+                         style="Muted.TLabel")
+        hint.pack(side="left")
+        # 标题栏之外再给一组明确的最小化 / 最大化 / 关闭按钮。
+        self._max_button = ttk.Button(bar, text="最大化", width=8,
+                                      command=self.toggle_maximize)
+        self._max_button.pack(side="right", padx=(0, 4))
+        ttk.Button(bar, text="最小化", width=8,
+                   command=self.minimize_window).pack(side="right", padx=(0, 4))
+        close = ttk.Button(bar, text="关闭", command=self.hide)
+        close.pack(side="right")
+        self.image_canvas = tk.Canvas(self.window, highlightthickness=0,
+                                      background=P["bg"])
+        self.image_canvas.pack(fill="both", expand=True)
+        self.image_canvas.bind("<ButtonPress-1>", self._pan_start, add="+")
+        self.image_canvas.bind("<B1-Motion>", self._pan_move, add="+")
+        # 给弹出窗口及所有子控件都绑滚轮，保证光标停在任何位置都能缩放。
+        for widget in (self.window, bar, hint, self._max_button, close, self.image_canvas):
+            self._bind_wheel(widget)
+        self.window.bind("<Configure>", lambda event: self._render(), add="+")
+        self._rendered_key = None
+        self._base_scale = 0.0        # 让 _render 按窗口首次实际尺寸计算适配倍率
+        # Toplevel 首次映射前 winfo_width 只有 1；延迟到窗口真正有几何后再画，
+        # 不能在 withdrawn 根窗口下直接 _render()，否则 photo 一直是 None。
+        self.window.after(60, lambda: self.window.winfo_exists() and self._render(force=True))
+        # 等本次点击/异步回调结束后再装「点别处关闭」，避免刚打开就自关。
+        self.window.after_idle(self._install_outside_click)
 
-    def _render(self):
-        """只创建一个 PhotoImage，缩放交给 Canvas.scale，不重采样大位图。"""
+    def _render(self, *, force: bool = False):
+        """按当前倍率生成一张真正放大/缩小的位图。
+
+        Canvas.scale() 只改变图片项的坐标，位图本身不会变大（旧版滚轮「总是一样大」
+        的根因）。这里每次倍率变化时用 PIL 重采样为对应尺寸，再换掉 canvas 图片；
+        相同倍率只重新居中，不重复生成。
+        """
         if self.source is None or self.window is None or not self.window.winfo_exists():
             return
         canvas = getattr(self, "image_canvas", None)
         if canvas is None or not canvas.winfo_exists() or canvas.winfo_width() <= 2:
             return
-        if getattr(self, "_photo_source", None) is not self.source:
-            try:
-                self.photo = ImageTk.PhotoImage(self.source, master=self.app.root)
-            except (tk.TclError, RuntimeError):
-                return
-            self._photo_source = self.source
-            canvas.delete("all")
-            self._image_item = canvas.create_image(0, 0, image=self.photo, anchor="nw", tags="photo")
+        if not self._base_scale:
             self._base_scale = min(
                 max(MIN_ZOOM, (canvas.winfo_width() - 16) / max(1, self.source.width)),
                 max(MIN_ZOOM, (canvas.winfo_height() - 16) / max(1, self.source.height)),
                 1.0)
             self.scale = 1.0
-            self._applied_scale = 1.0
-        target = max(MIN_ZOOM, min(MAX_ZOOM, self._base_scale * self.scale))
-        ratio = target / max(0.0001, self._applied_scale)
-        canvas.scale("photo", 0, 0, ratio, ratio)
-        self._applied_scale = target
-        self._center()
+        pixels = max(1, self.source.width * self.source.height)
+        ceiling = min(MAX_ZOOM, (32_000_000 / pixels) ** 0.5)
+        target = max(MIN_ZOOM, min(MAX_ZOOM, self._base_scale * self.scale, ceiling))
+        key = round(target, 4)
+        if force or key != self._rendered_key:
+            center = self._image_center()
+            size = (max(1, int(self.source.width * target)),
+                    max(1, int(self.source.height * target)))
+            resampling = getattr(Image, "Resampling", Image)
+            fitted = self.source.resize(size, getattr(resampling, "BILINEAR", 1))
+            try:
+                self.photo = ImageTk.PhotoImage(fitted, master=self.app.root)
+            except (tk.TclError, RuntimeError):
+                return
+            self._rendered_key = key
+            canvas.delete("all")
+            self._image_item = canvas.create_image(0, 0, image=self.photo,
+                                                   anchor="nw", tags="photo")
+            if center is None:
+                center = (canvas.winfo_width() / 2, canvas.winfo_height() / 2)
+            self._place_center(center)
         self.window.title("照片预览 · %d×%d · %d%%" % (
             self.source.width, self.source.height, round(target * 100)))
 
-    def _center(self):
+    def _image_center(self):
+        canvas = getattr(self, "image_canvas", None)
+        item = getattr(self, "_image_item", None)
+        if canvas is None or item is None or not canvas.winfo_exists():
+            return None
+        try:
+            box = canvas.bbox(item)
+        except tk.TclError:
+            return None
+        return ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2) if box else None
+
+    def _place_center(self, center):
+        """把图片中心移到 center（缩放时保持视线位置，不被重置回画布中心）。"""
         canvas = getattr(self, "image_canvas", None)
         item = getattr(self, "_image_item", None)
         if canvas is None or item is None or not canvas.winfo_exists():
             return
-        x1, y1, x2, y2 = canvas.bbox(item)
-        dx = (canvas.winfo_width() - (x2 - x1)) / 2 - x1
-        dy = (canvas.winfo_height() - (y2 - y1)) / 2 - y1
-        canvas.move("photo", dx, dy)
+        box = canvas.bbox(item)
+        if not box:
+            return
+        canvas.move("photo", center[0] - (box[0] + box[2]) / 2,
+                    center[1] - (box[1] + box[3]) / 2)
 
     def _pan_start(self, event):
         self._pan_origin = (event.x, event.y)
@@ -421,15 +604,19 @@ class VisionPhotoPreview:
         if self.source is None or self.window is None or not self.window.winfo_exists():
             return None
         if direction is None:
-            direction = 1 if getattr(event, "delta", 0) > 0 else -1
+            delta = getattr(event, "delta", 0)
+            # Windows 的 delta 是 ±120 的整数倍；Linux Button-4/5 没有 delta。
+            direction = 1 if delta > 0 else -1
+        factor = ZOOM_STEP if direction > 0 else 1 / ZOOM_STEP
         self.scale = max(MIN_ZOOM / max(0.0001, self._base_scale),
                          min(MAX_ZOOM / max(0.0001, self._base_scale),
-                             self.scale * (ZOOM_STEP if direction > 0 else 1 / ZOOM_STEP)))
+                             self.scale * factor))
         self._render()
         return "break"
 
     def hide(self, event=None):
         self.decode_id += 1
+        self._remove_outside_click()
         if self.window is not None:
             try:
                 self.window.destroy()
@@ -439,7 +626,8 @@ class VisionPhotoPreview:
         self.image_canvas = None
         self.photo = None
         self.source = None
-        self._photo_source = None
+        self._rendered_key = None
+        self._base_scale = 0.0
         self._image_item = None
         self.path = ""
 

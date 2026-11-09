@@ -391,8 +391,13 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
   再把目标配置的地址/模型/开关写入 `ctx.settings`，并同步两组下拉框和表单。
 - 图片找书主体改用两层 `ttk.PanedWindow`：外层左右分栏（照片预览宽度），内层上下分栏（书名清单 / 匹配结果）。
   `vision_preview_width / vision_top_ratio` 持久化；`vision_photo_preview.py` 把所有图片排成缩略图同时显示，
-  点击任一张才在独立 `Toplevel` 里后台解码一次，用 `Canvas.scale` 做缩放（不重采样大位图），
-  取消原悬停浮窗与点击轮换，消除连续重绘卡顿。
+  点击任一张才在独立 `Toplevel` 里后台解码一次；取消原悬停浮窗与点击轮换，消除连续重绘卡顿。
+  大图 `_render()` 按当前倍率用 PIL 重采样生成真正放大/缩小的 `PhotoImage`（旧版
+  `Canvas.scale()` 只改图片项坐标、位图大小不变，导致滚轮无效），倍率相同不重复生成；
+  滚轮 / +/- / Button-4/5 绑到 `Toplevel` 与所有子控件，缩放时保持图片中心。
+  `_install_outside_click()` 在主窗口装一次性 `<Button-1>`：点在弹出窗口外即 `hide()`
+  并解绑，点缩略图自身交给 `click_at`。`after(60)` 等窗口真正有几何后再首次渲染，
+  避免 withdrawn 根窗口下 `winfo_width()=1` 导致 photo 为 None。
 - 缩略图解码缓存 `set_images()`：`(path, rotate) → PIL.Image`，`redraw()` 纯主线程按当前画布宽度
   排版并从缓存贴 `PhotoImage`；`<Configure>` 合并成一次 `after(25)` 重画。窗口缩放只重排、
   不丢照片，也不会重复解码。主题切换经 `on_theme_change` 重配色。
@@ -402,9 +407,36 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
   点主体调 `_vision_focus_image(path)` 并放大。`vision_recognize()` 逐张调用服务，只发
   `未识别 ∩ 未排除` 的照片；每张结果独立保存，避免一次批量返回无法追溯来源。
 - 分组着色：`VISION_IMAGE_COLORS/TINTS` 按图片序号取色，`_vision_tag(path[, focus])` 给
-  `Text` 与 `Treeview` 登记同色标签。多图时 `_vision_rebuild_text()` 写「── 图片 N ──」
+  `Text` 与两个 `Treeview` 登记同色标签。多图时 `_vision_rebuild_text()` 写「── 图片 N ──」
   分隔线并按行打标签；`_vision_book_text()` 过滤标题行，保证复制 / 匹配 / 批量打开只用纯书名，
   且以用户可编辑文本为准。`_vision_apply_focus()` 给聚焦照片对应的清单范围与结果表行换高亮标签。
+- `gui/vision_book_table.py`：`VisionBookTable` 是红框里书名清单的可见控件（序号 / 书名 /
+  作者 / 匹配结果 / 来源照片），隐藏的 `tk.Text` 退居数据模型，因此复制 / 匹配 / 旧调用不变。
+  `_vision_sync_book_table()` 从模型生成行：分组标题变成分隔行，普通行拆出书名/作者，
+  「匹配结果」实时取下方结果表的 `result` 列。右键提供复制书名 / 作者 / 整行 / 全清单、
+  打开豆瓣链接、按书名搜索、编辑 / 删除 / 添加行，Ctrl+C 复制选中行书名。
+- `_vision_result_context()`：下方结果表的专用右键菜单。`bind_book_table_actions()` 的
+  通用菜单要求 `mapping[iid]` 有 `Book`，「未找到 / 等待 / 出错」行没有 Book 会直接返回；
+  这里按 `wanted` 列解析出书名，补上复制 / 豆瓣 / 搜索 / 删除，已有 Book 的行返回 None
+  交回通用菜单处理。
+- 清空 / 恢复：`vision_clear(confirmed=...)` 先 `askyesno` 确认，`_vision_snapshot()` 深拷贝
+  图片、分组结果、清单文字、匹配表每行 values/tags 与勾选集合；`vision_restore()` 完整回填并
+  重画表格 / 缩略图。提示条「撤销」与工具栏「恢复清空」都调它；`_add_paths(mode='clear')`
+  用 `confirmed=True` 避免重复询问。
+- 书名表格列布局：`VisionBookTable` 复刻 `DataTable._resize_* / _reorder_* / _save_layout`
+  逻辑（拖分隔线、双击自适应、拖表头换序、列菜单），`table_layouts.vision_books` 独立持久化；
+  `TableLayoutMixin._configure_table_layouts()` 末尾调用其 `configure_layout()`。
+  弹出大图 `_show_window()` 增加最大化/还原（`state('zoomed')`，失败退回 geometry）与
+  `iconify()` 最小化；预览画布 `<MouseWheel>` 走 `thumb_zoom()` 改 `_thumb_size` 后重排，
+  与大图窗口 `zoom()` 分离。
+- 文字自适应与重新匹配：`_vision_wrap_labels` 收集预览栏说明标签，`<Configure>` 触发
+  `_vision_fit_wraplabels()` 按 `left.winfo_width()` 重设 `wraplength`；`_vision_status_fit()`
+  用页脚标签 / 父容器宽度给状态文字折行，两者都不再写死 240 / 920。两张表分别用
+  `VisionBooks.Treeview`（赭石暖色）与 `VisionResults.Treeview`（黛青冷色）的
+  `style.map(background/foreground, selected)`，主题切换时由 `_vision_configure_table_tags()` 重配。
+  `vision_start_match(items=..., force=True)` 支持只重查指定行：`_vision_selected_match_items()`
+  从结果表取当前 wanted/author，`_vision_edit_and_rematch()` 弹输入框改完书名再重查，
+  `VisionBookTable._rematch_rows()` 从清单表格取勾选行；重查只清理对应 iid，其它结果不动。
 - `SettingsMixin._sync_vision_key_display()`：按「显示 API Key」勾选状态把表单里的 `***`
   换成 `ConfigManager.vision_api_key()` 的明文（取消勾选恢复占位符）；`snapshot()` 把未改动的
   明文归一化成 `***`，避免误判脏表单或重复写盘。明文只存在窗口内存，不进入日志 / 配置 / 备份。
@@ -424,4 +456,6 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
 - 回归：`tests/zlib/test_vision.py` 用 FakeSession 覆盖 WorkBuddy 中转 `content + reasoning_content`、
   Markdown 围栏、content 文本块 / 旧式 `choices[0].text`、兼容重试、日志脱敏与官方 DeepSeek 正常路径；
   另用真实 Tk 覆盖窗口缩放后缩略图仍在、单/多图删除、只识别勾选图片、分组颜色与聚焦高亮、
-  结果表来源标签，以及手工编辑清单仍驱动匹配。
+  结果表来源标签，以及手工编辑清单仍驱动匹配。后续三批新增：滚轮真正改变位图尺寸 / 点窗口外关闭、
+  书名清单表格列与右键复制、无结果行右键菜单；清空确认 / 恢复、列宽拖动与持久化、弹出窗口
+  最大化最小化、滚轮调整缩略图大小；文字随宽度自适应、编辑书名后只重新匹配选中行、两表选中样式。

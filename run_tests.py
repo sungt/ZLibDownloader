@@ -53,6 +53,16 @@ FAST_MODULES = (
     "test_vision.VisionGuiTest.test_result_table_rows_are_tagged_by_source_image",
     "test_vision.VisionGuiTest.test_manually_edited_book_list_still_drives_matching",
     "test_vision.VisionGuiTest.test_thumbnail_check_delete_and_focus_hitboxes_work",
+    "test_vision.VisionGuiTest.test_popup_wheel_changes_rendered_image_size",
+    "test_vision.VisionGuiTest.test_book_list_is_table_with_number_title_author_status",
+    "test_vision.VisionGuiTest.test_unmatched_result_rows_have_copy_and_douban_menu",
+    "test_vision.VisionGuiTest.test_clear_asks_confirmation_and_can_restore",
+    "test_vision.VisionGuiTest.test_book_table_column_resize_matches_datatable",
+    "test_vision.VisionGuiTest.test_popup_has_maximize_minimize_and_restores",
+    "test_vision.VisionGuiTest.test_thumbnails_resize_with_mouse_wheel",
+    "test_vision.VisionGuiTest.test_wrap_labels_follow_preview_width",
+    "test_vision.VisionGuiTest.test_edited_unmatched_book_can_be_rematched_from_context_menu",
+    "test_vision.VisionGuiTest.test_two_tables_have_distinct_selection_styles",
     "test_v128_gui.V128GuiTest.test_ctrl_v_image_continues_current_vision_results",
 )
 
