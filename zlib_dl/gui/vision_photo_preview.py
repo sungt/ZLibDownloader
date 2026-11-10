@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import io
 import math
+import os
+import re
+import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 try:
     from PIL import Image, ImageOps, ImageTk
@@ -58,6 +61,9 @@ class VisionPhotoPreview:
         self._thumb_size = None       # None = 按预览栏宽度自动；滚轮后为用户指定像素
         self._thumb_zoom_job = None
         self._maximized = False
+        self._geometry_state = ""
+        self._crop_start = None
+        self._crop_box = None
         self.bind()
         on_theme_change(self._on_theme)
 
@@ -81,6 +87,178 @@ class VisionPhotoPreview:
         self.canvas.bind("<Button-5>", lambda event: self.thumb_zoom(event, -1), add="+")
 
     # —— 缩略图解码（后台）与缓存 ——
+
+    def _save_geometry(self):
+        """关闭 / 移动 / 缩放后记住大图窗口位置（尽量不写盘失败影响退出）。"""
+        win = getattr(self, "window", None)
+        if win is None or not win.winfo_exists() or self._maximized:
+            return
+        try:
+            current = str(win.geometry())
+            match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", current)
+            if match and int(match.group(1)) >= 400 and int(match.group(2)) >= 300:
+                self._geometry_state = current
+        except (tk.TclError, ValueError):
+            pass
+        value = str(getattr(self, "_geometry_state", "") or "")
+        if not re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", value):
+            return
+        if value == getattr(self.app.ctx.settings, "vision_photo_geometry", ""):
+            return
+        self.app.ctx.settings.vision_photo_geometry = value
+        try:
+            self.app.ctx.config_manager.save(self.app.ctx.settings)
+        except (OSError, ValueError):
+            pass
+
+    def _restore_geometry(self, window):
+        """恢复上次尺寸与位置；屏幕变小或位置已不可见时只恢复尺寸。"""
+        saved = str(getattr(self.app.ctx.settings, "vision_photo_geometry", "") or "")
+        match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", saved)
+        if not match:
+            return False
+        width, height = int(match.group(1)), int(match.group(2))
+        x, y = int(match.group(3)), int(match.group(4))
+        screen_w, screen_h = window.winfo_screenwidth(), window.winfo_screenheight()
+        width, height = min(max(width, 400), screen_w), min(max(height, 300), screen_h)
+        if -width + 120 <= x <= screen_w - 120 and 0 <= y <= screen_h - 60:
+            window.geometry("%dx%d%+d%+d" % (width, height, x, y))
+        else:
+            window.geometry("%dx%d" % (width, height))
+        return True
+
+    def fit_window(self):
+        """「适应窗口」：按当前画布尺寸重新计算基础倍率并居中显示全图。"""
+        if self.source is None or self.window is None or not self.window.winfo_exists():
+            return "break"
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return "break"
+        self.scale = 1.0
+        self._base_scale = 0.0
+        self._rendered_key = None
+        self._render(force=True)
+        box = canvas.bbox("photo")
+        if box:
+            self._place_center((canvas.winfo_width() / 2, canvas.winfo_height() / 2))
+        self.app.toast("已按窗口大小适配图片", "info")
+        return "break"
+
+    def deskew(self):
+        """小幅纠偏：在 ±8° 内最大化「逐行墨迹投影」方差，选正后覆盖保存。"""
+        if self.source is None or not self.path:
+            return "break"
+        if not HAVE_PIL:
+            self.app.toast("Pillow 不可用，无法纠偏", "warning")
+            return "break"
+        def score(image):
+            # 缩到 320px 宽再统计：原图尺寸不影响角度排序，速度却快很多。
+            gray = image.convert("L")
+            width = min(320, gray.width)
+            height = max(1, round(gray.height * width / max(1, gray.width)))
+            resampling = getattr(Image, "Resampling", Image)
+            small = gray.resize((width, height), getattr(resampling, "BILINEAR", 1))
+            pixels = list(small.getdata())
+            rows = [sum(1 for x in range(width) if pixels[y * width + x] < 150)
+                    for y in range(height)]
+            mean = sum(rows) / max(1, len(rows))
+            return sum((value - mean) ** 2 for value in rows) / max(1, len(rows))
+        best = (0, score(self.source))
+        for angle in (-8, -6, -4, -2, -1, 1, 2, 4, 6, 8):
+            rotated = self.source.rotate(angle, expand=False, fillcolor=(255, 255, 255))
+            value = score(rotated)
+            if value > best[1] * 1.02:
+                best = (angle, value)
+        angle = best[0]
+        if not angle:
+            self.app.toast("图片已经是正的，无需纠偏", "info")
+            return "break"
+        self.source = self.source.rotate(angle, expand=False, fillcolor=(255, 255, 255))
+        self._save_current_image("已纠偏 %.0f°" % angle)
+        return "break"
+
+    def _save_current_image(self, message):
+        """把当前大图内存覆盖回原图片文件，并刷新缩略图缓存。"""
+        if self.source is None or not self.path:
+            return False
+        try:
+            fmt = "JPEG" if self.path.lower().endswith((".jpg", ".jpeg")) else "PNG"
+            self.source.save(self.path, format=fmt, quality=92)
+            for key in list(self._sources):
+                if key[0] == self.path:
+                    self._sources.pop(key, None)
+            for key in list(self._photo_cache):
+                if key[0] == self.path:
+                    self._photo_cache.pop(key, None)
+            self.set_images(self.image_paths(), rotate=self._rotate, force=True)
+            self._rendered_key = None
+            self._base_scale = 0.0
+            self._render(force=True)
+            self.app.toast(message + "，已保存", "success")
+            return True
+        except (OSError, ValueError, tk.TclError) as exc:
+            self.app.toast("保存图片失败：%s" % exc, "warning")
+            return False
+
+    def _crop_start_at(self, event):
+        if self.source is None or not getattr(self, "_cropping", False):
+            return
+        self._crop_start = (event.x, event.y)
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is not None:
+            canvas.delete("crop")
+
+    def _crop_move_at(self, event):
+        if self.source is None or not getattr(self, "_cropping", False) or not self._crop_start:
+            return
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        x1, y1 = self._crop_start
+        canvas.delete("crop")
+        canvas.create_rectangle(x1, y1, event.x, event.y,
+                                outline=P["danger"], width=2, tags="crop")
+
+    def _crop_finish_at(self, event):
+        if self.source is None or not getattr(self, "_cropping", False) or not self._crop_start:
+            return
+        self._cropping = False
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            self._crop_start = None
+            return
+        x1, y1 = self._crop_start
+        self._crop_start = None
+        self._crop_box = (min(x1, event.x), min(y1, event.y),
+                          max(x1, event.x), max(y1, event.y))
+        canvas.delete("crop")
+        if self._crop_box[2] - self._crop_box[0] < 8 or self._crop_box[3] - self._crop_box[1] < 8:
+            self.app.toast("裁剪区域太小，已取消", "info")
+            return
+        box = canvas.bbox("photo")
+        if not box:
+            return
+        # 把画布坐标换算成原图像素：photo 的显示尺寸 = source.size * target。
+        target = (box[2] - box[0]) / max(1, self.source.width)
+        left = max(0, int((self._crop_box[0] - box[0]) / target))
+        top = max(0, int((self._crop_box[1] - box[1]) / target))
+        right = min(self.source.width, int((self._crop_box[2] - box[0]) / target))
+        bottom = min(self.source.height, int((self._crop_box[3] - box[1]) / target))
+        if right - left < 8 or bottom - top < 8:
+            self.app.toast("裁剪区域在图片外，已取消", "warning")
+            return
+        if not messagebox.askyesno("裁剪图片", "用所选区域替换原图并保存？", parent=self.window):
+            return
+        self.source = self.source.crop((left, top, right, bottom))
+        self._save_current_image("已裁剪")
+        return "break"
+
+    def start_crop(self):
+        if self.source is None or self.window is None or not self.window.winfo_exists():
+            return "break"
+        self._cropping = True
+        self.app.toast("在大图上按住左键拖出裁剪区域，松开后确认保存", "info")
+        return "break"
 
     def set_images(self, paths, rotate=0, *, force=False):
         """图片列表 / 旋转角变化时解码缺失的图，随后重画；已有缓存直接复用。"""
@@ -490,6 +668,9 @@ class VisionPhotoPreview:
         self.window.minsize(400, 300)
         self.window.resizable(True, True)
         self._maximized = False
+        if not self._restore_geometry(self.window):
+            self.window.geometry(self._normal_geometry)
+        self._geometry_state = self.window.geometry()
         self.window.protocol("WM_DELETE_WINDOW", self.hide)
         self.window.bind("<Escape>", self.hide, add="+")
         self.window.bind("<Key-plus>", lambda event: self.zoom(direction=1), add="+")
@@ -500,22 +681,33 @@ class VisionPhotoPreview:
         hint = ttk.Label(bar, text="滚轮 / +/- 缩放 · 拖动平移 · 点窗口外或 Esc 关闭",
                          style="Muted.TLabel")
         hint.pack(side="left")
-        # 标题栏之外再给一组明确的最小化 / 最大化 / 关闭按钮。
+        # 标题栏之外再给一组明确按钮；从左到右：适应窗口 / 裁剪 / 纠偏 / 最小化 / 最大化 / 关闭。
+        ttk.Button(bar, text="适应窗口", width=9,
+                   command=self.fit_window).pack(side="left", padx=(8, 3))
+        ttk.Button(bar, text="裁剪", width=7,
+                   command=self.start_crop).pack(side="left", padx=3)
+        ttk.Button(bar, text="纠偏并保存", width=10,
+                   command=self.deskew).pack(side="left", padx=3)
+        # 右侧顺序（从右往左 pack）：关闭、最大化、最小化。关闭在最大化右边。
+        close = ttk.Button(bar, text="关闭", width=7, command=self.hide)
+        close.pack(side="right", padx=(0, 4))
         self._max_button = ttk.Button(bar, text="最大化", width=8,
                                       command=self.toggle_maximize)
         self._max_button.pack(side="right", padx=(0, 4))
         ttk.Button(bar, text="最小化", width=8,
                    command=self.minimize_window).pack(side="right", padx=(0, 4))
-        close = ttk.Button(bar, text="关闭", command=self.hide)
-        close.pack(side="right")
         self.image_canvas = tk.Canvas(self.window, highlightthickness=0,
                                       background=P["bg"])
         self.image_canvas.pack(fill="both", expand=True)
+        self.image_canvas.bind("<ButtonPress-1>", self._crop_start_at, add="+")
+        self.image_canvas.bind("<B1-Motion>", self._crop_move_at, add="+")
+        self.image_canvas.bind("<ButtonRelease-1>", self._crop_finish_at, add="+")
         self.image_canvas.bind("<ButtonPress-1>", self._pan_start, add="+")
         self.image_canvas.bind("<B1-Motion>", self._pan_move, add="+")
         # 给弹出窗口及所有子控件都绑滚轮，保证光标停在任何位置都能缩放。
         for widget in (self.window, bar, hint, self._max_button, close, self.image_canvas):
             self._bind_wheel(widget)
+        self.window.bind("<Configure>", self._remember_geometry, add="+")
         self.window.bind("<Configure>", lambda event: self._render(), add="+")
         self._rendered_key = None
         self._base_scale = 0.0        # 让 _render 按窗口首次实际尺寸计算适配倍率
@@ -524,6 +716,21 @@ class VisionPhotoPreview:
         self.window.after(60, lambda: self.window.winfo_exists() and self._render(force=True))
         # 等本次点击/异步回调结束后再装「点别处关闭」，避免刚打开就自关。
         self.window.after_idle(self._install_outside_click)
+
+    def _remember_geometry(self, event=None):
+        win = getattr(self, "window", None)
+        if win is None or not win.winfo_exists() or self._maximized:
+            return
+        try:
+            value = win.geometry()
+            match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", value)
+            if not match or int(match.group(1)) < 400 or int(match.group(2)) < 300:
+                return
+            if event is not None and getattr(event, "widget", None) not in (win, win.winfo_toplevel()):
+                return
+            self._geometry_state = value
+        except (tk.TclError, ValueError, AttributeError):
+            pass
 
     def _render(self, *, force: bool = False):
         """按当前倍率生成一张真正放大/缩小的位图。
@@ -591,11 +798,14 @@ class VisionPhotoPreview:
                     center[1] - (box[1] + box[3]) / 2)
 
     def _pan_start(self, event):
+        if getattr(self, "_cropping", False):
+            self._pan_origin = None
+            return
         self._pan_origin = (event.x, event.y)
 
     def _pan_move(self, event):
         origin = getattr(self, "_pan_origin", None)
-        if origin is None:
+        if origin is None or getattr(self, "_cropping", False):
             return
         self.image_canvas.move("photo", event.x - origin[0], event.y - origin[1])
         self._pan_origin = (event.x, event.y)
@@ -616,7 +826,10 @@ class VisionPhotoPreview:
 
     def hide(self, event=None):
         self.decode_id += 1
+        self._save_geometry()
         self._remove_outside_click()
+        self._cropping = False
+        self._crop_start = None
         if self.window is not None:
             try:
                 self.window.destroy()

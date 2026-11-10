@@ -437,6 +437,15 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
   `vision_start_match(items=..., force=True)` 支持只重查指定行：`_vision_selected_match_items()`
   从结果表取当前 wanted/author，`_vision_edit_and_rematch()` 弹输入框改完书名再重查，
   `VisionBookTable._rematch_rows()` 从清单表格取勾选行；重查只清理对应 iid，其它结果不动。
+- 添加 / 批量选择：`_vision_add_book_row()` 用 `parse_title_list()` 解析一行或多行，
+  写入 `vision_text`、`detected` 与 `book_sources` 后调用 `vision_start_match(items=..., force=True)`
+  只查新增书名。`_bind_vision_table_selection()` 给两个 Treeview 绑定 Ctrl+A / Delete；
+  `_vision_append_selection_commands()` 在每次重建右键菜单时追加全选、取消和按状态选择，
+  `_vision_delete_selected_results(confirmed=...)` 与 `VisionBookTable._delete()` 都先 askyesno。
+- 大图编辑：`vision_photo_geometry` 保存 `WxH+X+Y`，`_remember_geometry/_save_geometry`
+  在 Configure / hide 时写回；`fit_window()` 重置基础倍率，`start_crop()` 进入拖框模式，
+  `_crop_finish_at()` 把画布坐标换算回原图像素并确认保存；`deskew()` 在 ±8° 内用
+  行投影方差选角，`_save_current_image()` 覆盖原文件后刷新缩略图缓存与大图。
 - 行底色与悬停：`_vision_configure_table_tags()` 给每张照片的分组标签只配来源文字色，
   不再配 `background`；普通行因此保持 `Treeview` 自己的 surface。选中由
   `VisionBooks.Treeview` / `VisionResults.Treeview` 的 `style.map` 处理，聚焦照片与 `<Motion>`

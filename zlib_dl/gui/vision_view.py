@@ -12,7 +12,7 @@ import os
 import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .. import vision as vision_core
 from ..logs import log
@@ -227,6 +227,8 @@ class VisionMixin:
         table.tree.bind("<Motion>", self._vision_result_motion, add="+")
         table.tree.bind("<Leave>", self._vision_result_leave, add="+")
         table.tree.bind("<Destroy>", self._vision_result_leave, add="+")
+        self._bind_vision_table_selection(table.tree)
+        self._bind_vision_table_selection(self.vision_book_table.tree)
         status_label = ttk.Label(parent, textvariable=self.vision_status_var,
                                  style="Muted.TLabel", justify="left")
         status_label.pack(anchor="w", fill="x", pady=(8, 0))
@@ -315,6 +317,82 @@ class VisionMixin:
             tree.tag_configure("odd", background=P["surface_alt"])
             tree.tag_configure("hover", background=P["subtle_hover"] if not dark
                                else P["accent_soft"])
+
+    # —— 两张表共用的选择 / 删除操作 ——
+
+    def _bind_vision_table_selection(self, tree):
+        """Ctrl/Shift 多选取 Treeview 默认行为；显式补 Ctrl+A 与 Delete。"""
+        if getattr(tree, "_zlib_vision_select", False):
+            return
+        tree._zlib_vision_select = True
+        tree.bind("<Control-a>", self._vision_select_all_rows, add="+")
+        tree.bind("<Control-A>", self._vision_select_all_rows, add="+")
+        tree.bind("<Delete>", self._vision_delete_key, add="+")
+
+    def _vision_select_all_rows(self, event=None, *, tree=None):
+        tree = tree or (getattr(event, "widget", None) if event is not None else None)
+        if tree is None or not tree.winfo_exists():
+            return "break"
+        rows = tree.get_children()
+        tree.selection_set(*rows)
+        if rows:
+            tree.focus(rows[-1])
+        if tree is self.vision_table.tree:
+            self._vision_state["checks"].sync()
+        return "break"
+
+    def _vision_delete_key(self, event=None):
+        tree = getattr(event, "widget", None) if event is not None else None
+        if tree is self.vision_book_table.tree:
+            return self.vision_book_table._delete(tree.focus())
+        return self._vision_delete_selected_results()
+
+    def _vision_clear_selection(self, *, books: bool = False, results: bool = False, event=None):
+        if books:
+            tree = self._vision_book_table_tree()
+            tree.selection_remove(*tree.selection())
+        if results:
+            tree = self.vision_table.tree
+            tree.selection_remove(*tree.selection())
+            self._vision_state["checks"].sync()
+        return "break"
+
+    def _vision_book_table_tree(self):
+        return self.vision_book_table.tree
+
+    def _vision_select_result_status(self, status, *, books: bool = False):
+        wanted = (status,) if isinstance(status, str) else tuple(status)
+        tree = self._vision_book_table_tree() if books else self.vision_table.tree
+        column = "status" if books else "result"
+        rows = [iid for iid in tree.get_children() if str(tree.set(iid, column)) in wanted]
+        tree.selection_set(*rows)
+        if rows:
+            tree.focus(rows[-1])
+        if not books:
+            self._vision_state["checks"].sync()
+        return "break"
+
+    def _vision_append_selection_commands(self, menu, *, books: bool):
+        """每次重建右键菜单时追加；菜单 delete(0, end) 后仍会保留这些命令。"""
+        tree = self._vision_book_table_tree() if books else self.vision_table.tree
+        menu.add_separator()
+        menu.add_command(label="全选（Ctrl+A）",
+                         command=lambda: self._vision_select_all_rows(tree=tree))
+        menu.add_command(label="取消选择",
+                         command=lambda: self._vision_clear_selection(
+                             books=books, results=not books))
+        menu.add_separator()
+        for label, status in (("选中已匹配一致", "一致"), ("选中需核对", "请核对"),
+                              ("选中未找到", ("未找到", "出错", "等待", "待匹配"))):
+            menu.add_command(label=label,
+                             command=lambda s=status: self._vision_select_result_status(
+                                 s, books=books))
+        menu.add_separator()
+
+    def _extend_book_menu(self, menu, table):
+        """book_actions 的通用书目菜单钩子：仅图片找书结果表追加批量选择。"""
+        if table is self.vision_table:
+            self._vision_append_selection_commands(menu, books=False)
 
     def _vision_result_motion(self, event=None):
         """匹配结果表：鼠标所在行悬停着色，离开后恢复白色底。"""
@@ -744,12 +822,17 @@ class VisionMixin:
             label, len(state["paths"])))
         self.toast("已删除%s" % label, "success")
 
-    def _vision_delete_selected_results(self) -> None:
+    def _vision_delete_selected_results(self, *, confirmed: bool = False) -> None:
         """删除结果表里勾选行对应的书名（清单、匹配表同步移除）。"""
         state = self._vision_state
         rows = [iid for iid in self.vision_table.selected() if self.vision_table.exists(iid)]
         if not rows:
             self.toast("请先在匹配结果表里勾选要删除的行", "warning")
+            return
+        from tkinter import messagebox
+        if not confirmed and not messagebox.askyesno(
+                "删除选中结果", "确定删除选中的 %d 条书名及匹配结果吗？" % len(rows),
+                parent=self.root):
             return
         titles = set()
         for iid in rows:
@@ -1240,18 +1323,58 @@ class VisionMixin:
         state["checks"].sync()
 
     def _vision_add_book_row(self):
+        """手动补充照片里没认出的书名，并只把新增项加入匹配结果表。
+
+        只改隐藏 Text / 可见表格是不够的：后续识别或刷新会按 results 重建清单，
+        手工行会消失；这里同时登记 detected / book_sources，再增量匹配新书名。
+        """
         from .widgets import ask_string
-        value = ask_string(self.root, "添加书名", "书名 / 作者（用 / 分隔）：")
+        from ..title_match import normalize, parse_title_list
+        if self._vision_busy():
+            self.toast("正在处理当前任务，请先停止", "warning")
+            return
+        value = ask_string(self.root, "添加书名", "书名 / 作者（用 / 分隔，可一次多行）：")
         if value is None or not value.strip():
             return
-        lines = [line for line in self.vision_text.get("1.0", "end-1c").splitlines() if line.strip()]
-        lines.append(value.strip())
+        parsed = parse_title_list(value)
+        if not parsed:
+            self.toast("没有可添加的书名", "warning")
+            return
+        state = self._vision_state
+        paths = self._vision_paths()
+        source_path = state.get("focus_path") or (paths[0] if paths else "")
+        existing = {_vision_text_key(line) for line in
+                    self.vision_text.get("1.0", "end-1c").splitlines() if line.strip()}
+        lines = [line.strip() for line in
+                 self.vision_text.get("1.0", "end-1c").splitlines() if line.strip()]
+        additions = []
+        for item in parsed:
+            line = str(item["text"]).strip()
+            key = _vision_text_key(line)
+            if not key or key in existing:
+                continue
+            existing.add(key)
+            lines.append(line)
+            book = vision_core.DetectedBook(title=str(item["title"]).strip(),
+                                            author=str(item["author"]).strip(),
+                                            confidence="high", source="manual")
+            state["detected"].append(book)
+            if source_path:
+                state["book_sources"].setdefault(normalize(item["title"]), source_path)
+            additions.append({"title": book.title, "author": book.author, "text": line,
+                              "line": 0, "path": source_path})
+        if not additions:
+            self.toast("这些书名已经在清单里了", "info")
+            return
         self.vision_text.delete("1.0", "end")
         self.vision_text.insert("1.0", "\n".join(lines))
         self._vision_configure_text_tags()
         self._vision_sync_book_table()
         self._vision_apply_focus()
         self._vision_sync_add_buttons()
+        self.vision_count_var.set("%d 本" % len(self._vision_items()))
+        self.toast("已添加 %d 本，正在自动匹配…" % len(additions), "success")
+        self.vision_start_match(items=additions, force=True)
 
     def _vision_delete_book_rows(self, iids):
         """右键删除表格行：隐藏清单、results、detected、匹配表一起同步移除。"""
@@ -1653,6 +1776,7 @@ class VisionMixin:
         if menu is None:
             menu = self.vision_table.vision_menu = tk.Menu(tree, tearoff=False)
         menu.delete(0, "end")
+        self._vision_append_selection_commands(menu, books=False)
 
         def copy(value, label):
             if not value:

@@ -421,6 +421,9 @@ class BookActionsMixin:
                     state='normal' if failed else 'disabled')
             command('复制错误信息', 'copy', lambda: self.copy_failed_task_errors(ids),
                     state='normal' if failed else 'disabled')
+        extend = getattr(self, "_extend_book_menu", None)
+        if extend is not None:
+            extend(menu, table)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:

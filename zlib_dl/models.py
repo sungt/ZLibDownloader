@@ -566,6 +566,7 @@ class Settings:
     # 图片找书页可拖动分隔条：左栏宽度（px）、上下两块的高度比例（0.2–0.8）。
     vision_preview_width: int = 270
     vision_top_ratio: float = 0.36
+    vision_photo_geometry: str = ""       # 大图预览弹窗尺寸与位置，WxH+X+Y
     queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
     queue_year_filter: str = "全部"     # 下载队列年份筛选
     # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
@@ -657,6 +658,8 @@ class Settings:
         import re as _re
         if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("window_geometry") or "")):
             data["window_geometry"] = ""
+        if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("vision_photo_geometry") or "")):
+            data["vision_photo_geometry"] = ""
         if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("today_done_geometry") or "")):
             data["today_done_geometry"] = ""
         if not _re.fullmatch(r"\d{2,5}x\d{2,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", str(data.get("refresh_log_geometry") or "")):

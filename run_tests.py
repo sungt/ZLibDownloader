@@ -64,6 +64,9 @@ FAST_MODULES = (
     "test_vision.VisionGuiTest.test_preview_pane_background_matches_table_surface",
     "test_vision.VisionGuiTest.test_edited_unmatched_book_can_be_rematched_from_context_menu",
     "test_vision.VisionGuiTest.test_two_tables_have_distinct_selection_styles",
+    "test_vision.VisionGuiTest.test_add_book_writes_list_result_and_matches_only_new_title",
+    "test_vision.VisionGuiTest.test_both_tables_have_selection_commands_and_confirmed_delete",
+    "test_vision.VisionGuiTest.test_photo_popup_has_fit_crop_deskew_and_geometry_memory",
     "test_v128_gui.V128GuiTest.test_ctrl_v_image_continues_current_vision_results",
 )
 

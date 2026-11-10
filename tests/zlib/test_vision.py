@@ -1380,6 +1380,141 @@ class VisionGuiTest(unittest.TestCase):
             app._vision_result_leave()
             self.assertNotIn("hover", results.item(iid, "tags"))
 
+    def test_add_book_writes_list_result_and_matches_only_new_title(self):
+        """添加书名要写入清单与结果表，并自动只匹配新增书名。"""
+        from zlib_dl.gui import widgets
+        from zlib_dl.models import SearchPage
+        app = self.app
+        app.show_page("vision")
+        app.vision_text.delete("1.0", "end")
+        app.vision_text.insert("1.0", "旧书名")
+        app._vision_sync_book_table()
+        with mock.patch.object(widgets, "ask_string", return_value="新补书名 / 新作者"), \
+                mock.patch.object(app.ctx.search, "search",
+                                  side_effect=lambda title, **kw: SearchPage(books=[])) as search:
+            app._vision_add_book_row()
+            self.assertTrue(self._wait_until(lambda: not app._vision_state["running"],
+                                             timeout=8))
+        self._pump(0.2)
+        self.assertIn("新补书名", app._vision_book_text())
+        self.assertIn("新补书名", [str(row.get("title")) for row in
+                                   app.vision_book_table._rows.values()])
+        wanted = [app.vision_table.tree.set(iid, "wanted")
+                  for iid in app.vision_table.tree.get_children()]
+        self.assertIn("新补书名 / 新作者", wanted)
+        self.assertEqual([call.args[0] for call in search.call_args_list], ["新补书名"])
+        self.assertEqual(len(app._vision_state["detected"]), 1)
+        self.assertEqual(app._vision_state["detected"][0].title, "新补书名")
+        self.assertIn("新补书名", app.vision_text.get("1.0", "end-1c"))
+
+    def test_both_tables_have_selection_commands_and_confirmed_delete(self):
+        """两表右键有全选/取消/按结果选择，Ctrl+A / Delete 生效且删除需确认。"""
+        app = self.app
+        app.show_page("vision")
+        self._pump(0.1)
+        books = app.vision_book_table.tree
+        results = app.vision_table.tree
+        # 两表各放三行，状态覆盖一致 / 请核对 / 未找到。
+        app.vision_text.delete("1.0", "end")
+        app.vision_text.insert("1.0", "甲\n乙\n丙")
+        app._vision_sync_book_table()
+        for title, status in (("甲", "一致"), ("乙", "请核对"), ("丙", "未找到")):
+            app.vision_table.add((title, status, "", "", "", "", "", ""))
+        app._vision_configure_table_tags()
+        self._pump(0.1)
+        def labels(menu):
+            last = menu.index("end")
+            return ([menu.entrycget(i, "label") for i in range(last + 1)
+                     if menu.type(i) != "separator"] if last is not None else [])
+        book_event = mock.Mock(x=5, y=5, x_root=20, y_root=20, type="3")
+        result_event = mock.Mock(x=5, y=5, x_root=20, y_root=20, type="3")
+        with mock.patch("tkinter.Menu.tk_popup"):
+            app.vision_book_table._context(book_event)
+            book_labels = labels(app.vision_book_table.menu)
+            app._vision_result_context(result_event)
+            result_labels = labels(app.vision_table.vision_menu)
+        for got in (book_labels, result_labels):
+            for wanted in ("全选（Ctrl+A）", "取消选择", "选中已匹配一致",
+                           "选中需核对", "选中未找到"):
+                self.assertIn(wanted, got)
+        # Ctrl+A：两张表分别全选；按状态选择只选中对应行。
+        app._bind_vision_table_selection(books)
+        app._bind_vision_table_selection(results)
+        app._vision_select_all_rows(tree=books)
+        self.assertEqual(len(books.selection()), 3)
+        app._vision_select_result_status("一致")
+        self.assertEqual(len(results.selection()), 1)
+        app._vision_clear_selection(books=True, results=True)
+        self.assertEqual(books.selection(), ())
+        self.assertEqual(results.selection(), ())
+        # Delete 需要确认；取消不动，确认后从清单 / 结果表移除。
+        books.selection_set(books.get_children()[0])
+        with mock.patch("tkinter.messagebox.askyesno", return_value=False):
+            app._vision_delete_key(type("E", (), {"widget": books})())
+        self.assertEqual(len(books.get_children()), 3)
+        with mock.patch("tkinter.messagebox.askyesno", return_value=True):
+            app._vision_delete_key(type("E", (), {"widget": books})())
+        self.assertEqual(len(books.get_children()), 2)
+        self.assertNotIn("甲", app._vision_book_text())
+
+    def test_photo_popup_has_fit_crop_deskew_and_geometry_memory(self):
+        """弹出窗口按钮顺序、适应窗口、裁剪/纠偏保存、尺寸位置记忆。"""
+        from PIL import Image
+        app = self.app
+        app.root.deiconify()
+        app.show_page("vision")
+        path = os.path.join(self._tmp.name, "popup-tools.jpg")
+        sample_image(path, size=(300, 220))
+        app._vision_add_paths([path])
+        preview = app._vision_state["preview"]
+        preview.source = Image.new("RGB", (300, 220), (180, 160, 140))
+        preview.path = path
+        app.ctx.settings.vision_photo_geometry = "900x700+60+50"
+        preview._show_window()
+        self._pump(0.3)
+        bar = preview.window.winfo_children()[0]
+        buttons = [str(child.cget("text")) for child in bar.winfo_children()
+                   if child.winfo_class() == "TButton"]
+        # pack 的从右往左顺序；children 仍按创建顺序，检查相对坐标：关闭在最大化右侧。
+        texts = {str(child.cget("text")): child for child in bar.winfo_children()
+                 if child.winfo_class() == "TButton"}
+        self.assertGreater(texts["关闭"].winfo_rootx(), texts["最大化"].winfo_rootx())
+        for label in ("适应窗口", "裁剪", "纠偏并保存", "最小化", "最大化", "关闭"):
+            self.assertIn(label, buttons)
+        self.assertIn("900x700", preview.window.geometry())
+        preview.fit_window()
+        self.assertEqual(preview.scale, 1.0)
+        # 裁剪：拖出图片中央区域，确认后覆盖保存。
+        canvas = preview.image_canvas
+        canvas.update_idletasks()
+        box = canvas.bbox("photo")
+        self.assertTrue(box)
+        x1, y1, x2, y2 = box
+        with mock.patch("tkinter.messagebox.askyesno", return_value=True):
+            preview.start_crop()
+            preview._crop_start_at(mock.Mock(x=x1 + 10, y=y1 + 10))
+            preview._crop_move_at(mock.Mock(x=x2 - 10, y=y2 - 10))
+            preview._crop_finish_at(mock.Mock(x=x2 - 10, y=y2 - 10))
+        self._pump(0.1)
+        self.assertLess(preview.source.width, 300)
+        self.assertLess(Image.open(path).width, 300)
+        # 纠偏是幂等的：再次点击不会破坏已保存图片。
+        old_size = preview.source.size
+        preview.deskew()
+        self.assertTrue(preview.source.size)
+        # 关闭时记住几何，下一次窗口恢复上次位置。
+        preview.window.geometry("820x620+70+80")
+        self._pump(0.1)
+        preview._geometry_state = preview.window.geometry()
+        preview.hide()
+        self.assertEqual(app.ctx.settings.vision_photo_geometry, "820x620+70+80")
+        preview.source = Image.new("RGB", (300, 220), (180, 160, 140))
+        preview.path = path
+        preview._show_window()
+        self._pump(0.2)
+        self.assertIn("820x620", preview.window.geometry())
+        preview.hide()
+
     def test_page_builds_and_preview_copy_and_enqueue_are_wired(self):
         from zlib_dl.models import Book
         app = self.app

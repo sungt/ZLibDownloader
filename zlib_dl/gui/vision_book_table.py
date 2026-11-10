@@ -73,6 +73,8 @@ class VisionBookTable:
         self.tree.bind("<Control-c>", self._copy_selection, add="+")
         self.tree.bind("<Control-C>", self._copy_selection, add="+")
         self.tree.bind("<Return>", lambda event: self._edit_focused(), add="+")
+        # Ctrl/Shift 多选是 Treeview(extended) 默认行为；Ctrl+A / Delete 统一由
+        # VisionMixin._bind_vision_table_selection 绑定两张表，避免重复弹确认框。
         # 与 DataTable._bind_rest 相同的三个绑定：拖分隔线改列宽、拖表头换列序。
         self.tree.bind("<ButtonPress-1>", self._resize_begin, add="+")
         self.tree.bind("<B1-Motion>", self._resize_move, add="+")
@@ -542,8 +544,13 @@ class VisionBookTable:
                          state="normal" if info else "disabled")
         menu.add_command(label="添加书名…", command=self.on_add)
         menu.add_separator()
-        menu.add_command(label="取消选择", command=lambda: self.tree.selection_remove(
-            *self.tree.selection()))
+        append = getattr(self.app, "_vision_append_selection_commands", None)
+        if append is not None:
+            append(menu, books=True)
+        else:
+            menu.add_separator()
+            menu.add_command(label="全选", command=self.select_all)
+            menu.add_command(label="取消选择", command=self.clear_selection)
         try:
             x = getattr(event, "x_root", self.tree.winfo_rootx() + 40)
             y = getattr(event, "y_root", self.tree.winfo_rooty() + 40)
@@ -599,6 +606,34 @@ class VisionBookTable:
 
     def _delete(self, iid):
         if iid not in self._rows:
-            return
+            iid = ""
         chosen = [r for r in self.selected() if r in self._rows]
-        self.on_delete(chosen or [iid])
+        rows = chosen or ([iid] if iid else [])
+        if not rows:
+            return "break"
+        if not messagebox.askyesno(
+                "删除书名", "确定删除选中的 %d 条书名及其匹配结果吗？" % len(rows),
+                parent=self.app.root):
+            return "break"
+        self.on_delete(rows)
+        return "break"
+
+    def select_all(self, event=None):
+        rows = [iid for iid in self.tree.get_children() if iid in self._rows]
+        self.tree.selection_set(*rows)
+        if rows:
+            self.tree.focus(rows[-1])
+        return "break"
+
+    def clear_selection(self, event=None):
+        self.tree.selection_remove(*self.tree.selection())
+        return "break"
+
+    def select_by_status(self, status, event=None):
+        wanted = (status,) if isinstance(status, str) else tuple(status)
+        rows = [iid for iid in self.tree.get_children()
+                if iid in self._rows and str(self._rows[iid].get("status", "")) in wanted]
+        self.tree.selection_set(*rows)
+        if rows:
+            self.tree.focus(rows[-1])
+        return "break"
