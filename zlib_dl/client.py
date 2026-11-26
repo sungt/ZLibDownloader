@@ -23,12 +23,15 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
 from . import config
+from . import web_book
+from . import web_search
 from .challenge import (
     is_bot_protection_response,
     is_challenge_page,
@@ -144,6 +147,15 @@ def _to_int(value: Any) -> int:
         return int(str(value).strip())
     except (TypeError, ValueError):
         return 0
+
+
+def _is_access_denied(exc: BaseException) -> bool:
+    """是否就是“网站把搜索路由关了”的响应：400 + {"success":0,"error":"Access denied"}。
+
+    只认整句匹配：账户被限时服务端会回 "Access denied by policy" 这类带限定的文案，
+    那种情况换网页版也没用，必须原样抛出去。
+    """
+    return re.fullmatch(r"access\s+denied\.?", str(exc or "").strip(), re.IGNORECASE) is not None
 
 
 def mask_secret(value: str, keep: int = 4) -> str:
@@ -270,6 +282,10 @@ class ZLibraryClient:
         self.name = ""
         self.kindle_email = ""
         self._profile_cache: Tuple[float, DownloadLimit] = (0.0, DownloadLimit())
+        # 书目页详情缓存：href → (抓取时间, 解析字段)；见 _book_page_fields()
+        self._book_page_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        # EAPI 搜索被网站关闭的判定有效期；见 search()/_search_via_web()
+        self._eapi_search_blocked_until = 0.0
 
         if proxy:
             self._session.proxies.update({"http": proxy, "https": proxy})
@@ -518,8 +534,12 @@ class ZLibraryClient:
             raise HTTPStatusError(status, final_url, retry_after=_retry_after_seconds(response.headers))
         return payload
 
-    def _html_request(self, method: str, url: str, *, data=None, headers=None):
-        """HTML 请求 + JS 挑战自动求解（移植 Client.get 的有界重试）。"""
+    def _html_request(self, method: str, url: str, *, data=None, headers=None,
+                      allow_redirects: bool = True):
+        """HTML 请求 + JS 挑战自动求解（移植 Client.get 的有界重试）。
+
+        allow_redirects=False 用于只要跳转地址、不想把文件本体读进内存的场合（/dl/{token}）。
+        """
         wait = config.CHALLENGE_RETRY_BASE
         request_headers = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                            "Accept-Encoding": "gzip",
@@ -529,7 +549,8 @@ class ZLibraryClient:
         if headers:
             request_headers.update(headers)
         for attempt in range(1, config.MAX_CHALLENGE_ATTEMPTS + 1):
-            response = self._request(method, url, headers=request_headers, data=data, credentials=False)
+            response = self._request(method, url, headers=request_headers, data=data,
+                                     credentials=False, allow_redirects=allow_redirects)
             body = response.content or b""
             status = response.status_code
             content_type = response.headers.get("Content-Type", "")
@@ -558,6 +579,8 @@ class ZLibraryClient:
             if is_login_page(text) and "/rpc.php" not in url:
                 response.close()
                 raise SessionExpiredError("会话已失效（服务端返回登录页）")
+            if not allow_redirects and 300 <= status < 400:
+                return response
             if status >= 300:
                 response.close()
                 raise HTTPStatusError(status, url)
@@ -693,7 +716,24 @@ class ZLibraryClient:
         if order:
             data.append(("order", str(order)))
 
-        payload = self._eapi_request("POST", config.EAPI_SEARCH_PATH, data=data)
+        if time.time() < self._eapi_search_blocked_until:
+            return self._search_via_web(query, page=page, limit=limit, exact=exact, year_from=year_from,
+                                        year_to=year_to, languages=languages, extensions=extensions,
+                                        order=order)
+
+        try:
+            payload = self._eapi_request("POST", config.EAPI_SEARCH_PATH, data=data)
+        except EAPIError as exc:
+            if not _is_access_denied(exc):
+                raise
+            # 2026-11-25：网站关掉了 EAPI 搜索路由（匿名请求同样被拒），改走网页版；
+            # 记一个期限，期限内不必再白试一次 EAPI。
+            self._eapi_search_blocked_until = time.time() + config.EAPI_SEARCH_BLOCK_TTL
+            log.warning("EAPI 搜索接口被网站关闭（%s），改用网页版搜索", exc)
+            return self._search_via_web(query, page=page, limit=limit, exact=exact, year_from=year_from,
+                                        year_to=year_to, languages=languages, extensions=extensions,
+                                        order=order)
+
         books = [Book.from_api(item, domain=self.domain)
                  for item in (payload.get("books") or []) if isinstance(item, dict)]
         pagination = payload.get("pagination") or {}
@@ -703,6 +743,54 @@ class ZLibraryClient:
         log.debug("搜索「%s」第 %d 页：%d 条结果（共 %s 页）", query, current, len(books), total_pages)
         return SearchPage(books=books, page=current, total_pages=total_pages,
                           total_items=total_items, query=query)
+
+    def _search_via_web(self, query: str, *, page: int, limit: int, exact: bool,
+                        year_from: int, year_to: int, languages: Optional[Sequence[str]],
+                        extensions: Optional[Sequence[str]], order: str) -> SearchPage:
+        """网页版 /s/ 搜索结果。
+
+        网页版每页固定 50 条，不支持 limit；limit 小于 50 时按“全局窗口”换算成网页页抓取，
+        这样第 N 页取到的仍然是第 (N-1)*limit+1 到 N*limit 本，翻页不会跳书。
+        """
+        page = max(1, int(page or 1))
+        limit = max(1, min(50, int(limit or config.SEARCH_PAGE_SIZE)))
+        per_page = config.WEB_SEARCH_PAGE_SIZE
+        first_item = (page - 1) * limit                     # 0 基，本页第一本书的全局序号
+        last_item = first_item + limit - 1
+        first_web_page = first_item // per_page + 1
+        last_web_page = last_item // per_page + 1
+
+        wanted_languages = web_search.web_languages(languages)
+        # 网页版一次只认一个 languages 值；没有语言限制时用一个空占位表示“不带该参数”。
+        requests_languages: List[str] = wanted_languages or [""]
+        books: List[Book] = []
+        seen = set()
+        total_pages = 0
+        for language in requests_languages:
+            for web_page in range(first_web_page, last_web_page + 1):
+                path = web_search.build_search_path(
+                    query, page=web_page, exact=exact, year_from=year_from, year_to=year_to,
+                    languages=[language] if language else [], extensions=extensions, order=order)
+                response = self._html_request("GET", self.domain + path)
+                body = response.content or b""
+                response.close()
+                parsed = web_search.parse_search_page(body.decode("utf-8", errors="replace"),
+                                                      domain=self.domain, query=query)
+                total_pages = max(total_pages, parsed.total_pages)
+                for book in parsed.books:
+                    if book.key in seen:
+                        continue
+                    seen.add(book.key)
+                    books.append(book)
+
+        offset = first_item - (first_web_page - 1) * per_page
+        books = books[offset:offset + limit]
+        pages_for_limit = 0
+        if total_pages:
+            pages_for_limit = max(1, -(-(total_pages * per_page) // limit))
+        log.debug("网页版搜索「%s」第 %d 页：%d 条结果（网页共 %s 页）", query, page, len(books), total_pages)
+        return SearchPage(books=books, page=page, total_pages=pages_for_limit,
+                          total_items=0, received_count=len(books), query=query)
 
     @serialized
     def book(self, book_id: str, book_hash: str = "") -> Book:
@@ -719,6 +807,57 @@ class ZLibraryClient:
         raw.setdefault("id", book_id)
         raw.setdefault("hash", book_hash)
         return Book.from_api(raw, domain=self.domain)
+
+    @serialized
+    def book_from_web(self, book: Book) -> Book:
+        """补全网页版书目详情：抓 /book/{短码}/{slug} 页面解析。
+
+        新后端没有详情 JSON 接口（32 位 termshash 走 /eapi/book/{id}/{hash} 会回
+        Invalid hash），简介、页数、ISBN、评分只能从书目页取。解析到的字段覆盖原值，
+        页面上没有的（简介为空、页数 0）保留搜索结果里已有的内容。
+
+        书目页 100–260 KB，界面里来回点同一本书不必重复抓，按 href 缓存几分钟。
+        """
+        url = _to_text(book.href)
+        if not url:
+            raise ParseError("缺少书目页地址，无法补全详情")
+        fields = self._book_page_fields(url)
+        updates = {key: value for key, value in fields.items() if key in Book.__dataclass_fields__}
+        return replace(book, **updates)
+
+    def _book_page_fields(self, url: str) -> Dict[str, Any]:
+        """抓并解析书目页；带短时缓存，避免反复点击同一本书重复下载整页。"""
+        cached = self._book_page_cache.get(url)
+        if cached and (time.time() - cached[0]) < config.BOOK_PAGE_CACHE_TTL:
+            return dict(cached[1])
+        response = self._html_request("GET", url)
+        body = response.content or b""
+        response.close()
+        fields = web_book.parse_book_page(body.decode("utf-8", errors="replace"), domain=self.domain)
+        if not fields:
+            raise ParseError("书目页没有解析到任何字段")
+        if len(self._book_page_cache) >= config.BOOK_PAGE_CACHE_MAX:
+            self._book_page_cache.clear()
+        self._book_page_cache[url] = (time.time(), dict(fields))
+        return fields
+
+    @serialized
+    def book_detail(self, book: Book) -> Book:
+        """详情统一入口：网页版书目抓页；旧书先走 EAPI，接口不可用时回退抓页。
+
+        EAPI 的详情路由迟早也会跟着下线（搜索已经下过一次），回退能保证旧书详情
+        在接口失效时仍有简介和 ISBN，而不是弹一个“详情请求失败”。
+        """
+        if self._is_web_download_url(book.download_url):
+            return self.book_from_web(book)
+        try:
+            return self.book(book.id, book.hash)
+        except (EAPIError, NetworkError, HTTPStatusError, ParseError, BotProtectionError,
+                SessionExpiredError, ChallengeError, RedirectLoopError) as exc:
+            if not _to_text(book.href):
+                raise
+            log.info("详情接口不可用（%s），回退网页版书目页", exc)
+            return self.book_from_web(book)
 
     @serialized
     def formats(self, book_id: str, book_hash: str) -> List[BookFormat]:
@@ -798,8 +937,49 @@ class ZLibraryClient:
         path = urlparse(url).path
         return path.startswith("/eapi/book/") and path.endswith("/file")
 
+    def _is_web_download_url(self, url: str) -> bool:
+        """是否是网页版卡片上的 /dl/{token}（新后端的新书只有这个入口）。"""
+        if not url or not self._same_host(url):
+            return False
+        return urlparse(url).path.startswith(config.WEB_DOWNLOAD_PREFIX)
+
+    def _resolve_web_download(self, book: Book) -> FileLink:
+        """把 /dl/{token} 换成 CDN 直链。
+
+        实测该地址先回 302 到 dln1.ncdn.ec 的签名地址；这里只要 Location，
+        所以关掉自动跳转，避免把几百 MB 的文件本体读进内存。
+        """
+        url = book.download_url
+        if url and not url.startswith("http"):
+            url = urljoin(self.domain + "/", url)
+        if not url:
+            raise MissingLinkError("网页版书目缺少下载入口")
+        response = self._html_request("GET", url, headers={"Referer": self.domain + "/"},
+                                      allow_redirects=False)
+        status = response.status_code
+        location = response.headers.get("Location") or ""
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        response.close()
+        if 300 <= status < 400 and location:
+            # size 留 0：卡片上的 filesize 是四舍五入的展示值，精确长度以 CDN 的 Content-Length 为准。
+            return FileLink(url=urljoin(url, location), filename=book.title,
+                            extension=book.extension, size=0,
+                            description=book.title, author=book.author)
+        if status == 200 and "text/html" in content_type:
+            # 未登录或会话失效时，站点回的是 HTTP 200 的“Downloading …”登录拦截页，不是文件。
+            # 直接当链接用只会得到“下载内容是网页”，这里明确报会话问题，交给上层换账号/重新登录。
+            raise SessionExpiredError("下载入口要求登录（服务端返回网页），请刷新账户会话")
+        if status == 200:
+            return FileLink(url=url, filename=book.title, extension=book.extension,
+                            size=0, description=book.title, author=book.author)
+        raise DownloadError("下载入口解析失败（HTTP %d）" % status)
+
     @serialized
     def resolve_file_link(self, book: Book) -> FileLink:
+        # 网页版书目（新后端）的 hash 是 32 位 termshash，EAPI 的 /file 会回 “Invalid hash”，
+        # 只能走卡片自带的 /dl/{token}。
+        if self._is_web_download_url(book.download_url):
+            return self._resolve_web_download(book)
         if not book.id or not book.hash:
             raise DownloadError("缺少 id/hash，无法解析下载地址")
         path = config.EAPI_FILE_PATH_FORMAT.format(id=quote(book.id, safe=""), hash=quote(book.hash, safe=""))
@@ -841,7 +1021,10 @@ class ZLibraryClient:
             link = self.resolve_file_link(book)
             url = link.url
             filename = filename or link.filename or book.title
-            expected_size = expected_size or link.size or book.filesize
+            # 网页版卡片的 filesize 是“755 KB”这种四舍五入后的展示值，差几 KB，
+            # 拿来当精确长度校验会让每一本都在收尾时判失败；精确长度交给 CDN 的 Content-Length。
+            approximate = self._is_web_download_url(book.download_url)
+            expected_size = expected_size or link.size or (0 if approximate else book.filesize)
             extension = link.extension or book.extension
         else:
             url = str(target)
@@ -882,8 +1065,10 @@ class ZLibraryClient:
         dest_dir = os.path.abspath(os.path.expanduser(os.path.expandvars(dest_dir)))
         os.makedirs(dest_dir, exist_ok=True)
 
-        if expected_size and not has_enough_space(dest_dir, expected_size):
-            raise DiskSpaceError("目标磁盘剩余空间不足（需要约 %d 字节）" % expected_size)
+        # 空间检查用“估算大小”即可（网页版没有精确字节数时退回卡片上的展示值）。
+        space_needed = expected_size or (book.filesize if book is not None else 0)
+        if space_needed and not has_enough_space(dest_dir, space_needed):
+            raise DiskSpaceError("目标磁盘剩余空间不足（需要约 %d 字节）" % space_needed)
 
         final_path = unique_path(dest_dir, filename)
         part_path = self.partial_path(dest_dir, filename, book=book, transfer_id=transfer_id, url=url)

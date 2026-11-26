@@ -249,3 +249,52 @@ c_token = c + str(i)
 - EAPI 无公开稳定契约：所有调用都要能容忍字段缺失/类型漂移（宽松转换 + 明确错误）。
 - 登录、搜索、下载三条链路必须共用同一个 `ZLibraryClient`，不许 UI 直接发 HTTP。
 - 挑战/ DiamWall 判定保持“窄检测”，避免误报；账号问题与网络问题必须分开处理。
+
+## 11. 2026-11-25：EAPI 搜索被停用，改用网页版 /s/
+
+### 11.1 现象
+
+11-24 起 `POST /eapi/book/search` 开始回答 `400 {"success":0,"error":"Access denied"}`，
+11-23 07:35 还是最后一次正常收录。11-24 全天的 HTTP 403 是另一件事（代理节点 IP 被拦）。
+
+### 11.2 判定依据（同一个出口 IP、同一个 UA 实测）
+
+| 请求 | 结果 |
+|---|---|
+| `GET /eapi/user/profile` | 200，额度正常 |
+| `GET /s/test`（网页版搜索） | 200，218 KB，51 条书目 |
+| `GET /eapi/book/{旧id}/{6位hash}` | 200，旧书详情正常 |
+| `POST /eapi/book/search` | **400 Access denied**（带凭据、不带凭据、三个域名都一样） |
+| `POST /eapi/xxx-nonexistent` | 404 Requested page not found（说明 search 路由存在，是被主动拒绝） |
+| `POST /papi/search/book/total` | 200 `{"totalFound":150}`（新前端接口，匿名可用） |
+
+结论：不是代理、不是账户、不是额度——网站停用了这一个路由。
+
+### 11.3 新后端的三个变化
+
+1. 前端改调 `/papi/*`（`X-Zbackend: v2-02`）；`/papi/search/book/total` 只给总数，`/papi/search/book` 是 404，书目仍由服务端渲染在 `/s/` 页面里。
+2. 书目元素变成 `<z-bookcard id termshash href download language year extension filesize rating quality>`，标题/作者在 `<div slot="title|author">`，封面在 `<img data-src>`。分页在页尾 `pagerOptions.pagesTotal / pageCurrent`。
+3. 下载入口变成卡片上的 `/dl/{token}`：带 `c_token` 请求会 302 到 `dln1.ncdn.ec` 的签名直链。用 32 位 `termshash` 去请求 `/eapi/book/{id}/{hash}` 会回 `400 Invalid hash`。
+
+### 11.4 现有实现
+
+- `zlib_dl/web_search.py`：纯解析（`parse_books` / `parse_pager` / `build_search_path`），不发请求。
+- `ZLibraryClient.search()`：先试 EAPI，命中“整句 Access denied”才回退网页版，并记 30 分钟冷却；`Access denied by policy` 这类带限定的文案照旧抛出。
+- 网页版每页固定 50 条，`limit` 小于 50 时按全局窗口换算网页页码，翻页不跳书。
+- 网页版一个 `languages` 参数只认一个值（重复传只取最后一个），`chinese` 已涵盖简繁，所以简繁合并成一次请求。
+- `probe_search_api` 见到这条 400 判定为 `search_closed`（`ok=True`），避免把整站域名误判为不可用。
+
+### 11.5 新书详情页（2026-11-26 补）
+
+书目页 `/book/{短码}/{slug}` 是唯一能拿到新书详情的地方，信息分两处：
+
+- `<script type="application/ld+json">` 里 `@type=Book`：简介、作者、出版社、ISBN、
+  `numberOfPages`、`datePublished`、`inLanguage`、`review.reviewRating.ratingValue`、
+  300px 封面。注意作者名可能被模板包成 `{范文澜}`，要剥掉花括号。
+- `bookProperty property_<键>`：年、版次、出版社、语言、文件（`EPUB, 13.48 MB`）。
+- 下载按钮 `.dlButton` 的 href 是 `/dl/{token}`，**比搜索卡片上的新**，打开详情时顺带刷新。
+
+坑：`numberOfPages` 可能是 0、`description` 可能是空串（大量用户上传本如此）。
+合并时只覆盖有值的字段，否则会把搜索结果里的信息清空。
+
+实现：`zlib_dl/web_book.py` 纯解析，`ZLibraryClient.book_from_web()` 抓页并 merge。

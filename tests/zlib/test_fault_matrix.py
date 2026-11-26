@@ -132,6 +132,15 @@ class FunctionalProbeTest(unittest.TestCase):
         self.assertTrue(probe.ok)
         self.assertEqual(probe.book_count, 0)
 
+    def test_closed_search_route_keeps_domain_usable(self):
+        """2026-11-25：EAPI 搜索被停用，域名仍然是好的，不能因此熔断所有节点。"""
+        session = FakeSession()
+        session.add_json("POST", "/eapi/book/search", {"success": 0, "error": "Access denied"}, status=400)
+        probe = probe_search_api("https://zlib.bz", session=session, timeout=1)
+        self.assertTrue(probe.ok, "搜索路由被关闭不代表域名不可用")
+        self.assertEqual(probe.kind, "search_closed")
+        self.assertIn("网页版", probe.detail)
+
     def test_dynamic_domain_becomes_trusted_only_after_search_verification(self):
         failing = FakeSession()
         failing.add("POST", "/eapi/book/search", html_response(LOGIN_PAGE))

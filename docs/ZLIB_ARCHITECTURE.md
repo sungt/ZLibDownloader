@@ -442,10 +442,21 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
   只查新增书名。`_bind_vision_table_selection()` 给两个 Treeview 绑定 Ctrl+A / Delete；
   `_vision_append_selection_commands()` 在每次重建右键菜单时追加全选、取消和按状态选择，
   `_vision_delete_selected_results(confirmed=...)` 与 `VisionBookTable._delete()` 都先 askyesno。
-- 大图编辑：`vision_photo_geometry` 保存 `WxH+X+Y`，`_remember_geometry/_save_geometry`
-  在 Configure / hide 时写回；`fit_window()` 重置基础倍率，`start_crop()` 进入拖框模式，
-  `_crop_finish_at()` 把画布坐标换算回原图像素并确认保存；`deskew()` 在 ±8° 内用
-  行投影方差选角，`_save_current_image()` 覆盖原文件后刷新缩略图缓存与大图。
+- 交互裁剪 / 纠偏：`_preview_source()` 按 `_deskew_angle` 缓存旋转图，只用于显示；
+  `_draw_crop_overlay()` 画暗色外框、裁剪边界和四个边手柄，`_crop_hit()` 区分
+  左 / 右 / 上 / 下 / 整体移动，初始 `_crop_rect` 为整幅图、不预先缩进；
+  `_crop_drag_move()` 把画布位移换算成原图像素。左键只调整裁剪框，
+  `_right_pan_start/_move` 在裁剪模式下用右键平移图片并同步重画外框；
+  四个 Spinbox 分别控制同一 `_crop_rect`。纠偏时 `_deskew_drag_start/_move` 把按住
+  图片的切线方向拖动换算成角度并同步数值框 / 滑块，`_schedule_preview_render()` 合并重画。
+  `save_crop()` / `save_deskew()` 都先 askyesno，确认后才把预览结果赋给 `source`，
+  再由 `_save_current_image()` 覆盖原文件并刷新缩略图缓存。
+- 大图窗口：`vision_photo_geometry` 保存 `WxH+X+Y`，`_remember_geometry/_save_geometry`
+  在 Configure / hide 时写回；`fit_window()` 重置基础倍率。`<Double-Button-1>` 经
+  `_schedule_maximize_toggle()` 在最大化 / 还原之间切换。Windows 上 `wm transient`
+  会把顶层窗口装饰成无最大化 / 最小化的工具窗口，所以预览窗口不用 transient；
+  `_restore_native_window_buttons()` 清掉 WS_POPUP / owner 并恢复 WS_MAXIMIZEBOX、
+  WS_MINIMIZEBOX，使系统标题栏按钮可用。关闭交给标题栏、Esc 或点击窗口外。
 - 行底色与悬停：`_vision_configure_table_tags()` 给每张照片的分组标签只配来源文字色，
   不再配 `background`；普通行因此保持 `Treeview` 自己的 surface。选中由
   `VisionBooks.Treeview` / `VisionResults.Treeview` 的 `style.map` 处理，聚焦照片与 `<Motion>`
@@ -476,3 +487,72 @@ API Key 不进入 `logs/`、`data_tools.create_backup()` 与 `diagnostic_summary
   结果表来源标签，以及手工编辑清单仍驱动匹配。后续三批新增：滚轮真正改变位图尺寸 / 点窗口外关闭、
   书名清单表格列与右键复制、无结果行右键菜单；清空确认 / 恢复、列宽拖动与持久化、弹出窗口
   最大化最小化、滚轮调整缩略图大小；文字随宽度自适应、编辑书名后只重新匹配选中行、两表选中样式。
+
+## 22. v1.36.0–1.36.1 书单找书（文件文本 → 本地候选 + AI 核对 → 逐本匹配）
+- `booklist_extract.py` 只做本地文本提取：PyMuPDF（`fitz`，备选 `pypdf`）读 PDF 文字层；
+  OOXML DOCX / XLSX 与 ODT / ODS 用 `zipfile + ElementTree`；旧 `.doc` 优先 Word COM，
+  无 COM 时取 WordDocument 流里的 Unicode 片段；旧 `.xls` 从 BIFF LABEL 记录抽字符串；
+  CSV / TSV / HTML / JSON / EPUB / TXT 分别按格式清洗。扫描版 PDF 无文字层时明确报错，
+  不把空清单当成「没有书」。`build_document()` 统一返回 `BooklistDocument`，`chunk_text()`
+  按段落切到约 12k 字并保留少量重叠，超长文档 `_focus_text()` 选书目线索最密的窗口。
+- `booklist_ai.py` 复用 `BookVisionService._post()` / `_message_fields()` / `_json_from_text()`
+  的凭据、代理、脱敏日志、JSON 模式与中转站兼容重试，但只发送文字。`BOOKLIST_PROMPT`
+  要求从书名号、编号书单、表格列、作者书名组合、裸书名和古籍里抽书，排除文章标题、
+  出版社、视频 / 播客 / 电视剧、日期、评分与正文句子，并给 `evidence` 原文片段。
+  `parse_chunk_books()` 复核书名或 evidence 是否出现在原文，过滤方括号中的视频节目；
+  `recognize_document()` 逐段请求、跨 `(title, author)` 去重，单段失败不影响其它段。
+- `gui/booklist_view.py` 新增 `BooklistMixin` 与 `pages.PAGES` 的 `booklist` 页：可编辑原文、
+  AI 提取出的书名清单和 Z-Library 匹配结果表三段。沿用 `title_match.match_titles()`、
+  `SearchService`、格式偏好、勾选下载 / 待开始队列 / 暂存；`FlowToolbar` 保证 1024×640
+  最小窗口下所有按钮可见。主窗口 `smart_paste()` 对大段荐书文章 / 阅读记录自动转到本页。
+- AI 配置仍由 `Settings.vision_*` / `vision_profiles` 提供，设置页「AI 识别」同时说明
+  图片找书与书单找书共用；密钥仍只经 `ConfigManager.vision_api_key()` 读取，不写日志 /
+  备份 / 诊断包。`BooklistAIService` 懒加载并挂在 `AppContext.booklist_ai`，不新增数据库字段。
+- v1.36.1 召回修复：`extract_title_candidates()` 是「召回保险」：书名号、
+  《N. 作者《书名》》编号条目、英文引用格式 `Author. Title. Publisher. Year.` 三类信号
+  在本地抽候选（`_author_before` 去国籍 / 角色词，`_english_title` 保护 `John D.` 这类缩写、
+  过滤出版社与 Editors、区分作者 / 标题）。`recognize_document()` 把候选按条目写入提示词，
+  要求模型逐条核对并返回 `rejected`，再合并「AI 结果 ∪ 未被拒绝的候选」；`_same_title()`
+  把副标题简写 / 全称视为同一本（编号不同不算），原文全称优先并补作者。
+  分块 4000 字、`max_tokens=8192`；`finish_reason=length` 触发 `_split_chunk()` 递归切半重试
+  （上限 3 层），仍失败或 HTTP 报错时直接用该段候选兜底。单段失败不再整份失败。
+  实测 `H:\李录推荐阅读.pdf`：本地候选 142 条；模型每段只回 3 本时最终仍得 144 本。
+- 清单表格：`gui/booklist_table.py` 的 `BooklistBookTable` 用 Treeview 显示「序号 / 书名 / 作者」，
+  序号由 `set_rows()` 按当前顺序从 1 编号；双击 / 回车调用 `_booklist_edit_row()`，右键菜单提供
+  复制、编辑、删除（先确认）、添加、重新匹配。隐藏的 `booklist_books_text`（Text）仍是唯一数据源，
+  `_booklist_sync_table()` 在每次写入后重建表格；编辑 / 删除会同步作废旧匹配行。
+- 布局：`booklist_side_panes`（水平 `PanedWindow`）把 ① 原文与 ② 提取清单左右并列，
+  分隔条比例存 `Settings.booklist_text_ratio`（0.25–0.75），恢复用有界重试避免后台轮询。
+- 回归：`tests/zlib/test_booklist.py` 覆盖 PDF / DOCX / XLSX / TXT / CSV / HTML / JSON
+- v1.36.3 修复「只匹配 200 本」：`title_match.parse_title_list()` 原来内置 `MAX_BATCH = 200`，
+  解析到 200 条就 `break`，`gui/booklist_view.py` 的 `_booklist_items()` 拿到的待匹配清单被静默
+  截断——界面显示「识别 1105 本」，匹配却只有「完成 200 / 200」。现在解析默认返回全部书名，
+  需要限额时由调用方显式传 `limit=`（不再有静默丢弃）。上千本的书单要跑很久，
+  `booklist_start_match()` 会跳过已出结果的书名（中途「停止」后再点「开始匹配」只补没查过的），
+  进度区显示「已用 / 预计还需」；匹配中只更新当前行的勾选标记，不再逐行全表 `sync()`。
+  同时修正等待行的列错位：`DataTable` 的「选择」列由 `set()` 自动补，`add()` 现在传其余 8 列，
+  未查到的一行也显示书名（`_booklist_finished()` 按「结果」列判断是否已查过）。
+  匹配行的键改为「书名 + 作者」（`_booklist_key()`）：同名不同书各占一行；`_booklist_show_books()`
+  也按同一键去重，避免提取清单按书名去重时白丢书。
+- 匹配结果表加「序号」列（`_booklist_renumber()` 按当前顺序重排，追加 / 续跑时接着往下编）。
+  表格底部留白来自 `DataTable._snap_rows()` 只绑了 `<Configure>`：页面重新 pack、批量加行时
+  没收到 Configure 就不再按高度对齐。现在另绑 `<Map>`、在 `add()` / `delete()` / `clear()` 后调度，
+  并提供 `refresh_layout()`（`_on_show_booklist()` 与匹配结束时调用，进度每 25 条也调一次）。
+  文本提取、分块重叠与长度上限、提示词证据约束、裸书名保留 / 视频节目与无证据臆造过滤、
+  分段去重、FakeSession 复用凭据和 GUI 提取 → 可编辑清单 → 匹配表 / 复制 / 清空。
+
+## 23. v1.37.0 识别历史（图片找书 / 书单找书共用）
+- 存储：`zlib_dl/db.py` 新增表 `recognition_history(id, kind, title, source, books, count, created_at)`
+  与索引；只新增表，不改 `SCHEMA_VERSION`，旧版程序仍能打开同一数据库。`books` 为 JSON 数组，
+  元素只含 `title / author / confidence / source / path`——不存图片、原文、书名以外的请求内容或凭据。
+  `save_recognition()` 写入后按 `kind` 只保留最近 100 条（默认 `keep=100`），避免无限增长。
+- 写入点：`gui/booklist_view.py` 在 AI 提取与本地候选兜底完成后各存一条（`_booklist_save_history()`，
+  标题取文件名，多份写「等 N 份」）；`gui/vision_view.py` 在识别完成且确有新增时存一条
+  （`_vision_save_history()`，标题「N 张照片：第一张 等」，来源记录各照片文件名）。
+  写库失败只记日志，不影响识别结果与后续匹配。
+- 载入：共用 `gui/recognition_history.py` 的 `show_recognition_history()` 对话框（时间 / 来源 / 本数，
+  加载 / 追加 / 删除）。书单找书「加载」替换清单并清空旧匹配表；图片找书把历史书名挂在
+  `state["results"][""]`，在清单里显示为「── 历史记录：N 本 ──」分组，与照片分组互不干扰，
+  `_vision_items()` 仍按纯书名行参与匹配。重复书名按「书名 + 作者」去重，不重复列出。
+- 兼容：历史记录随 `zlibrary.db` 一起进入数据备份与恢复；旧备份恢复后由 `_ensure_schema()`
+  自动建表。GUI 回归见 `tests/zlib/test_recognition_history.py` 与两个页面的载回用例。

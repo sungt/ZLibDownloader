@@ -10,8 +10,8 @@ from __future__ import annotations
 import os
 
 APP_NAME = "ZLibraryDownloader"
-APP_VERSION = "1.35.0"
-BUILD_DATE = "2026-11-09"
+APP_VERSION = "1.37.2"
+BUILD_DATE = "2026-11-26"
 
 # 参考项目 client.go 的固定 UA（EAPI 与网页请求共用的默认值）。
 DEFAULT_USER_AGENT = (
@@ -59,6 +59,14 @@ RPC_LOGIN_PATH = "/rpc.php"
 
 # 会话失效检测：Z-Library 在会话过期时用 HTTP 200 返回登录页。
 LOGIN_PAGE_MARKER = 'id="loginForm"'
+
+# —— 网页版备用通道（2026-11-25 起 EAPI 搜索被网站关闭后启用）——
+# 实测：新后端把书目渲染成 <z-bookcard>，搜索入口是 /s/，下载入口是 /dl/{token}（302 跳 CDN）。
+WEB_SEARCH_PATH = "/s/"
+WEB_DOWNLOAD_PREFIX = "/dl/"
+WEB_SEARCH_PAGE_SIZE = 50        # 网页版固定每页 50 条，不受 limit 参数影响
+# 判定“EAPI 搜索被关闭”后，多久之内不再白试一次 EAPI 搜索（秒）。
+EAPI_SEARCH_BLOCK_TTL = 1800
 
 # —— 网络参数 ——
 DEFAULT_TIMEOUT = 30.0            # API 请求总超时（秒）
@@ -147,6 +155,8 @@ MAX_FILENAME_LENGTH = 150        # Windows 扩展名之外的主干上限（字�
 SEARCH_CACHE_TTL = 300           # 搜索结果短时缓存（秒）
 PROFILE_CACHE_TTL = 120          # 账户 Profile 短时缓存（秒）
 DOMAIN_CACHE_TTL = 600           # 域名探测结果缓存（秒）
+BOOK_PAGE_CACHE_TTL = 300        # 书目页详情缓存（秒）；界面反复点同一本书不必重复抓 100KB+ 页面
+BOOK_PAGE_CACHE_MAX = 64         # 详情缓存条数上限，超出整体清空（书目页字段小，不需要精细淘汰）
 
 
 def user_data_root() -> str:

@@ -198,10 +198,15 @@ class ButtonAuditTest(unittest.TestCase):
                         self._pump(.03)
                         return button.winfo_ismapped()
 
-                    # 机器忙时滚动和几何更新会晚一拍，重滚到可见为止（断言不放宽）
-                    self._wait_until(reveal, timeout=3.0)
+                    # 机器忙时滚动和几何更新会晚一拍，重滚到可见为止（断言不放宽）。
+                    # 空状态按钮等异步重建控件时，再给一次重排 + 重滚的机会。
+                    if not self._wait_until(reveal, timeout=3.0):
+                        self.root.update_idletasks()
+                        self._wait_until(reveal, timeout=3.0)
                 self.show_test_window()
-                self.assertTrue(button.winfo_ismapped(), label)
+                self.assertTrue(self._wait_until(
+                    lambda: bool(button.winfo_exists() and button.winfo_ismapped()), timeout=3.0),
+                    label)
                 self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), right, label)
                 self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom, label)
             for key, nav in self.app._nav_buttons.items():
@@ -474,7 +479,7 @@ class ButtonAuditTest(unittest.TestCase):
         self.prepare_mocks()
         book = Book(id="123", hash="abc", title="详情书", extension="epub")
         client = mock.Mock()
-        client.book.return_value = book
+        client.book_detail.return_value = book
         with mock.patch.object(self.ctx.search, "client_for", return_value=client):
             self.app.show_book_detail_dialog(book)
             self._pump(0.3)

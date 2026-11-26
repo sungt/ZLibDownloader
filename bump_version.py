@@ -151,6 +151,34 @@ def bump(version: str, build_date: str, root: str = ROOT) -> None:
     print("请运行 python -m unittest tests.zlib.test_release 校验一致性。")
 
 
+def missing_highlights(version: str) -> bool:
+    """新版本是否还没在 zlib_dl/gui/highlights.py 里配“本次更新亮点”。
+
+    没配不会报错，但 test_first_run_highlights 会失败（弹窗直接返回 None），
+    升版本时先提醒一句，省得等到跑全量测试才发现。
+    """
+    try:
+        text = read_bytes(ROOT, "zlib_dl", "gui", "highlights.py").decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return ('"%s":' % version) not in text
+
+
+def release_notes_not_opened(build_date: str) -> bool:
+    """更新记录是否还没为新版本另起一条。
+
+    bump 只把首行的版本号替换掉，日期仍是上一版的；若直接去写条目，
+    上一版的标题会被覆盖，两条不同版本的更新就挤在同一个标题下（真实发生过）。
+    首行日期对不上本次构建日期，就说明还没“另起一条”。
+    """
+    try:
+        text = read_bytes(ROOT, "docs", "更新记录.txt").decode("utf-8-sig", errors="replace")
+    except OSError:
+        return False
+    first_line = text.splitlines()[0] if text.strip() else ""
+    return build_date not in first_line
+
+
 def main(argv) -> int:
     args = [a for a in argv[1:] if a != "--check"]
     if "--check" in argv[1:]:
@@ -162,6 +190,12 @@ def main(argv) -> int:
     version = args[0]
     build_date = args[1] if len(args) > 1 else datetime.date.today().isoformat()
     bump(version, build_date)
+    if missing_highlights(version):
+        print("提醒：zlib_dl/gui/highlights.py 还没有 %s 的“本次更新亮点”，"
+              "补上之前 test_first_run_highlights 会失败。" % version)
+    if release_notes_not_opened(build_date):
+        print("提醒：docs/更新记录.txt 首行日期还不是 %s，说明还没为新版本另起一条；"
+              "直接往下写会把上一版的标题覆盖掉。" % build_date)
     return 0
 
 

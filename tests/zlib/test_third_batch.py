@@ -488,7 +488,7 @@ class ThirdGuiTest(unittest.TestCase):
     def test_details_formats_fail_safely_and_selected_version_is_explicit(self):
         self.prepare_mocks()
         client = mock.Mock()
-        client.book.side_effect = RuntimeError('offline')
+        client.book_detail.side_effect = RuntimeError('offline')
         client.formats.return_value = [BookFormat(id='2', hash='b', extension='pdf', filesize=123)]
         with mock.patch.object(self.ctx.search, 'client_for', return_value=client):
             self.app.show_book_detail_dialog(Book(id='1', hash='a', title='full title', extension='epub'))

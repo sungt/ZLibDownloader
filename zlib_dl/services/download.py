@@ -407,6 +407,9 @@ class DownloadManager(DownloadControlsMixin):
             total=book.filesize,
             source=source,
             cover=book.cover,
+            # 新后端的书只有卡片自带的 /dl/{token} 能下载（hash 是 32 位 termshash，EAPI 不认），
+            # 必须随任务存下来，否则重建 Book 时丢了这个入口就下不了。
+            download_url=book.download_url,
             download_mode=self.settings.download_mode,
             status=TaskStatus.WAITING.value,
             created_at=_now(),
@@ -752,6 +755,7 @@ class DownloadManager(DownloadControlsMixin):
 
         book = Book(id=task.book_id, hash=task.book_hash, title=task.title, author=task.author,
                     language=task.language, extension=task.extension, filesize=task.filesize,
+                    download_url=task.download_url,
                     md5=task.md5 if (task.book_id, task.book_hash) == (
                         task.requested_book_id or task.book_id, task.requested_book_hash or task.book_hash) else "")
         try:
@@ -761,7 +765,11 @@ class DownloadManager(DownloadControlsMixin):
             preference = ["EPUB"] + [p for p in settings.format_preference or () if str(p).upper() != "EPUB"]
             if mode == "epub_only":
                 preference = ["EPUB"]
-            if mode != "selected" and not (mode == "epub_only" and task.extension.lower() == "epub"):
+            # 网页版书目（卡片 /dl/{token}）没有多格式接口，硬查只会白拿一个 Invalid hash，
+            # 直接用卡片上标注的版本下载。
+            web_entry = config.WEB_DOWNLOAD_PREFIX in str(task.download_url or "")
+            if (mode != "selected" and not web_entry
+                    and not (mode == "epub_only" and task.extension.lower() == "epub")):
                 chosen = client.choose_format(task.book_id, task.book_hash, preference,
                                               fallback_extension=task.extension)
                 if chosen.id and chosen.hash and (chosen.id, chosen.hash, chosen.extension) != (
@@ -792,6 +800,8 @@ class DownloadManager(DownloadControlsMixin):
                 changed = (book.id, book.hash, book.extension) != (task.book_id, task.book_hash, task.extension)
                 self.queue.update(task.id, book_id=book.id, book_hash=book.hash, extension=book.extension,
                                   filesize=book.filesize, total=book.filesize or task.total,
+                                  # 换了版本，卡片上的 /dl/{token} 就作废了
+                                  download_url="" if changed else task.download_url,
                                   downloaded=0 if changed else task.downloaded)
 
             log.info("开始下载：%s", task.title or task.book_id)

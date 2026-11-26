@@ -42,7 +42,7 @@ class DetailConvertTest(unittest.TestCase):
 
     def open(self, full):
         client = mock.Mock()
-        client.book.return_value = full
+        client.book_detail.return_value = full
         with mock.patch.object(self.ctx.search, "client_for", return_value=client):
             self.app.show_book_detail_dialog(Book(id=full.id, hash=full.hash, title=full.title, extension="epub"))
             self._pump(0.3)

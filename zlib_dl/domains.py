@@ -62,6 +62,9 @@ MAX_PROBE_BODY = 64 * 1024
 SEARCH_PROBE_QUERY = "history"
 # 服务端对探测词本身的拒绝：接口是活的，只是不接受这个词，不能据此判定域名不可用。
 _QUERY_REJECTED_MARKERS = ("search query is incorrect", "query is too short", "query is incorrect")
+# 2026-11-25：网站停用 EAPI 搜索后，这条路由对所有人回 400 {"success":0,"error":"Access denied"}。
+# 域名本身是好的（网页版 /s/ 正常），只是搜索换了通道，不能因此把域名判成不可用。
+_SEARCH_CLOSED_MARKERS = ("access denied",)
 SEARCH_PROBE_LIMIT = 1              # 只取 1 条，尽量少占用服务器带宽
 DEFAULT_PROBE_JITTER = 0.25         # 批量探测前的随机抖动，避免同时打满所有域名
 
@@ -125,7 +128,7 @@ class SearchProbe:
     domain: str = ""
     ok: bool = False
     status: int = 0
-    kind: str = ""            # ok / http_error / tls / network / proxy / login_page / challenge / diamwall / bad_json / protocol / eapi_error
+    kind: str = ""            # ok / search_closed / http_error / tls / network / proxy / login_page / challenge / diamwall / bad_json / protocol / eapi_error
     detail: str = ""
     latency_ms: int = 0
     book_count: int = 0
@@ -419,6 +422,14 @@ def _query_rejected(text: str) -> bool:
     return any(marker in lowered for marker in _QUERY_REJECTED_MARKERS)
 
 
+def _search_closed(text: str) -> bool:
+    """响应是否为“搜索路由被关闭”（EAPI 停用，但域名可用）。"""
+    lowered = (text or "").lower()
+    if not lowered.lstrip().startswith("{"):
+        return False
+    return any(marker in lowered for marker in _SEARCH_CLOSED_MARKERS)
+
+
 def probe_search_api(domain: str, *, proxy: str = "", timeout: float = PROBE_TIMEOUT,
                      session=None, query: str = SEARCH_PROBE_QUERY,
                      cancel_event: Optional[threading.Event] = None) -> SearchProbe:
@@ -474,6 +485,11 @@ def probe_search_api(domain: str, *, proxy: str = "", timeout: float = PROBE_TIM
             return probe
         if is_login_page(text):
             probe.kind, probe.detail = "login_page", "HTTP %d 返回登录页，不能判定搜索接口可用" % probe.status
+            return probe
+        if probe.status == 400 and _search_closed(text):
+            # 域名活着，只是搜索接口被网站停了；客户端会自动改走网页版 /s/。
+            probe.ok, probe.kind = True, "search_closed"
+            probe.detail = "搜索接口已停止服务（HTTP 400 Access denied），改走网页版搜索"
             return probe
         if probe.status == 400 and _query_rejected(text):
             probe.ok, probe.kind = True, "ok"

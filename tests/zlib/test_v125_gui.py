@@ -78,7 +78,7 @@ class V125GuiTest(unittest.TestCase):
         full = Book(id="1", hash="a", title="士变", author="罗志田", publisher="生活·读书·新知三联书店", year="2020",
                     isbn="9787108000000", pages="320", extension="epub", filesize=2 * 1024 * 1024)
         client = mock.Mock()
-        client.book.return_value = full
+        client.book_detail.return_value = full
         with mock.patch.object(self.ctx.search, "client_for", return_value=client):
             self.app.show_book_detail_dialog(Book(id="1", hash="a", title="士变", extension="epub"))
             self._pump(0.3)

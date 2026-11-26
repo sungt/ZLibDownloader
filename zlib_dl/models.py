@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Dict, List
+from urllib.parse import urljoin
 
 from . import config
 
@@ -155,6 +156,35 @@ class Book:
             pages=_text(raw.get("pages")),
             rating=_text(raw.get("interestScore")),
             quality=_text(raw.get("qualityScore")),
+        )
+
+    @classmethod
+    def from_web(cls, raw: Dict[str, Any], *, domain: str = "") -> "Book":
+        """映射网页版 /s/ 页面的 <z-bookcard> 卡片。
+
+        与 EAPI 的两点差异必须保留：hash 是 32 位 termshash（EAPI 的 /file 不认），
+        下载入口是卡片自带的 /dl/{token}，所以 download_url 直接指向它，
+        不能再像 from_api 那样拼 /eapi/book/{id}/{hash}/file。
+        """
+        href = _text(raw.get("href"))
+        download = _text(raw.get("download"))
+        return cls(
+            id=_text(raw.get("id")),
+            hash=_text(raw.get("hash")),
+            title=_text(raw.get("title")),
+            author=_text(raw.get("author")),
+            publisher=_text(raw.get("publisher")),
+            year=normalize_year(raw.get("year")),
+            language=_text(raw.get("language")),
+            extension=_text(raw.get("extension")).lower(),
+            filesize=_int(raw.get("filesize")),
+            filesize_string=_text(raw.get("filesize_string")),
+            cover=_text(raw.get("cover")),
+            href=urljoin(domain + "/", href) if domain and href else href,
+            download_url=urljoin(domain + "/", download) if domain and download else download,
+            isbn=_text(raw.get("isbn")),
+            rating=_text(raw.get("rating")),
+            quality=_text(raw.get("quality")),
         )
 
 
@@ -525,6 +555,8 @@ class Settings:
     cover_grid_geometry: str = ""   # 封面墙弹窗尺寸与位置，WxH+X+Y
     library_groups_geometry: str = ""  # 分组浏览弹窗尺寸与位置，WxH+X+Y
     downloaded_files_geometry: str = ""  # “已下载的文件”弹窗尺寸与位置，WxH+X+Y
+    recognition_history_image_geometry: str = ""     # 识别历史（图片找书）弹窗尺寸与位置
+    recognition_history_booklist_geometry: str = ""  # 识别历史（书单找书）弹窗尺寸与位置
     filename_template: str = ""     # 文件命名模板，空 = 网站原文件名；见 naming.py
     search_group_versions: bool = False  # 搜索结果合并同书不同文件
     search_only_undownloaded: bool = False  # 搜索结果只看未下载（隐藏已有下载记录的书）
@@ -567,6 +599,7 @@ class Settings:
     vision_preview_width: int = 270
     vision_top_ratio: float = 0.36
     vision_photo_geometry: str = ""       # 大图预览弹窗尺寸与位置，WxH+X+Y
+    booklist_text_ratio: float = 0.56     # 「书单找书」左右并列：原始书单栏宽度占比（0.25–0.75）
     queue_status_filter: str = "全部"   # 下载队列状态筛选，重进页面/重启后保留
     queue_year_filter: str = "全部"     # 下载队列年份筛选
     # 各列表每页条数，见 config.PAGE_SIZE_*；键：search / newbooks / history / library
@@ -717,6 +750,11 @@ class Settings:
         except (TypeError, ValueError):
             ratio = 0.36
         data["vision_top_ratio"] = max(0.20, min(0.80, ratio))
+        try:
+            ratio = float(data.get("booklist_text_ratio", 0.56))
+        except (TypeError, ValueError):
+            ratio = 0.56
+        data["booklist_text_ratio"] = max(0.25, min(0.75, ratio))
         for key in ("recent_searches", "saved_searches"):
             if not isinstance(data.get(key), list):
                 data[key] = []

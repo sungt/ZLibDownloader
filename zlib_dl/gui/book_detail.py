@@ -309,7 +309,9 @@ def show_detail(host, book):
     dialog._download_controls = download_controls
     def work():
         try:
-            full = host.ctx.search.client_for().book(book.id, book.hash)
+            client = host.ctx.search.client_for()
+            # 统一入口：网页版书目抓页，旧书先走 EAPI、失败再回退抓页（见 client.book_detail）
+            full = client.book_detail(book)
             if not isinstance(full, Book):
                 raise ValueError('详情响应无效')
             for name in ('id', 'hash', 'title', 'author', 'language', 'extension', 'filesize', 'cover', 'href'):
