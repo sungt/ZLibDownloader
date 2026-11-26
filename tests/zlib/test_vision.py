@@ -616,6 +616,116 @@ class VisionGuiTest(unittest.TestCase):
         self.assertEqual(app._vision_state["mapping"], {})
         self.assertEqual(app.vision_add_var.get(), "选择图片…")
 
+    def test_recognition_is_saved_to_history_and_loads_back(self):
+        """图片识别完成自动存历史；清空后能载回书名清单（没有照片也能看/匹配）。"""
+        app = self.app
+        app.show_page("vision")
+        app.ctx.settings.vision_auto_match = False
+        path = os.path.join(self._tmp.name, "shelf.jpg")
+        sample_image(path, size=(900, 500))
+        app._vision_add_paths([path])
+        with mock.patch.object(app.ctx.vision, "has_api_key", return_value=True), \
+                mock.patch.object(app.ctx.vision, "recognize",
+                                  return_value=[vision.DetectedBook(title="民主", author="某人")]):
+            app.vision_recognize()
+            self.assertTrue(self._wait_until(lambda: "民主" in app.vision_text.get("1.0", "end"),
+                                             timeout=6))
+        records = app.ctx.db.recognition_history("image")
+        self.assertEqual(len(records), 1, "识别完成要自动存一条历史")
+        self.assertIn("shelf.jpg", records[0]["title"])
+        # 匹配一次，验证结果表也会补写进同一条历史。
+        from zlib_dl.models import Book, SearchPage
+        with mock.patch.object(app.ctx.search, "search", return_value=SearchPage(books=[
+                Book(id="7", hash="h", title="民主", author="某人", extension="epub")])):
+            app.vision_start_match(incremental=True)
+            self.assertTrue(self._wait_until(lambda: not app._vision_state["running"], timeout=6))
+            self._pump(0.2)
+        self.assertEqual(len(app.ctx.db.recognition_history("image")), 1, "补写不应新增记录")
+        record = app.ctx.db.load_recognition(records[0]["id"])
+        self.assertEqual(len(record["payload"].get("images") or ()), 1, "照片副本要一起存")
+        self.assertEqual(len(record["payload"].get("rows") or ()), 1, "匹配结果要一起存")
+        app.vision_clear(confirmed=True)
+        self.assertEqual(app._vision_state["detected"], [])
+        self.assertEqual(app._vision_state["paths"], [])
+        app._vision_load_history(record)
+        text = app.vision_text.get("1.0", "end")
+        self.assertIn("民主 / 某人", text)
+        self.assertEqual(len(app._vision_state["paths"]), 1, "照片要随历史一起恢复")
+        restored_photo = app._vision_state["paths"][0]
+        self.assertTrue(os.path.isfile(restored_photo), "恢复的照片副本应落盘")
+        self.assertIn("recognition", restored_photo)
+        iid = app.vision_table.tree.get_children()[0]
+        self.assertEqual(app.vision_table.tree.set(iid, "result"), "一致")
+        self.assertEqual(app.vision_table.tree.set(iid, "title"), "民主")
+        self.assertIn(iid, app.vision_table.tree.selection(), "勾选状态要恢复")
+        self.assertTrue(app._vision_state["mapping"].get(iid), "书目要能重新入队")
+        dialog = app.vision_open_history()
+        self.assertTrue(dialog.winfo_exists())
+        dialog.destroy()
+
+    def test_history_with_expired_photo_copies_restores_titles_only(self):
+        """照片副本过期（超过最近 20 条）时只恢复书名，不再假装有「图片 1」分组。"""
+        app = self.app
+        app.show_page("vision")
+        record_id = app.ctx.db.save_recognition(
+            "image", [vision.DetectedBook(title="民主", author="某人")], title="1 张照片",
+            payload={"images": [{"index": 0, "name": "a.jpg", "file": "missing-token/0.jpg",
+                                 "books": [{"title": "民主", "author": "某人"}]}],
+                     "photos": 1,
+                     "text": "── 图片 1：1 本 ──" + chr(10) + "民主 / 某人", "rows": []})
+        record = app.ctx.db.load_recognition(record_id)
+        app._vision_load_history(record)
+        text = app.vision_text.get("1.0", "end")
+        self.assertIn("民主 / 某人", text)
+        self.assertNotIn("图片 1", text)
+        self.assertIn("副本已过期", app.vision_status_var.get())
+
+    def test_history_dialog_previews_photos_and_remembers_geometry(self):
+        """识别历史窗口：图片模式要显示照片缩略图；窗口尺寸位置要记住。"""
+        from PIL import Image
+        from zlib_dl.recognition_store import save_images
+        app = self.app
+        self.root.deiconify()
+        self.root.geometry("1200x820")
+        self._pump(0.4)
+        source = os.path.join(self._tmp.name, "shelf.jpg")
+        Image.new("RGB", (640, 420), (10, 20, 30)).save(source)
+        entries = save_images(app.ctx.paths, "tokshot", [source])
+        app.ctx.db.save_recognition(
+            "image", [vision.DetectedBook(title="民主")], title="1 张照片：shelf.jpg",
+            payload={"token": "tokshot", "photos": 1,
+                     "images": [{"index": 0, "name": "shelf.jpg", "file": entries[0]["file"],
+                                 "books": [{"title": "民主"}]}], "rows": []})
+        dialog = app.vision_open_history()
+        self._pump(0.8)
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+
+        texts = []
+        for widget in walk(dialog):
+            try:
+                texts.append(str(widget.cget("text")))
+            except Exception:  # noqa: BLE001 - 不是带 text 的控件
+                continue
+        joined = chr(10).join(texts)
+        self.assertIn("照片预览（1 张）", joined)
+        self.assertIn("shelf.jpg", joined, "照片缩略图下方显示原文件名")
+
+        # 窗口尺寸 / 位置记忆：改尺寸后关闭，再打开应还原
+        dialog.geometry("720x500+70+60")
+        self._pump(0.4)
+        dialog.destroy()
+        self._pump(0.2)
+        saved = app.ctx.settings.recognition_history_image_geometry
+        self.assertIn("720x500", saved)
+        again = app.vision_open_history()
+        self._pump(0.4)
+        self.assertIn("720x500", again.geometry())
+        again.destroy()
+
     def test_clipboard_add_asks_keep_or_clear_and_preserves_choice(self):
         """剪贴板继续添加走同一个询问：取消不改数据，保留时自动识别新图。"""
         from PIL import Image
@@ -1203,11 +1313,31 @@ class VisionGuiTest(unittest.TestCase):
         preview._show_window()
         self._pump(0.4)
         win = preview.window
+        # transient 会让 Windows 移除原生最大化 / 最小化按钮，预览窗口不能再用它。
+        self.assertEqual(str(win.tk.call("wm", "transient", win._w)), "")
+        if os.name == "nt":
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            user32.GetAncestor.restype = ctypes.c_void_p
+            user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            frame = user32.GetAncestor(win.winfo_id(), 2)
+            style = user32.GetWindowLongW(frame, -16) & 0xFFFFFFFF
+            self.assertTrue(style & 0x00010000, "Windows 原生最大化按钮缺失")
+            self.assertTrue(style & 0x00020000, "Windows 原生最小化按钮缺失")
         self.assertEqual(str(preview._max_button.cget("text")), "最大化")
         preview.toggle_maximize()
         self._pump(0.1)
         self.assertTrue(preview._maximized)
         self.assertEqual(str(preview._max_button.cget("text")), "还原")
+        # 双击画布等于点最大化 / 还原：第一次恢复，第二次再最大化。
+        preview._schedule_maximize_toggle()
+        self._pump(0.1)
+        self.assertFalse(preview._maximized)
+        preview._schedule_maximize_toggle()
+        self._pump(0.1)
+        self.assertTrue(preview._maximized)
         preview.toggle_maximize()
         self._pump(0.1)
         self.assertFalse(preview._maximized)
@@ -1475,33 +1605,92 @@ class VisionGuiTest(unittest.TestCase):
         bar = preview.window.winfo_children()[0]
         buttons = [str(child.cget("text")) for child in bar.winfo_children()
                    if child.winfo_class() == "TButton"]
-        # pack 的从右往左顺序；children 仍按创建顺序，检查相对坐标：关闭在最大化右侧。
+        # 自定义「关闭」按钮已取消；窗口管理按钮仍按从右往左 pack 排列。
         texts = {str(child.cget("text")): child for child in bar.winfo_children()
                  if child.winfo_class() == "TButton"}
-        self.assertGreater(texts["关闭"].winfo_rootx(), texts["最大化"].winfo_rootx())
-        for label in ("适应窗口", "裁剪", "纠偏并保存", "最小化", "最大化", "关闭"):
+        self.assertGreater(texts["最大化"].winfo_rootx(), texts["最小化"].winfo_rootx())
+        for label in ("适应窗口", "裁剪", "纠偏", "最小化", "最大化"):
             self.assertIn(label, buttons)
+        self.assertNotIn("关闭", buttons)
+        self.assertIn("双击最大化/还原", str(next(c for c in bar.winfo_children()
+                                               if c.winfo_class() == "TLabel").cget("text")))
         self.assertIn("900x700", preview.window.geometry())
         preview.fit_window()
         self.assertEqual(preview.scale, 1.0)
-        # 裁剪：拖出图片中央区域，确认后覆盖保存。
+        # 裁剪：四边分别拖动 / 分别输入，外框可见；只有点保存才写原图。
         canvas = preview.image_canvas
         canvas.update_idletasks()
-        box = canvas.bbox("photo")
-        self.assertTrue(box)
-        x1, y1, x2, y2 = box
+        preview.start_crop()
+        self.assertEqual(preview._mode, "crop")
+        # 初始裁剪范围贴着图片四边，不预先缩进丢掉书脊 / 边缘。
+        self.assertEqual(preview._crop_rect, (0, 0, 300, 220))
+        self.assertEqual([str(preview._crop_vars[key].get()) for key in
+                          ("left", "top", "right", "bottom")], ["0", "0", "300", "220"])
+        self.assertTrue(canvas.find_withtag("crop_border"))
+        self.assertEqual(len(canvas.find_withtag("crop_handle")), 4)
+        original = tuple(preview._crop_rect)
+        left = preview._crop_canvas_box()[0]
+        middle_y = preview._crop_canvas_box()[1] + 20
+        preview._crop_press(mock.Mock(x=left, y=middle_y))
+        preview._crop_drag_move(mock.Mock(x=left + 20, y=middle_y))
+        preview._crop_release()
+        self.assertGreater(preview._crop_rect[0], original[0])
+        self.assertEqual(preview._crop_rect[2:], original[2:])
+        # 裁剪时左键不平移图片；右键拖动才移动图片和裁剪外框。
+        before_photo = canvas.bbox("photo")
+        before_crop = preview._crop_canvas_box()
+        preview._pan_start(mock.Mock(x=100, y=100))
+        preview._pan_move(mock.Mock(x=130, y=115))
+        self.assertEqual(canvas.bbox("photo"), before_photo)
+        preview._right_pan_start(mock.Mock(x=100, y=100))
+        preview._right_pan_move(mock.Mock(x=130, y=115))
+        preview._right_pan_end()
+        after_photo = canvas.bbox("photo")
+        self.assertEqual(after_photo[0] - before_photo[0], 30)
+        self.assertEqual(after_photo[1] - before_photo[1], 15)
+        after_crop = preview._crop_canvas_box()
+        self.assertEqual(after_crop[0] - before_crop[0], 30)
+        self.assertEqual(after_crop[1] - before_crop[1], 15)
+        self.assertGreater(preview._crop_rect[0], 0)
+        preview._crop_vars["right"].set("200")
+        preview._apply_crop_spin()
+        self.assertEqual(preview._crop_rect[2], 200)
+        with mock.patch("tkinter.messagebox.askyesno", return_value=False):
+            preview.save_crop()
+        self.assertEqual(preview.source.width, 300)
+        self.assertEqual(Image.open(path).width, 300)
         with mock.patch("tkinter.messagebox.askyesno", return_value=True):
-            preview.start_crop()
-            preview._crop_start_at(mock.Mock(x=x1 + 10, y=y1 + 10))
-            preview._crop_move_at(mock.Mock(x=x2 - 10, y=y2 - 10))
-            preview._crop_finish_at(mock.Mock(x=x2 - 10, y=y2 - 10))
+            preview.save_crop()
         self._pump(0.1)
         self.assertLess(preview.source.width, 300)
         self.assertLess(Image.open(path).width, 300)
-        # 纠偏是幂等的：再次点击不会破坏已保存图片。
-        old_size = preview.source.size
-        preview.deskew()
+        self.assertEqual(preview._mode, "")
+        # 纠偏：自定义角度即时预览，取消不写盘；满意后保存才生效。
+        preview.start_deskew()
+        self.assertEqual(preview._mode, "deskew")
+        before = preview.source.copy()
+        preview._deskew_changed(4.5)
+        preview._flush_preview_render()
+        self.assertEqual(preview._deskew_angle, 4.5)
+        self.assertNotEqual(preview._preview_source().tobytes(), before.tobytes())
+        self.assertEqual(preview.source.tobytes(), before.tobytes())
+        # 按住图片拖动可直接旋转；水平 / 垂直位移都换算成角度，且数值框 / 滑块同步。
+        preview._deskew_drag_start(mock.Mock(x=200, y=200))
+        preview._deskew_drag_move(mock.Mock(x=250, y=200))
+        self.assertNotEqual(preview._deskew_angle, 4.5)
+        self.assertEqual(float(preview._deskew_var.get()), preview._deskew_angle)
+        preview._deskew_drag_move(mock.Mock(x=250, y=230))
+        self.assertLess(preview._deskew_angle, 4.5)
+        preview._deskew_drag_end()
+        self.assertNotEqual(preview._preview_source().tobytes(), before.tobytes())
+        preview._exit_tools()
+        self.assertEqual(preview._deskew_angle, 0.0)
+        preview.start_deskew()
+        preview._deskew_changed(-2.0)
+        with mock.patch("tkinter.messagebox.askyesno", return_value=True):
+            preview.save_deskew()
         self.assertTrue(preview.source.size)
+        self.assertEqual(preview._mode, "")
         # 关闭时记住几何，下一次窗口恢复上次位置。
         preview.window.geometry("820x620+70+80")
         self._pump(0.1)

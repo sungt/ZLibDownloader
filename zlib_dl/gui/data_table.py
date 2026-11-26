@@ -79,6 +79,9 @@ class DataTable:
         self.frame.columnconfigure(0, weight=1)
         self._snap_job = None
         self.frame.bind("<Configure>", self._schedule_snap, add="+")
+        # 页面被 pack/切回来时也会错过 Configure，重新显示时再算一次，避免底部留白。
+        self.frame.bind("<Map>", self._schedule_snap, add="+")
+        self.frame.bind("<Destroy>", self._cancel_snap, add="+")
         self.apply_theme()
         on_theme_change(self.apply_theme)
         if on_double_click is not None:
@@ -286,6 +289,21 @@ class DataTable:
                 self._snap_job = self.frame.after_idle(self._snap_rows)
             except tk.TclError:
                 self._snap_job = None
+
+    def refresh_layout(self) -> None:
+        """容器尺寸变了却没收到 <Configure>（切页、分栏拖动、批量加行）时手动对齐行数。"""
+        self._schedule_snap()
+
+    def _cancel_snap(self, event=None) -> None:
+        """窗口销毁时取消待执行的对齐，避免 Tcl 报 invalid command name。"""
+        if event is not None and getattr(event, "widget", None) is not self.frame:
+            return
+        if self._snap_job is not None:
+            try:
+                self.frame.after_cancel(self._snap_job)
+            except tk.TclError:
+                pass
+            self._snap_job = None
 
     def _row_height(self) -> int:
         style = ttk.Style(self.tree)
@@ -793,6 +811,7 @@ class DataTable:
         self._detached = set()
         self.tree._zlib_current = ""
         self._update_empty()
+        self._schedule_snap()
 
     def hide_row(self, iid: str) -> None:
         """暂时收起一行（本页筛选用）：取消选中，clear() 时一并删除，place_row() 放回。"""
@@ -873,6 +892,7 @@ class DataTable:
         if self.tree.exists(iid):
             self.tree.delete(iid)
             self._update_empty()
+            self._schedule_snap()
 
     def exists(self, iid: str) -> bool:
         return bool(self.tree.exists(iid))

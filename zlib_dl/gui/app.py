@@ -41,6 +41,7 @@ from .settings_view import SettingsMixin
 from .watch_view import WatchMixin
 from .newbook_rules_view import NewbookRulesMixin
 from .vision_view import VisionMixin
+from .booklist_view import BooklistMixin
 from .vision_profiles import VisionProfilesMixin
 from .window_tray import WindowTrayMixin
 from .app_shortcuts import ShortcutsMixin
@@ -62,7 +63,7 @@ from .tray import TrayIcon
 
 class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, TableLayoutMixin, BookActionsMixin, HomeMixin, SearchMixin, SearchToolsMixin, NewBooksMixin, NoticesMixin, QueueMixin, HistoryMixin, LibraryMixin, DataActionsMixin,
                    EpubPreviewMixin, CoverGridMixin, CommandPaletteMixin, AccountsMixin, SettingsMixin, NetworkMixin, LogsMixin, AboutMixin,
-                   WatchMixin, StatsMixin, NewbookRulesMixin, VisionMixin, VisionProfilesMixin):
+                   WatchMixin, StatsMixin, NewbookRulesMixin, VisionMixin, BooklistMixin, VisionProfilesMixin):
     def __init__(self, root: tk.Tk, context) -> None:
         # Tk 变量 / 图片 / 字体若在后台线程被回收，交回主线程释放（见 tk_threadsafe，防 Windows 崩溃）
         from . import tk_threadsafe
@@ -488,6 +489,8 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
             self.refresh_home()
         elif page == 'vision':
             self.vision_status_var.set('已就绪；选择图片后点「AI 识别书名」，或直接编辑清单后点「开始匹配」。')
+        elif page == 'booklist':
+            self.booklist_status_var.set('已就绪；选择书单 / 粘贴文本后点「AI 提取书名」，核对清单再点「开始匹配」。')
         elif page == 'accounts':
             self._refresh_accounts_table()
         elif page == 'logs':
@@ -925,6 +928,7 @@ class ZLibraryApp(WindowTrayMixin, ShortcutsMixin, NotifyMixin, FileOpenMixin, T
         self.covers.shutdown()
         self.douban_loader.close()
         self.vision_close()
+        self.booklist_close()
         self.taskbar.close()
         for table in (self.search_table, self.newbooks_table, self.queue_table, self.history_table, self.library_table):
             table.tooltip.hide()

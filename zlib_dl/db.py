@@ -63,6 +63,31 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _recognition_rows(books) -> List[Dict[str, str]]:
+    """把 DetectedBook 或字典统一成可存的书名行；同名同作者只留一条。"""
+    rows: List[Dict[str, str]] = []
+    seen = set()
+    for book in books or ():
+        if isinstance(book, dict):
+            title = str(book.get("title") or "").strip()
+            author = str(book.get("author") or "").strip()
+            confidence = str(book.get("confidence") or "medium")
+            source = str(book.get("source") or "")
+            path = str(book.get("path") or "")
+        else:
+            title = str(getattr(book, "title", "") or "").strip()
+            author = str(getattr(book, "author", "") or "").strip()
+            confidence = str(getattr(book, "confidence", "") or "medium")
+            source = str(getattr(book, "source", "") or "")
+            path = str(getattr(book, "path", "") or "")
+        if not title or (title, author) in seen:
+            continue
+        seen.add((title, author))
+        rows.append({"title": title, "author": author, "confidence": confidence,
+                     "source": source, "path": path})
+    return rows
+
+
 class DatabaseManager(LibraryCatalogStore):
     def __init__(self, path: str) -> None:
         self.path = path
@@ -252,6 +277,18 @@ class DatabaseManager(LibraryCatalogStore):
                     books TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS recognition_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    title TEXT DEFAULT '',
+                    source TEXT DEFAULT '',
+                    books TEXT NOT NULL,
+                    payload TEXT DEFAULT '',
+                    count INTEGER DEFAULT 0,
+                    created_at REAL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_recognition_kind
+                    ON recognition_history(kind, created_at DESC);
                 CREATE TABLE IF NOT EXISTS douban_ratings (
                     key TEXT PRIMARY KEY,
                     value TEXT DEFAULT '',
@@ -265,6 +302,9 @@ class DatabaseManager(LibraryCatalogStore):
                 );
                 """
             )
+            recognition_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(recognition_history)")}
+            if recognition_columns and "payload" not in recognition_columns:
+                self._conn.execute("ALTER TABLE recognition_history ADD COLUMN payload TEXT DEFAULT ''")
             columns = {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}
             if "task_id" not in columns:
                 self._conn.execute("ALTER TABLE history ADD COLUMN task_id TEXT DEFAULT ''")
@@ -1032,6 +1072,118 @@ class DatabaseManager(LibraryCatalogStore):
     def delete_book_list(self, name) -> None:
         with self._lock, self._conn:
             self._conn.execute('DELETE FROM book_lists WHERE name=?', (name,))
+
+    # —— 识别历史（图片找书 / 书单找书）——
+
+    def save_recognition(self, kind: str, books, *, title: str = "", source: str = "",
+                         payload: Optional[Dict[str, Any]] = None,
+                         created_at: Optional[float] = None, keep: int = 100) -> int:
+        """保存一次识别结果；返回记录 id，没有可用书名时返回 0。
+
+        书名清单存 books 列；原文、照片副本引用、匹配表行等放进 payload（JSON）。
+        不存图片本身（照片副本在数据目录的 recognition/ 下）、凭据与请求内容。
+        每个功能只保留最近 keep 条，避免历史记录无限增长。
+        """
+        rows = _recognition_rows(books)
+        if not rows:
+            return 0
+        moment = float(created_at if created_at is not None else time.time())
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                'INSERT INTO recognition_history(kind,title,source,books,payload,count,created_at)'
+                ' VALUES(?,?,?,?,?,?,?)',
+                (str(kind), str(title or '')[:200], str(source or '')[:200],
+                 json.dumps(rows, ensure_ascii=False),
+                 json.dumps(payload, ensure_ascii=False) if payload else '',
+                 len(rows), moment))
+            self._conn.execute(
+                'DELETE FROM recognition_history WHERE kind=? AND id NOT IN '
+                '(SELECT id FROM recognition_history WHERE kind=? ORDER BY created_at DESC, id DESC LIMIT ?)',
+                (str(kind), str(kind), max(1, int(keep))))
+            record_id = int(cursor.lastrowid or 0)
+        return record_id
+
+    def recognition_history(self, kind: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """识别历史列表（不含书名明细）：[{id, kind, title, source, count, created_at}]，新的在前。"""
+        sql = 'SELECT id,kind,title,source,count,created_at FROM recognition_history'
+        args: List[Any] = []
+        if kind:
+            sql += ' WHERE kind=?'
+            args.append(str(kind))
+        sql += ' ORDER BY created_at DESC, id DESC LIMIT ?'
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [{'id': row[0], 'kind': row[1], 'title': row[2], 'source': row[3],
+                 'count': row[4], 'created_at': row[5]} for row in rows]
+
+    def load_recognition(self, record_id: int) -> Dict[str, Any]:
+        """读取一条识别历史（含书名明细）。记录不存在时抛 KeyError。"""
+        with self._lock:
+            row = self._conn.execute(
+                'SELECT id,kind,title,source,books,payload,count,created_at'
+                ' FROM recognition_history WHERE id=?', (int(record_id),)).fetchone()
+        if row is None:
+            raise KeyError('识别历史不存在')
+        try:
+            items = json.loads(row[4] or '[]')
+        except ValueError:
+            items = []
+        try:
+            payload = json.loads(row[5] or '{}')
+        except ValueError:
+            payload = {}
+        books = [item for item in items if isinstance(item, dict) and str(item.get('title') or '').strip()]
+        return {'id': row[0], 'kind': row[1], 'title': row[2], 'source': row[3],
+                'books': books, 'payload': payload if isinstance(payload, dict) else {},
+                'count': row[6], 'created_at': row[7]}
+
+    def delete_recognition(self, record_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute('DELETE FROM recognition_history WHERE id=?', (int(record_id),))
+
+    def update_recognition(self, record_id: int, *, books=None,
+                           payload: Optional[Dict[str, Any]] = None,
+                           title: Optional[str] = None) -> bool:
+        """补写已有记录（匹配结果通常在识别之后才产生）。只改传入的列。"""
+        sets, args = [], []
+        if books is not None:
+            rows = _recognition_rows(books)
+            sets += ['books=?', 'count=?']
+            args += [json.dumps(rows, ensure_ascii=False), len(rows)]
+        if payload is not None:
+            sets.append('payload=?')
+            args.append(json.dumps(payload, ensure_ascii=False) if payload else '')
+        if title is not None:
+            sets.append('title=?')
+            args.append(str(title)[:200])
+        if not sets:
+            return False
+        args.append(int(record_id))
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                'UPDATE recognition_history SET ' + ','.join(sets) + ' WHERE id=?', args)
+        return bool(cursor.rowcount)
+
+    def recognition_payloads(self, kind: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """只取 id 与 payload（清理照片副本用），避免列表取出全部书名。"""
+        sql = 'SELECT id,payload FROM recognition_history'
+        args: List[Any] = []
+        if kind:
+            sql += ' WHERE kind=?'
+            args.append(str(kind))
+        sql += ' ORDER BY created_at DESC, id DESC LIMIT ?'
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        result = []
+        for row in rows:
+            try:
+                payload = json.loads(row[1] or '{}')
+            except ValueError:
+                payload = {}
+            result.append({'id': row[0], 'payload': payload if isinstance(payload, dict) else {}})
+        return result
 
     def library_groups(self, field: str, *, limit: int = 500) -> List[Dict[str, Any]]:
         """按作者或出版年分组统计书库（评审 §4.3：图书管理工具最常被要求的维度）。

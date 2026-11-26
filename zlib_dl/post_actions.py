@@ -86,10 +86,11 @@ def run(settings, task, path: str, *, timeout: int = TIMEOUT) -> Tuple[bool, str
         return False, str(exc)
     if command is None:
         return True, ""
-    flags = 0x08000000 if os.name == "nt" else 0   # CREATE_NO_WINDOW：不弹出黑色命令行窗口
+    from .winproc import no_window_flags
     try:
         completed = subprocess.run(command, shell=False, capture_output=True, timeout=timeout,
-                                   creationflags=flags, cwd=os.path.dirname(os.path.abspath(path)))
+                                   cwd=os.path.dirname(os.path.abspath(path)),
+                                   **no_window_flags())
     except subprocess.TimeoutExpired:
         return False, "%s超过 %d 秒未结束，已放弃等待" % (label, timeout)
     except OSError as exc:

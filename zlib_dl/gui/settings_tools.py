@@ -282,10 +282,11 @@ def build_settings(host, parent):
     host._vision_profiles = [dict(item) for item in settings.vision_profiles]
     host._vision_active = int(settings.vision_active_profile)
     host._vision_profile_dirty = False
-    ttk.Label(frame, text='书架照片识别（DeepSeek / OpenAI 兼容中转站）', style='Info.TLabel').grid(
+    ttk.Label(frame, text='AI 识别：书架照片与书单 / 阅读记录（DeepSeek / OpenAI 兼容中转站）', style='Info.TLabel').grid(
         row=0, column=0, columnspan=2, sticky='w', pady=(4, 6))
     ttk.Label(frame, text='可保存多套 AI 配置并随时切换；每套各有自己的服务地址、模型、参数和 API Key。\n'
-        '密钥用 Windows 当前用户加密保存，不进入日志、备份和诊断包。切换配置会立即用于图片找书。',
+        '密钥用 Windows 当前用户加密保存，不进入日志、备份和诊断包。配置同时用于图片找书与书单找书；'
+        '书单找书只发送提取出的文字，不上传文件。',
         style='Muted.TLabel', wraplength=680, justify='left').grid(row=1, column=0, columnspan=2, sticky='w', pady=(0, 8))
 
     profile_row = ttk.Frame(frame)
@@ -329,6 +330,8 @@ def build_settings(host, parent):
 
     action_button(ai_actions, text='打开图片找书', icon='camera',
                   command=lambda: host.show_page('vision')).pack(side='left')
+    action_button(ai_actions, text='打开书单找书', icon='book',
+                  command=lambda: host.show_page('booklist')).pack(side='left')
     # 与「图片找书」页的 vision_status_var 分开：AI 连接测试不能覆盖图片页状态栏。
     # 设置页用 setting_vision_profile_*，图片找书页用 vision_profile_* 快捷下拉框。
     host.vision_connection_status_var = tk.StringVar(master=host.root, value='AI 连接状态：尚未测试')

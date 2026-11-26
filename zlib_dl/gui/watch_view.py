@@ -295,7 +295,7 @@ class WatchMixin:
     TITLE_STATUS = {"found": "一致", "guess": "请核对", "missing": "未找到", "error": "出错"}
 
     def import_title_list(self, initial_text=""):
-        from ..title_match import MAX_BATCH, parse_title_list
+        from ..title_match import parse_title_list
         from ..netutil import human_size
         from ..models import normalize_year
         from .table_tools import CheckSelection
@@ -313,8 +313,8 @@ class WatchMixin:
         dialog.geometry("980x660")
         dialog.minsize(760, 480)
         ttk.Label(dialog, text="每行一本：只写书名，或“书名 / 作者”“《书名》作者”“书名<Tab>作者”，可直接粘贴豆瓣豆列、"
-                               "微信读书书单或表格的一列；单次最多 %d 行。逐条检索并稍作间隔，按“书名一致 → 作者吻合 → "
-                               "EPUB 等格式偏好”挑选版本；不确定的标为“请核对”，默认不勾选。" % MAX_BATCH,
+                               "微信读书书单或表格的一列；一次粘贴上千行也可以。逐条检索并稍作间隔，按“书名一致 → 作者吻合 → "
+                               "EPUB 等格式偏好”挑选版本；不确定的标为“请核对”，默认不勾选。",
                   padding=(14, 12, 14, 6), wraplength=940, justify="left").pack(anchor="w")
         text = tk.Text(dialog, height=6, wrap="none")
         text.pack(fill="x", padx=14)

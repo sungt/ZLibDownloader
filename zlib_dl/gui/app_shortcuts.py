@@ -30,7 +30,18 @@ class ShortcutsMixin:
         except tk.TclError:
             text = ""
         from ..paste_detect import classify
+        from ..booklist_extract import _TITLE_HINT
         kind, count = classify(text)
+        # 大段荐书文章 / 阅读记录不是「每行一本」的规范清单：交给书单找书，
+        # 由 AI 从书名号、编号、上下文证据里抽取，不用正则把正文说明当书名。
+        lines = [line for line in text.splitlines() if line.strip()]
+        if kind != "links" and kind != "isbn" and (
+                len(text) >= 800 or (len(lines) >= 8 and sum(
+                    bool(_TITLE_HINT.search(line)) for line in lines) >= 3)):
+            self.show_page('booklist')
+            self._booklist_set_text(text, label='粘贴书单 / 阅读记录', replace=True)
+            self.toast('已打开书单找书，请点「AI 提取书名」核对书目', 'info')
+            return 'break'
         if kind == "links":
             self.toast("已识别 %d 条书目链接，可预览后入队" % count, "info")
             self.import_book_links(initial_text=text)

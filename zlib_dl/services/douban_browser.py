@@ -205,8 +205,10 @@ class ChromePasser:
         readers = []
         deadline = time.monotonic()+max(5, min(180, self.timeout))
         try:
-            process = subprocess.Popen(browser_args(executable, profile.name, proxy=proxy), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            from ..winproc import no_window_flags
+            process = subprocess.Popen(browser_args(executable, profile.name, proxy=proxy),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, **no_window_flags())
             with self._guard:
                 self._process = process
             for pipe in (process.stdout, process.stderr):

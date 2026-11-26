@@ -15,6 +15,9 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+if os.name == "nt":
+    import ctypes
+
 try:
     from PIL import Image, ImageOps, ImageTk
     HAVE_PIL = True
@@ -31,6 +34,8 @@ THUMB_SOURCE_SIDE = 480       # 缓存的缩略图边长，足够容纳预览栏
 MIN_THUMB = 72                # 滚轮调整缩略图大小的范围
 MAX_THUMB = 320
 THUMB_STEP = 1.15
+DESKEW_LIMIT = 20.0           # 手动纠偏角度范围；滑块与画布拖动共用
+DESKEW_DRAG_SPEED = 0.08      # 画布上每水平拖动 1 像素对应的角度
 
 
 class VisionPhotoPreview:
@@ -62,8 +67,23 @@ class VisionPhotoPreview:
         self._thumb_zoom_job = None
         self._maximized = False
         self._geometry_state = ""
-        self._crop_start = None
-        self._crop_box = None
+        self._mode = ""                      # "" / "crop" / "deskew"
+        self._toolbar = None
+        self._crop_button = None
+        self._deskew_button = None
+        self._crop_rect = None                # 原图像素坐标 (left, top, right, bottom)
+        self._crop_drag = None
+        self._right_pan_origin = None        # 裁剪时右键拖动图片，不动裁剪框
+        self._crop_vars = {}
+        self._crop_spinboxes = {}
+        self._deskew_angle = 0.0
+        self._deskew_var = None
+        self._deskew_scale = None
+        self._deskew_spin = None
+        self._deskew_drag = None
+        self._preview_cache = {}              # 角度 -> 临时旋转图，不写盘
+        self._preview_job = None
+        self._double_click_job = None
         self.bind()
         on_theme_change(self._on_theme)
 
@@ -144,38 +164,149 @@ class VisionPhotoPreview:
         self.app.toast("已按窗口大小适配图片", "info")
         return "break"
 
-    def deskew(self):
-        """小幅纠偏：在 ±8° 内最大化「逐行墨迹投影」方差，选正后覆盖保存。"""
-        if self.source is None or not self.path:
-            return "break"
-        if not HAVE_PIL:
-            self.app.toast("Pillow 不可用，无法纠偏", "warning")
-            return "break"
-        def score(image):
-            # 缩到 320px 宽再统计：原图尺寸不影响角度排序，速度却快很多。
-            gray = image.convert("L")
-            width = min(320, gray.width)
-            height = max(1, round(gray.height * width / max(1, gray.width)))
-            resampling = getattr(Image, "Resampling", Image)
-            small = gray.resize((width, height), getattr(resampling, "BILINEAR", 1))
-            pixels = list(small.getdata())
-            rows = [sum(1 for x in range(width) if pixels[y * width + x] < 150)
-                    for y in range(height)]
-            mean = sum(rows) / max(1, len(rows))
-            return sum((value - mean) ** 2 for value in rows) / max(1, len(rows))
-        best = (0, score(self.source))
-        for angle in (-8, -6, -4, -2, -1, 1, 2, 4, 6, 8):
-            rotated = self.source.rotate(angle, expand=False, fillcolor=(255, 255, 255))
-            value = score(rotated)
-            if value > best[1] * 1.02:
-                best = (angle, value)
-        angle = best[0]
-        if not angle:
-            self.app.toast("图片已经是正的，无需纠偏", "info")
-            return "break"
-        self.source = self.source.rotate(angle, expand=False, fillcolor=(255, 255, 255))
-        self._save_current_image("已纠偏 %.0f°" % angle)
+    # —— 裁剪 / 纠偏：先预览，满意后才写回原图 ——
+
+    def _preview_source(self):
+        """当前显示用图；纠偏过程中按角度缓存旋转结果，绝不改动已保存的 source。"""
+        image = getattr(self, "source", None)
+        if image is None:
+            return None
+        angle = round(float(getattr(self, "_deskew_angle", 0.0) or 0.0), 1)
+        if abs(angle) < 0.05 or not HAVE_PIL:
+            return image
+        cached = self._preview_cache.get(angle)
+        if cached is not None:
+            return cached
+        resampling = getattr(Image, "Resampling", Image)
+        rotated = image.rotate(angle, resample=getattr(resampling, "BICUBIC", 1),
+                               expand=False, fillcolor=(255, 255, 255))
+        self._preview_cache[angle] = rotated
+        return rotated
+
+    def _clear_tool_state(self):
+        """退出工具模式：销毁临时工具条，丢弃未保存的裁剪框 / 角度。"""
+        self._mode = ""
+        self._crop_rect = None
+        self._crop_drag = None
+        self._right_pan_origin = None
+        self._crop_vars = {}
+        self._crop_spinboxes = {}
+        self._deskew_angle = 0.0
+        self._deskew_var = None
+        self._deskew_scale = None
+        self._deskew_spin = None
+        self._deskew_drag = None
+        self._preview_cache.clear()
+        job = getattr(self, "_preview_job", None)
+        if job is not None:
+            win = getattr(self, "window", None)
+            if win is not None:
+                try:
+                    win.after_cancel(job)
+                except (tk.TclError, ValueError):
+                    pass
+        self._preview_job = None
+        toolbar = getattr(self, "_toolbar", None)
+        if toolbar is not None and toolbar.winfo_exists():
+            for child in list(toolbar.winfo_children()):
+                try:
+                    child.destroy()
+                except tk.TclError:
+                    pass
+            try:
+                toolbar.pack_forget()
+            except tk.TclError:
+                pass
+
+    def _exit_tools(self):
+        self._clear_tool_state()
+        self._rendered_key = None
+        self._render(force=True)
+        try:
+            if self.image_canvas is not None and self.image_canvas.winfo_exists():
+                self.image_canvas.configure(cursor="")
+        except (tk.TclError, AttributeError):
+            pass
         return "break"
+
+    def _show_toolbar(self):
+        toolbar = getattr(self, "_toolbar", None)
+        if toolbar is None or not toolbar.winfo_exists():
+            return None
+        for child in list(toolbar.winfo_children()):
+            try:
+                child.destroy()
+            except tk.TclError:
+                pass
+        try:
+            toolbar.pack(fill="x", before=self.image_canvas)
+        except tk.TclError:
+            toolbar.pack(fill="x")
+        return toolbar
+
+    def _schedule_preview_render(self):
+        """滑块连续变化时合并重画，保持即时但不卡顿。"""
+        if self._preview_job is not None:
+            return
+        win = getattr(self, "window", None)
+        if win is None or not win.winfo_exists():
+            return
+        try:
+            self._preview_job = win.after_idle(self._flush_preview_render)
+        except tk.TclError:
+            self._render(force=True)
+
+    def _flush_preview_render(self):
+        self._preview_job = None
+        self._rendered_key = None
+        self._render(force=True)
+
+    def _restore_native_window_buttons(self, window):
+        """Windows 的 wm transient 会把窗口装饰成无最大化 / 最小化的工具窗口。
+
+        Tk 手册明确说明窗口管理器可以移除 transient 窗口的这两个按钮；实测
+        Tk 8.6/Windows 用 WS_POPUP + owner 而没有 WS_MAXIMIZEBOX/MINIMIZEBOX。
+        预览窗口本应是可独立最大化、最小化的大图窗口，故移除 transient，
+        保留普通顶层窗口的原生标题栏按钮。其它平台无需调用系统 API。
+        """
+        if os.name != "nt":
+            return
+        try:
+            window.tk.call("wm", "transient", window._w, "")
+            user32 = ctypes.windll.user32
+            user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            user32.GetAncestor.restype = ctypes.c_void_p
+            user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+            user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_uint]
+            frame = user32.GetAncestor(window.winfo_id(), 2)   # GA_ROOT
+            if not frame:
+                return
+            WS_POPUP = 0x80000000
+            WS_CAPTION = 0x00C00000
+            WS_SYSMENU = 0x00080000
+            WS_THICKFRAME = 0x00040000
+            WS_MINIMIZEBOX = 0x00020000
+            WS_MAXIMIZEBOX = 0x00010000
+            GWL_STYLE, GWL_HWNDPARENT = -16, -8
+            style = user32.GetWindowLongW(frame, GWL_STYLE) & 0xFFFFFFFF
+            style = (style & ~WS_POPUP) | (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
+                                           WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+            user32.SetWindowLongW(frame, GWL_STYLE, style)
+            if user32.GetWindowLongPtrW(frame, GWL_HWNDPARENT):
+                user32.SetWindowLongPtrW(frame, GWL_HWNDPARENT, None)
+            # SWP_FRAMECHANGED 让 Windows 按新样式重画标题栏。
+            user32.SetWindowPos(frame, None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
+        except (AttributeError, OSError, tk.TclError, ValueError):
+            pass
 
     def _save_current_image(self, message):
         """把当前大图内存覆盖回原图片文件，并刷新缩略图缓存。"""
@@ -184,6 +315,7 @@ class VisionPhotoPreview:
         try:
             fmt = "JPEG" if self.path.lower().endswith((".jpg", ".jpeg")) else "PNG"
             self.source.save(self.path, format=fmt, quality=92)
+            self._preview_cache.clear()
             for key in list(self._sources):
                 if key[0] == self.path:
                     self._sources.pop(key, None)
@@ -200,64 +332,375 @@ class VisionPhotoPreview:
             self.app.toast("保存图片失败：%s" % exc, "warning")
             return False
 
-    def _crop_start_at(self, event):
-        if self.source is None or not getattr(self, "_cropping", False):
-            return
-        self._crop_start = (event.x, event.y)
-        canvas = getattr(self, "image_canvas", None)
-        if canvas is not None:
-            canvas.delete("crop")
-
-    def _crop_move_at(self, event):
-        if self.source is None or not getattr(self, "_cropping", False) or not self._crop_start:
-            return
-        canvas = getattr(self, "image_canvas", None)
-        if canvas is None or not canvas.winfo_exists():
-            return
-        x1, y1 = self._crop_start
-        canvas.delete("crop")
-        canvas.create_rectangle(x1, y1, event.x, event.y,
-                                outline=P["danger"], width=2, tags="crop")
-
-    def _crop_finish_at(self, event):
-        if self.source is None or not getattr(self, "_cropping", False) or not self._crop_start:
-            return
-        self._cropping = False
-        canvas = getattr(self, "image_canvas", None)
-        if canvas is None or not canvas.winfo_exists():
-            self._crop_start = None
-            return
-        x1, y1 = self._crop_start
-        self._crop_start = None
-        self._crop_box = (min(x1, event.x), min(y1, event.y),
-                          max(x1, event.x), max(y1, event.y))
-        canvas.delete("crop")
-        if self._crop_box[2] - self._crop_box[0] < 8 or self._crop_box[3] - self._crop_box[1] < 8:
-            self.app.toast("裁剪区域太小，已取消", "info")
-            return
-        box = canvas.bbox("photo")
-        if not box:
-            return
-        # 把画布坐标换算成原图像素：photo 的显示尺寸 = source.size * target。
-        target = (box[2] - box[0]) / max(1, self.source.width)
-        left = max(0, int((self._crop_box[0] - box[0]) / target))
-        top = max(0, int((self._crop_box[1] - box[1]) / target))
-        right = min(self.source.width, int((self._crop_box[2] - box[0]) / target))
-        bottom = min(self.source.height, int((self._crop_box[3] - box[1]) / target))
-        if right - left < 8 or bottom - top < 8:
-            self.app.toast("裁剪区域在图片外，已取消", "warning")
-            return
-        if not messagebox.askyesno("裁剪图片", "用所选区域替换原图并保存？", parent=self.window):
-            return
-        self.source = self.source.crop((left, top, right, bottom))
-        self._save_current_image("已裁剪")
-        return "break"
+    # —— 裁剪框：四条边分别拖动 / 分别输入，框内可整体移动 ——
 
     def start_crop(self):
         if self.source is None or self.window is None or not self.window.winfo_exists():
             return "break"
-        self._cropping = True
-        self.app.toast("在大图上按住左键拖出裁剪区域，松开后确认保存", "info")
+        if self._mode == "crop":
+            return self._exit_tools()
+        self._clear_tool_state()
+        image = self._preview_source()
+        if image is None:
+            return "break"
+        self._mode = "crop"
+        # 初始裁剪框贴着图片四边，用户再向内拖动各边收窄；不预先丢掉边缘内容。
+        self._crop_rect = self._normalize_crop_rect(0, 0, image.width, image.height)
+        self._show_crop_toolbar()
+        self._rendered_key = None
+        self._render(force=True)
+        self.app.toast("拖动四条边分别调整范围、左键框内移动裁剪框；右键拖动可平移图片", "info")
+        return "break"
+
+    def _normalize_crop_rect(self, left, top, right, bottom):
+        image = self._preview_source() or self.source
+        if image is None:
+            return (0, 0, 0, 0)
+        width, height = image.width, image.height
+        minimum = 8
+        left = max(0, min(width - minimum, int(left)))
+        top = max(0, min(height - minimum, int(top)))
+        right = max(left + minimum, min(width, int(right)))
+        bottom = max(top + minimum, min(height, int(bottom)))
+        return (left, top, right, bottom)
+
+    def _show_crop_toolbar(self):
+        toolbar = self._show_toolbar()
+        if toolbar is None:
+            return
+        image = self._preview_source()
+        ttk.Label(toolbar, text="裁剪范围（像素）：").pack(side="left", padx=(0, 8))
+        for key, label, maximum in (("left", "左", image.width),
+                                    ("top", "上", image.height),
+                                    ("right", "右", image.width),
+                                    ("bottom", "下", image.height)):
+            ttk.Label(toolbar, text=label).pack(side="left", padx=(4, 1))
+            var = self._crop_vars[key] = tk.StringVar(master=toolbar, value="0")
+            spin = ttk.Spinbox(toolbar, from_=0, to=maximum, width=6,
+                               textvariable=var, command=self._apply_crop_spin)
+            spin.pack(side="left")
+            spin.bind("<Return>", lambda event: self._apply_crop_spin())
+            self._crop_spinboxes[key] = spin
+        self._sync_crop_controls()
+        ttk.Button(toolbar, text="保存裁剪", width=10,
+                   command=self.save_crop).pack(side="right", padx=(8, 2))
+        ttk.Button(toolbar, text="取消", width=7,
+                   command=self._exit_tools).pack(side="right", padx=2)
+
+    def _sync_crop_controls(self):
+        if not self._crop_rect or not self._crop_vars:
+            return
+        for key, value in zip(("left", "top", "right", "bottom"), self._crop_rect):
+            var = self._crop_vars.get(key)
+            if var is not None:
+                var.set(str(int(value)))
+
+    def _apply_crop_spin(self):
+        if self._mode != "crop" or not self._crop_vars:
+            return "break"
+        try:
+            values = [int(float(self._crop_vars[key].get()))
+                      for key in ("left", "top", "right", "bottom")]
+        except (ValueError, TypeError, tk.TclError):
+            self._sync_crop_controls()
+            return "break"
+        self._crop_rect = self._normalize_crop_rect(*values)
+        self._sync_crop_controls()
+        self._draw_crop_overlay()
+        return "break"
+
+    def _photo_transform(self):
+        canvas = getattr(self, "image_canvas", None)
+        image = self._preview_source()
+        if canvas is None or image is None or not canvas.winfo_exists():
+            return None
+        box = canvas.bbox("photo")
+        if not box:
+            return None
+        sx = (box[2] - box[0]) / max(1, image.width)
+        sy = (box[3] - box[1]) / max(1, image.height)
+        return (box[0], box[1], box[2], box[3]), sx, sy
+
+    def _crop_canvas_box(self):
+        transform = self._photo_transform()
+        if transform is None or not self._crop_rect:
+            return None
+        box, sx, sy = transform
+        left, top, right, bottom = self._crop_rect
+        return (box[0] + left * sx, box[1] + top * sy,
+                box[0] + right * sx, box[1] + bottom * sy)
+
+    def _draw_crop_overlay(self):
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        canvas.delete("crop")
+        if self._mode != "crop":
+            return
+        transform = self._photo_transform()
+        crop = self._crop_canvas_box()
+        if transform is None or crop is None:
+            return
+        box = transform[0]
+        left, top, right, bottom = crop
+        # 外框之外用网点压暗，清楚显示最终会保留到什么位置。
+        for region in ((box[0], box[1], left, box[3]),
+                       (right, box[1], box[2], box[3]),
+                       (left, box[1], right, top),
+                       (left, bottom, right, box[3])):
+            if region[2] > region[0] and region[3] > region[1]:
+                canvas.create_rectangle(*region, fill=P["ink"], outline="",
+                                        stipple="gray50", tags="crop")
+        canvas.create_rectangle(left, top, right, bottom, outline=P["danger"],
+                                width=2, tags=("crop", "crop_border"))
+        middle_x, middle_y = (left + right) / 2, (top + bottom) / 2
+        handles = {
+            "left": (left - 5, middle_y - 18, left + 5, middle_y + 18),
+            "right": (right - 5, middle_y - 18, right + 5, middle_y + 18),
+            "top": (middle_x - 18, top - 5, middle_x + 18, top + 5),
+            "bottom": (middle_x - 18, bottom - 5, middle_x + 18, bottom + 5),
+        }
+        for kind, coords in handles.items():
+            canvas.create_rectangle(*coords, fill=P["surface"], outline=P["danger"],
+                                    width=1, tags=("crop", "crop_handle", "crop_" + kind))
+
+    def _crop_hit(self, x, y):
+        box = self._crop_canvas_box()
+        if box is None:
+            return ""
+        left, top, right, bottom = box
+        margin = 10
+        if left - margin <= x <= left + margin and top <= y <= bottom:
+            return "left"
+        if right - margin <= x <= right + margin and top <= y <= bottom:
+            return "right"
+        if top - margin <= y <= top + margin and left <= x <= right:
+            return "top"
+        if bottom - margin <= y <= bottom + margin and left <= x <= right:
+            return "bottom"
+        # 左键只在裁剪手柄 / 裁剪框内生效；框内「整体移动裁剪框」保留。
+        # 空白处不移动整张图片，平移统一交给右键，避免与调整裁剪框抢左键。
+        if left <= x <= right and top <= y <= bottom:
+            return "move"
+        return ""
+
+    def _crop_press(self, event):
+        if self._mode != "crop" or not self._crop_rect:
+            return None
+        kind = self._crop_hit(event.x, event.y)
+        if not kind:
+            return None
+        self._crop_drag = {"kind": kind, "x": event.x, "y": event.y,
+                           "rect": tuple(self._crop_rect)}
+        return "break"
+
+    def _crop_drag_move(self, event):
+        drag = getattr(self, "_crop_drag", None)
+        transform = self._photo_transform()
+        if self._mode != "crop" or drag is None or transform is None:
+            return None
+        _box, sx, sy = transform
+        dx = (event.x - drag["x"]) / max(0.0001, sx)
+        dy = (event.y - drag["y"]) / max(0.0001, sy)
+        left, top, right, bottom = drag["rect"]
+        kind = drag["kind"]
+        if kind == "left":
+            left += dx
+        elif kind == "right":
+            right += dx
+        elif kind == "top":
+            top += dy
+        elif kind == "bottom":
+            bottom += dy
+        elif kind == "move":
+            image = self._preview_source()
+            width, height = right - left, bottom - top
+            left = max(0, min(image.width - width, left + dx))
+            top = max(0, min(image.height - height, top + dy))
+            right, bottom = left + width, top + height
+        self._crop_rect = self._normalize_crop_rect(left, top, right, bottom)
+        self._sync_crop_controls()
+        self._draw_crop_overlay()
+        return "break"
+
+    def _crop_release(self, event=None):
+        if self._crop_drag is None:
+            return None
+        self._crop_drag = None
+        return "break"
+
+    def _right_pan_start(self, event):
+        """裁剪模式下按住右键移动图片；其它模式仍用左键平移 / 纠偏。"""
+        if self._mode != "crop":
+            self._right_pan_origin = None
+            return None
+        self._right_pan_origin = (event.x, event.y)
+        return "break"
+
+    def _right_pan_move(self, event):
+        origin = getattr(self, "_right_pan_origin", None)
+        if self._mode != "crop" or origin is None:
+            return None
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return "break"
+        canvas.move("photo", event.x - origin[0], event.y - origin[1])
+        # 裁剪框以图片坐标为基准，图片平移后外框 / 手柄跟着重画。
+        self._draw_crop_overlay()
+        self._right_pan_origin = (event.x, event.y)
+        return "break"
+
+    def _right_pan_end(self, event=None):
+        if self._right_pan_origin is None:
+            return None
+        self._right_pan_origin = None
+        return "break"
+
+    def _crop_cursor(self, event):
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists() or self._mode != "crop":
+            return
+        kind = self._crop_hit(event.x, event.y)
+        cursors = {"left": "sb_h_double_arrow", "right": "sb_h_double_arrow",
+                   "top": "sb_v_double_arrow", "bottom": "sb_v_double_arrow",
+                   "move": "fleur"}
+        try:
+            canvas.configure(cursor=cursors.get(kind, ""))
+        except tk.TclError:
+            pass
+
+    def save_crop(self):
+        """用户满意后才把裁剪框写回原图。"""
+        if self._mode != "crop" or not self._crop_rect or self.source is None:
+            return "break"
+        image = self._preview_source()
+        rect = self._normalize_crop_rect(*self._crop_rect)
+        if rect[2] - rect[0] < 8 or rect[3] - rect[1] < 8:
+            self.app.toast("裁剪区域太小", "warning")
+            return "break"
+        if not messagebox.askyesno("裁剪图片", "用当前裁剪框替换原图并保存？",
+                                   parent=self.window):
+            return "break"
+        self.source = image.crop(rect)
+        self._save_current_image("已裁剪")
+        self._exit_tools()
+        return "break"
+
+    # —— 纠偏：自定义角度、实时预览、满意后保存 ——
+
+    def start_deskew(self):
+        if self.source is None or self.window is None or not self.window.winfo_exists():
+            return "break"
+        if self._mode == "deskew":
+            return self._exit_tools()
+        self._clear_tool_state()
+        self._mode = "deskew"
+        self._deskew_angle = 0.0
+        self._show_deskew_toolbar()
+        self._rendered_key = None
+        self._render(force=True)
+        self.app.toast("拖动滑块或输入角度即时预览；满意后点「保存角度」", "info")
+        return "break"
+
+    def deskew(self):
+        """兼容旧按钮名：进入交互式纠偏，而不是立即写盘。"""
+        return self.start_deskew()
+
+    def _show_deskew_toolbar(self):
+        toolbar = self._show_toolbar()
+        if toolbar is None:
+            return
+        self._deskew_var = tk.DoubleVar(master=toolbar, value=0.0)
+        ttk.Label(toolbar, text="角度：").pack(side="left", padx=(0, 4))
+        self._deskew_scale = ttk.Scale(toolbar, from_=-DESKEW_LIMIT, to=DESKEW_LIMIT,
+                                       orient="horizontal", length=220,
+                                       variable=self._deskew_var,
+                                       command=self._deskew_changed)
+        self._deskew_scale.pack(side="left")
+        try:
+            self._deskew_spin = ttk.Spinbox(
+                toolbar, from_=-DESKEW_LIMIT, to=DESKEW_LIMIT, increment=0.1, format="%.1f",
+                textvariable=self._deskew_var, width=6,
+                command=self._deskew_spin_changed)
+        except tk.TclError:
+            self._deskew_spin = ttk.Spinbox(
+                toolbar, from_=-DESKEW_LIMIT, to=DESKEW_LIMIT, increment=0.1,
+                textvariable=self._deskew_var, width=6,
+                command=self._deskew_spin_changed)
+        self._deskew_spin.pack(side="left", padx=5)
+        self._deskew_spin.bind("<Return>", lambda event: self._deskew_spin_changed())
+        ttk.Label(toolbar, text="°").pack(side="left")
+        ttk.Button(toolbar, text="保存角度", width=10,
+                   command=self.save_deskew).pack(side="right", padx=(8, 2))
+        ttk.Button(toolbar, text="取消", width=7,
+                   command=self._exit_tools).pack(side="right", padx=2)
+
+    def _deskew_changed(self, value=None):
+        if self._mode != "deskew":
+            return "break"
+        try:
+            angle = float(value if value is not None else self._deskew_var.get())
+        except (TypeError, ValueError, tk.TclError, AttributeError):
+            return "break"
+        angle = round(max(-DESKEW_LIMIT, min(DESKEW_LIMIT, angle)), 1)
+        if self._deskew_var is not None:
+            self._deskew_var.set(angle)
+        self._deskew_angle = angle
+        self._schedule_preview_render()
+        return "break"
+
+    def _deskew_spin_changed(self):
+        return self._deskew_changed()
+
+    def _deskew_drag_start(self, event):
+        """在图片上按住左键：以按下点为支点，水平拖动即时旋转。"""
+        if self._mode != "deskew":
+            return None
+        self._deskew_drag = (event.x, event.y, float(self._deskew_angle or 0.0))
+        return "break"
+
+    def _deskew_drag_move(self, event):
+        drag = getattr(self, "_deskew_drag", None)
+        if self._mode != "deskew" or drag is None:
+            return None
+        origin_x, origin_y, start_angle = drag
+        # 鼠标沿图片中心的切线拖动即旋转：上半部向右、下半部向左为正角度，
+        # 纯水平拖动在中心线的上下两侧也能分别控制顺 / 逆时针方向。
+        canvas = getattr(self, "image_canvas", None)
+        center_y = (canvas.winfo_height() / 2) if canvas is not None else origin_y
+        sign = -1 if origin_y < center_y else 1
+        angle_from_x = sign * (event.x - origin_x) * DESKEW_DRAG_SPEED
+        angle_from_y = -(event.y - origin_y) * DESKEW_DRAG_SPEED
+        return self._deskew_changed(start_angle + angle_from_x + angle_from_y)
+
+    def _deskew_drag_end(self, event=None):
+        self._deskew_drag = None
+        return "break" if self._mode == "deskew" else None
+
+    def _deskew_cursor(self, event):
+        canvas = getattr(self, "image_canvas", None)
+        if canvas is None or not canvas.winfo_exists() or self._mode != "deskew":
+            return
+        try:
+            canvas.configure(cursor="exchange")
+        except tk.TclError:
+            pass
+
+    def save_deskew(self):
+        """用户满意后才把当前预览角度写回原图。"""
+        if self._mode != "deskew" or self.source is None:
+            return "break"
+        angle = round(float(self._deskew_angle or 0.0), 1)
+        if abs(angle) < 0.05:
+            self.app.toast("当前角度为 0°，没有需要保存的纠偏", "info")
+            return "break"
+        if not messagebox.askyesno("纠偏图片", "按 %.1f° 旋转并覆盖保存原图？" % angle,
+                                   parent=self.window):
+            return "break"
+        self.source = self._preview_source()
+        self._deskew_angle = 0.0
+        self._save_current_image("已纠偏 %.1f°" % angle)
+        self._exit_tools()
         return "break"
 
     def set_images(self, paths, rotate=0, *, force=False):
@@ -660,7 +1103,9 @@ class VisionPhotoPreview:
             return
         self.window = tk.Toplevel(root)
         self.window.title("照片预览")
-        self.window.transient(root)
+        # 不再 wm transient：Windows 会隐藏这种窗口的原生最大化 / 最小化按钮。
+        # 它仍是普通 Toplevel、Esc / 点窗口外可关闭，并会在主窗口退出时一并销毁。
+        self._restore_native_window_buttons(self.window)
         self._normal_geometry = "%dx%d" % (
             min(1100, max(560, int(root.winfo_screenwidth() * 0.72))),
             min(820, max(420, int(root.winfo_screenheight() * 0.72))))
@@ -678,34 +1123,44 @@ class VisionPhotoPreview:
         self.window.bind("<Key-minus>", lambda event: self.zoom(direction=-1), add="+")
         bar = ttk.Frame(self.window, padding=6, style="Card.TFrame")
         bar.pack(fill="x")
-        hint = ttk.Label(bar, text="滚轮 / +/- 缩放 · 拖动平移 · 点窗口外或 Esc 关闭",
+        hint = ttk.Label(bar, text="滚轮 / +/- 缩放 · 拖动平移（裁剪时右键） · 双击最大化/还原 · 点窗口外或 Esc 关闭",
                          style="Muted.TLabel")
         hint.pack(side="left")
         # 标题栏之外再给一组明确按钮；从左到右：适应窗口 / 裁剪 / 纠偏 / 最小化 / 最大化 / 关闭。
         ttk.Button(bar, text="适应窗口", width=9,
                    command=self.fit_window).pack(side="left", padx=(8, 3))
-        ttk.Button(bar, text="裁剪", width=7,
-                   command=self.start_crop).pack(side="left", padx=3)
-        ttk.Button(bar, text="纠偏并保存", width=10,
-                   command=self.deskew).pack(side="left", padx=3)
-        # 右侧顺序（从右往左 pack）：关闭、最大化、最小化。关闭在最大化右边。
-        close = ttk.Button(bar, text="关闭", width=7, command=self.hide)
-        close.pack(side="right", padx=(0, 4))
+        self._crop_button = ttk.Button(bar, text="裁剪", width=7,
+                                       command=self.start_crop)
+        self._crop_button.pack(side="left", padx=3)
+        self._deskew_button = ttk.Button(bar, text="纠偏", width=7,
+                                         command=self.start_deskew)
+        self._deskew_button.pack(side="left", padx=3)
+        # 右侧只保留窗口管理按钮；关闭交给标题栏 / Esc / 点击窗口外。
         self._max_button = ttk.Button(bar, text="最大化", width=8,
                                       command=self.toggle_maximize)
         self._max_button.pack(side="right", padx=(0, 4))
         ttk.Button(bar, text="最小化", width=8,
                    command=self.minimize_window).pack(side="right", padx=(0, 4))
+        self._toolbar = ttk.Frame(self.window, padding=(6, 4), style="Card.TFrame")
         self.image_canvas = tk.Canvas(self.window, highlightthickness=0,
                                       background=P["bg"])
         self.image_canvas.pack(fill="both", expand=True)
-        self.image_canvas.bind("<ButtonPress-1>", self._crop_start_at, add="+")
-        self.image_canvas.bind("<B1-Motion>", self._crop_move_at, add="+")
-        self.image_canvas.bind("<ButtonRelease-1>", self._crop_finish_at, add="+")
+        self.image_canvas.bind("<ButtonPress-1>", self._crop_press, add="+")
+        self.image_canvas.bind("<B1-Motion>", self._crop_drag_move, add="+")
+        self.image_canvas.bind("<ButtonRelease-1>", self._crop_release, add="+")
+        self.image_canvas.bind("<ButtonRelease-1>", self._deskew_drag_end, add="+")
+        self.image_canvas.bind("<Motion>", self._crop_cursor, add="+")
+        self.image_canvas.bind("<Motion>", self._deskew_cursor, add="+")
         self.image_canvas.bind("<ButtonPress-1>", self._pan_start, add="+")
         self.image_canvas.bind("<B1-Motion>", self._pan_move, add="+")
+        # 裁剪时右键平移图片：左键专用于四边手柄和裁剪框整体移动。
+        self.image_canvas.bind("<ButtonPress-3>", self._right_pan_start, add="+")
+        self.image_canvas.bind("<B3-Motion>", self._right_pan_move, add="+")
+        self.image_canvas.bind("<ButtonRelease-3>", self._right_pan_end, add="+")
+        # 双击画布最大化 / 还原；Single-Button 仍用于裁剪、纠偏和平移。
+        self.image_canvas.bind("<Double-Button-1>", self._schedule_maximize_toggle, add="+")
         # 给弹出窗口及所有子控件都绑滚轮，保证光标停在任何位置都能缩放。
-        for widget in (self.window, bar, hint, self._max_button, close, self.image_canvas):
+        for widget in (self.window, bar, hint, self._max_button, self.image_canvas):
             self._bind_wheel(widget)
         self.window.bind("<Configure>", self._remember_geometry, add="+")
         self.window.bind("<Configure>", lambda event: self._render(), add="+")
@@ -744,22 +1199,25 @@ class VisionPhotoPreview:
         canvas = getattr(self, "image_canvas", None)
         if canvas is None or not canvas.winfo_exists() or canvas.winfo_width() <= 2:
             return
+        shown = self._preview_source() or self.source
+        if shown is None:
+            return
         if not self._base_scale:
             self._base_scale = min(
-                max(MIN_ZOOM, (canvas.winfo_width() - 16) / max(1, self.source.width)),
-                max(MIN_ZOOM, (canvas.winfo_height() - 16) / max(1, self.source.height)),
+                max(MIN_ZOOM, (canvas.winfo_width() - 16) / max(1, shown.width)),
+                max(MIN_ZOOM, (canvas.winfo_height() - 16) / max(1, shown.height)),
                 1.0)
             self.scale = 1.0
-        pixels = max(1, self.source.width * self.source.height)
+        pixels = max(1, shown.width * shown.height)
         ceiling = min(MAX_ZOOM, (32_000_000 / pixels) ** 0.5)
         target = max(MIN_ZOOM, min(MAX_ZOOM, self._base_scale * self.scale, ceiling))
-        key = round(target, 4)
+        key = (round(target, 4), round(float(self._deskew_angle or 0.0), 1), shown.size)
         if force or key != self._rendered_key:
             center = self._image_center()
-            size = (max(1, int(self.source.width * target)),
-                    max(1, int(self.source.height * target)))
+            size = (max(1, int(shown.width * target)),
+                    max(1, int(shown.height * target)))
             resampling = getattr(Image, "Resampling", Image)
-            fitted = self.source.resize(size, getattr(resampling, "BILINEAR", 1))
+            fitted = shown.resize(size, getattr(resampling, "BILINEAR", 1))
             try:
                 self.photo = ImageTk.PhotoImage(fitted, master=self.app.root)
             except (tk.TclError, RuntimeError):
@@ -771,8 +1229,9 @@ class VisionPhotoPreview:
             if center is None:
                 center = (canvas.winfo_width() / 2, canvas.winfo_height() / 2)
             self._place_center(center)
+            self._draw_crop_overlay()
         self.window.title("照片预览 · %d×%d · %d%%" % (
-            self.source.width, self.source.height, round(target * 100)))
+            shown.width, shown.height, round(target * 100)))
 
     def _image_center(self):
         canvas = getattr(self, "image_canvas", None)
@@ -798,17 +1257,40 @@ class VisionPhotoPreview:
                     center[1] - (box[1] + box[3]) / 2)
 
     def _pan_start(self, event):
-        if getattr(self, "_cropping", False):
+        # 裁剪时左键只操作裁剪框，图片平移改由右键负责。
+        if self._mode == "crop":
             self._pan_origin = None
-            return
+            return None
+        # 纠偏模式下画布拖动用于选角度，不平移图片。
+        if self._mode == "deskew":
+            return self._deskew_drag_start(event)
         self._pan_origin = (event.x, event.y)
 
     def _pan_move(self, event):
         origin = getattr(self, "_pan_origin", None)
-        if origin is None or getattr(self, "_cropping", False):
+        if self._mode == "deskew":
+            return self._deskew_drag_move(event)
+        if origin is None or self._mode == "crop":
             return
         self.image_canvas.move("photo", event.x - origin[0], event.y - origin[1])
         self._pan_origin = (event.x, event.y)
+
+    def _schedule_maximize_toggle(self, event=None):
+        """双击画布最大化 / 还原：延后一拍，避开单击拖动与 Double-Button 的重入。"""
+        if getattr(self, "_double_click_job", None) is not None:
+            return "break"
+        win = getattr(self, "window", None)
+        if win is None or not win.winfo_exists():
+            return "break"
+        try:
+            self._double_click_job = win.after(1, self._toggle_maximize_now)
+        except tk.TclError:
+            self._toggle_maximize_now()
+        return "break"
+
+    def _toggle_maximize_now(self):
+        self._double_click_job = None
+        self.toggle_maximize()
 
     def zoom(self, event=None, direction=None):
         if self.source is None or self.window is None or not self.window.winfo_exists():
@@ -826,10 +1308,20 @@ class VisionPhotoPreview:
 
     def hide(self, event=None):
         self.decode_id += 1
+        self._right_pan_origin = None
+        self._pan_origin = None
+        job = getattr(self, "_double_click_job", None)
+        if job is not None:
+            win = getattr(self, "window", None)
+            if win is not None:
+                try:
+                    win.after_cancel(job)
+                except (tk.TclError, ValueError):
+                    pass
+        self._double_click_job = None
         self._save_geometry()
         self._remove_outside_click()
-        self._cropping = False
-        self._crop_start = None
+        self._clear_tool_state()
         if self.window is not None:
             try:
                 self.window.destroy()

@@ -11,13 +11,15 @@ from __future__ import annotations
 import os
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any, Dict, List, Optional
 
 from .. import vision as vision_core
 from ..logs import log
 from ..models import normalize_year
 from ..netutil import human_size
+from ..recognition_store import new_token, save_images, store_path
+from .recognition_history import history_books, save_recognition, show_recognition_history, time_text
 from .table_tools import CheckSelection
 from .theme import PALETTE as P, FONT, on_theme_change
 from .widgets import DataTable, action_button
@@ -89,6 +91,7 @@ class VisionMixin:
             "excluded": set(),        # 用户取消勾选、不参与识别的照片
             "focus_path": "",         # 当前聚焦的照片（高亮它的识别结果）
             "recognized_paths": [], "matched_keys": set(), "row_iids": {},
+            "history_id": 0,            # 本次识别写进识别历史的记录 id（匹配后再补写一次）
             "clear_snapshot": None,     # 「清空」前的完整状态，供「撤销」恢复
         }
         self._vision_state = state
@@ -113,6 +116,8 @@ class VisionMixin:
         toolbar.add(action_button(toolbar, text="清空", icon="close", command=self.vision_clear))
         toolbar.add(action_button(toolbar, text="恢复清空", icon="refresh",
                                   command=self.vision_restore))
+        toolbar.add(action_button(toolbar, text="识别历史", icon="history",
+                                  command=self.vision_open_history))
         self.vision_recognize_button = toolbar.add(action_button(
             toolbar, text="AI 识别书名", icon="sparkle", role="primary",
             command=self.vision_recognize))
@@ -1063,6 +1068,8 @@ class VisionMixin:
             self._vision_apply_focus()
             self._vision_refresh_preview()
             self.vision_status_var.set("识别完成：本次新增 %d 本书名；清单与结果表按图片分组着色。" % added)
+            if added:
+                self._vision_save_history()
             if added and self.ctx.settings.vision_auto_match and not cancel.is_set():
                 self.vision_start_match(incremental=True)
 
@@ -1089,8 +1096,8 @@ class VisionMixin:
             if not key:
                 continue
             from ..title_match import normalize
-            title_key = normalize(text)
-            state["book_sources"].setdefault(title_key, path)
+            # 来源索引按“书名”登记：清单行解析出来的是书名，这样来源照片列才对得上。
+            state["book_sources"].setdefault(normalize(book.title), path)
             if key in known:
                 continue
             known.add(key)
@@ -1132,6 +1139,245 @@ class VisionMixin:
         self.toast("AI 本次新增 %d 本书名，请核对清单" % added, "success")
         return added
 
+    # —— 识别历史（自动保存，可随时载回）——
+
+    def _vision_history_rows(self) -> List[Dict[str, str]]:
+        """当前识别结果 → 可存的行（书名 / 作者 / 置信度 / 来源照片）。"""
+        from ..title_match import normalize
+        state = self._vision_state
+        rows = []
+        for book in state.get("detected", ()):
+            path = state.get("book_sources", {}).get(normalize(book.title), "")
+            rows.append({"title": book.title, "author": book.author,
+                         "confidence": book.confidence,
+                         "source": book.source or (os.path.basename(path) if path else ""),
+                         "path": path})
+        return rows
+
+    def _vision_match_rows(self):
+        """匹配结果表的快照：行值 + 标签 + 书目 + 勾选 + 来自第几张照片。"""
+        from ..data_tools import public_book
+        table = self.vision_table
+        state = self._vision_state
+        paths = self._vision_paths()
+        rows = []
+        for iid in table.tree.get_children():
+            values = list(table.tree.item(iid, "values"))
+            if values and str(values[0]) in ("☑", "☐"):
+                values = values[1:]
+            book = state["mapping"].get(iid)
+            try:
+                payload = public_book(book) if book is not None else None
+            except AttributeError:
+                payload = None
+            path = state["row_sources"].get(iid, "")
+            rows.append({"iid": iid, "values": values,
+                         "tags": list(table.tree.item(iid, "tags") or ()),
+                         "book": payload, "checked": iid in table.tree.selection(),
+                         "image": paths.index(path) if path in paths else -1})
+        return rows
+
+    def _vision_history_payload(self):
+        """历史里“完整还原”所需的部分：照片副本、清单原文、匹配结果。"""
+        state = self._vision_state
+        paths = self._vision_paths()
+        token = new_token()
+        entries = save_images(self.ctx.paths, token, paths)
+        for entry in entries:
+            index = int(entry.get("index", -1))
+            source = paths[index] if 0 <= index < len(paths) else ""
+            entry["books"] = [book.as_dict() for book in state["results"].get(source, [])]
+        return {"token": token if entries else "",
+                "images": entries,
+                "loose": [book.as_dict() for book in state["results"].get("", [])],
+                "text": self.vision_text.get("1.0", "end-1c"),
+                "rows": self._vision_match_rows(),
+                "rotate": int(state["rotate"]),
+                "photos": len(paths)}
+
+    def _vision_save_history(self) -> int:
+        """识别完成后自动存一条历史：照片副本 + 书名清单 + 原文 + 匹配结果。"""
+        rows = self._vision_history_rows()
+        if not rows:
+            return 0
+        names = [os.path.basename(path) for path in self._vision_paths() if path]
+        title = "%d 张照片：%s%s" % (len(names), names[0], " 等" if len(names) > 1 else "") \
+            if names else "识别结果"
+        record_id = save_recognition(self, "image", rows, title=title, source="；".join(names),
+                                     payload=self._vision_history_payload())
+        if record_id:
+            self._vision_state["history_id"] = record_id
+        return record_id
+
+    def _vision_touch_history(self) -> None:
+        """匹配结束再补写同一条历史，把匹配结果表也存进去。"""
+        state = self._vision_state
+        record_id = int(state.get("history_id") or 0)
+        if not record_id:
+            return
+        try:
+            self.ctx.db.update_recognition(record_id, payload=self._vision_history_payload())
+        except Exception as exc:  # noqa: BLE001 - 历史更新失败不影响匹配结果
+            log.warning("更新识别历史失败：%s", exc)
+
+    def vision_open_history(self):
+        """打开识别历史；加载会替换当前清单，追加则合并到现有清单。"""
+        return show_recognition_history(self, "image", on_load=self._vision_load_history,
+                                        on_append=lambda record: self._vision_load_history(record, append=True))
+
+    def _vision_load_history(self, record, *, append: bool = False) -> None:
+        if self._vision_busy():
+            self.toast("正在处理当前任务，请先停止", "warning")
+            return
+        books = history_books(record)
+        if not books:
+            self.toast("这条历史记录里没有书名", "warning")
+            return
+        payload = record.get("payload") or {}
+        state = self._vision_state
+        if not append and self._vision_has_results() and not messagebox.askyesno(
+                "加载识别历史",
+                "从历史记录加载会替换当前的照片、识别清单与匹配表，继续吗？",
+                parent=self.root):
+            return
+        state["history_id"] = 0
+        if not append:
+            state["detected"] = []
+            state["results"] = {}
+            state["book_sources"] = {}
+            state["recognized_paths"] = []
+            state["matched_keys"] = set()
+            state["row_iids"] = {}
+            state["row_sources"] = {}
+            state["paths"] = []
+            state["excluded"] = set()
+            state["mapping"].clear()
+            self.vision_table.clear()
+            self._vision_restore_images(payload)
+        known = {_vision_text_key(vision_core.books_as_text([book]))
+                 for book in state["results"].get("", [])}
+        fresh = [book for book in books
+                 if _vision_text_key(vision_core.books_as_text([book])) not in known]
+        if fresh:
+            state["results"].setdefault("", []).extend(fresh)
+            self._vision_assign_books("", fresh)
+        restored_rows = 0
+        missing = 0
+        if not append:
+            state["rotate"] = int(payload.get("rotate") or 0) % 360
+            text = str(payload.get("text") or "")
+            if text.strip() and (state["paths"] or not payload.get("images")):
+                # 照片恢复成功才用当时的原文（含分组标题）；副本过期时按现有内容重建，
+                # 否则会出现「图片 1」分组却没有照片。
+                self.vision_text.delete("1.0", "end")
+                self.vision_text.insert("1.0", text)
+            else:
+                self._vision_rebuild_text()
+            self._vision_configure_text_tags()
+            self._vision_configure_table_tags()
+            self._vision_sync_book_table()
+            restored_rows = self._vision_restore_matches(payload.get("rows") or ())
+            missing = max(0, int(payload.get("photos") or 0) - len(state["paths"]))
+        else:
+            self._vision_rebuild_text(keep_manual=True)
+            self._vision_configure_text_tags()
+            self._vision_configure_table_tags()
+        self._vision_apply_focus()
+        self._vision_refresh_preview()
+        self._vision_sync_add_buttons()
+        self.vision_status_var.set(
+            "%s识别历史：%s（%s）%d 本%s%s%s；可核对后点「开始匹配」。" % (
+                "已追加" if append else "已加载", record.get("title") or "未命名",
+                time_text(record.get("created_at")), len(books),
+                "，%d 张照片" % len(state["paths"]) if state["paths"] else "",
+                "，%d 条匹配结果" % restored_rows if restored_rows else "",
+                "（%d 张照片副本已过期）" % missing if missing else ""))
+        self.toast("已从识别历史恢复 %d 本书名%s" % (
+            len(books), "、%d 条匹配结果" % restored_rows if restored_rows else ""),
+            "success")
+
+    def _vision_restore_images(self, payload) -> int:
+        """把历史里的照片副本放回预览；返回恢复的张数。"""
+        from ..title_match import normalize
+        state = self._vision_state
+        restored = 0
+        for entry in payload.get("images") or ():
+            stored = store_path(self.ctx.paths, entry.get("file"))
+            if not stored or not os.path.isfile(stored):
+                continue
+            state["paths"].append(stored)
+            state["recognized_paths"].append(stored)
+            group = []
+            for item in entry.get("books") or ():
+                title = str(item.get("title") or "").strip()
+                if not title:
+                    continue
+                book = vision_core.DetectedBook(
+                    title=title, author=str(item.get("author") or ""),
+                    confidence=str(item.get("confidence") or "medium"),
+                    source=str(item.get("source") or entry.get("name") or ""))
+                group.append(book)
+                state["book_sources"][normalize(title)] = stored
+                state["detected"].append(book)
+            state["results"][stored] = group
+            restored += 1
+        for item in payload.get("loose") or ():
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            book = vision_core.DetectedBook(
+                title=title, author=str(item.get("author") or ""),
+                confidence=str(item.get("confidence") or "medium"),
+                source=str(item.get("source") or ""))
+            state["results"].setdefault("", []).append(book)
+            state["detected"].append(book)
+        return restored
+
+    def _vision_restore_matches(self, rows) -> int:
+        """把历史里的匹配结果表整表放回去（含勾选与可再次入队的书目）。"""
+        from ..models import Book
+        from ..title_match import normalize, parse_title_list
+        table = self.vision_table
+        state = self._vision_state
+        paths = self._vision_paths()
+        table.clear()
+        state["mapping"].clear()
+        state["matched_keys"].clear()
+        state["row_iids"].clear()
+        state["row_sources"].clear()
+        restored = 0
+        for row in rows or ():
+            values = list(row.get("values") or ())
+            if len(values) < 2:
+                continue
+            iid = str(row.get("iid") or "")
+            if not iid:
+                parsed = parse_title_list(str(values[0]))
+                if not parsed:
+                    continue
+                iid = _vision_row_iid(normalize(parsed[0]["title"]))
+            table.add(tuple(values), iid=iid, tags=tuple(row.get("tags") or ()))
+            parsed = parse_title_list(str(values[0]))
+            if parsed:
+                key = normalize(parsed[0]["title"])
+                state["matched_keys"].add(key)
+                state["row_iids"][key] = iid
+            index = int(row.get("image", -1))
+            if 0 <= index < len(paths):
+                state["row_sources"][iid] = paths[index]
+            book = row.get("book")
+            if isinstance(book, dict) and book.get("id"):
+                try:
+                    state["mapping"][iid] = Book.from_dict(book)
+                except (TypeError, ValueError):
+                    pass
+            if row.get("checked") and table.exists(iid):
+                table.tree.selection_add(iid)
+            restored += 1
+        state["checks"].sync()
+        state.update(total=restored, done=restored)
+        return restored
+
     def _vision_book_text(self) -> str:
         """清单的纯书名内容（以可编辑文本为准，去掉分组标题）。
 
@@ -1168,9 +1414,17 @@ class VisionMixin:
                     lines.append(vision_core.books_as_text([book]))
         else:
             path = paths[0] if paths else ""
-            books = state["results"].get(path, state["results"].get("", []))
+            books = state["results"].get(path)
+            if books is None:
+                # 有照片时只取这张照片的书名；没有照片时才取“无来源”那一组。
+                books = [] if paths else state["results"].get("", [])
             for book in books:
                 lines.append(vision_core.books_as_text([book]))
+        spare = state["results"].get("", []) if paths else []
+        if spare:
+            # 从识别历史加载（或手工补充）的书名没有对应照片：单独成组，不串进图片分组。
+            lines.append("── 历史记录：%d 本 ──" % len(spare))
+            lines.extend(vision_core.books_as_text([book]) for book in spare)
         # 手工输入的书名（不在任何 results 里）仍保留在末尾。
         extra = [line for line in manual if line not in lines]
         if extra:
@@ -1255,7 +1509,7 @@ class VisionMixin:
             item = match[0] if match else {"title": line, "author": ""}
             key = normalize(item["title"])
             path = state["book_sources"].get(key, "") or (current_path if multi else "")
-            label = ("图片 %d" % (self._vision_image_index(path) + 1)) if path else "手动补充"
+            label = ("图片 %d" % (self._vision_image_index(path) + 1)) if path else "手动 / 历史"
             number += 1
             rows.append({"no": number, "title": item["title"], "author": item["author"],
                          "status": status_by_key.get(key, "待匹配"),
@@ -1531,7 +1785,7 @@ class VisionMixin:
             wanted = item["title"] + (" / " + item["author"] if item["author"] else "")
             # 分组标题行：多张图片时在每组第一行前插入可识别的浅色分隔线。
             tag = (self._vision_tag(item["path"]) if item.get("path") else ())
-            values = (wanted, "等待", "", "", "", "", "", "", "")
+            values = (wanted, "等待", "", "", "", "", "", "")
             if table.exists(iid):
                 table.set(iid, values)
                 if tag:
@@ -1565,6 +1819,7 @@ class VisionMixin:
                                           count("found"), count("guess"), count("missing", "error")))
             state["checks"].sync()
             self._vision_sync_book_table()
+            self._vision_touch_history()
 
         def failed(exc):
             if match_id != self._vision_state["match_id"]:

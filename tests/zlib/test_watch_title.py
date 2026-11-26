@@ -61,6 +61,15 @@ class TitleMatchTest(unittest.TestCase):
             ("万历十五年", "黄仁宇"), ("中国人的特性", "明恩溥"), ("傳統十論", "秦晖"),
             ("士变：近代中国的思想转折", "罗志田"), ("历史决定论的贫困", "卡尔·波普尔"), ("科雷马故事", "")])
 
+    def test_parse_title_list_keeps_every_line_of_a_long_reading_log(self):
+        """回归：1104 本的阅读记录曾只入队前 200 条（识别 1105 本、结果只匹配 200 本）。"""
+        lines = ["书名%04d / 作者%04d" % (index, index) for index in range(1105)]
+        items = title_match.parse_title_list("\n".join(lines))
+        self.assertEqual(len(items), 1105)
+        self.assertEqual((items[-1]["title"], items[-1]["author"]), ("书名1104", "作者1104"))
+        # 需要限额时由调用方显式传 limit，不再静默截断。
+        self.assertEqual(len(title_match.parse_title_list("\n".join(lines), limit=200)), 200)
+
     def test_best_match_prefers_exact_title_author_and_epub(self):
         books = [Book(id="1", hash="a", title="万历十五年（增订本）", author="黄仁宇", extension="pdf"),
                  Book(id="2", hash="b", title="万历十五年", author="黄仁宇", extension="epub"),

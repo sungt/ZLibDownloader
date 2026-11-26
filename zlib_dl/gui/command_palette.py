@@ -130,6 +130,7 @@ def build_commands(host) -> List[Command]:
         ("按 ISBN 批量查找", host.import_isbn_list, "isbn 查找 批量"),
         ("按书名清单批量匹配", host.import_title_list, "书名 清单 书单 批量 匹配 豆列"),
         ("图片找书：AI 识别书架照片", lambda: host.show_page("vision"), "图片 照片 书架 书脊 AI 识别 视觉 deepseek 找书"),
+        ("书单找书：AI 提取书单 / 阅读记录", lambda: host.show_page("booklist"), "书单 阅读记录 荐书 PDF Word Excel TXT 粘贴 AI 提取 书名"),
         ("打开 AI 识别设置", host.vision_open_settings, "AI 识别 设置 api key deepseek 中转站 模型"),
         ("管理关注作者 / 关键词", host.show_watches, "关注 追更 订阅 作者 新书 提醒"),
         ("收录规则：自动挑选新书", host.show_newbook_rules, "收录 规则 自动 新书 筛选 待开始 订阅"),

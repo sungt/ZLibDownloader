@@ -15,7 +15,6 @@ import time
 from difflib import SequenceMatcher
 from typing import Callable, Dict, List, Optional, Sequence
 
-MAX_BATCH = 200
 _NUMBERING = re.compile(r"^\s*(?:\d+|[一二三四五六七八九十]+)\s*[\.、．:：)）]\s*")
 _SEPARATORS = re.compile(r"\s*(?:\t|\s/\s|／|\s[-—–]\s|\s?[|｜]\s?|，|,)\s*")
 _ROLE = re.compile(r"\s*(?:著|编著|编|主编|译|撰|选编|校注|等著)\s*$")
@@ -24,8 +23,13 @@ _PUNCT = re.compile(r"[\s　·•・:：,，.。;；!！?？'\"“”‘’《�
 _PAREN = re.compile(r"[(（\[［【〔][^)）\]］】〕]*[)）\]］】〕]")
 
 
-def parse_title_list(text: str) -> List[Dict[str, object]]:
-    """拆出每行的书名与作者；空行、重复行跳过。返回 [{line, text, title, author}]。"""
+def parse_title_list(text: str, *, limit: Optional[int] = None) -> List[Dict[str, object]]:
+    """拆出每行的书名与作者；空行、重复行跳过。返回 [{line, text, title, author}]。
+
+    默认解析全部行：书单动辄上千本（例如「阅读记录 2017-2024」就有 1104 本），
+    早先这里按固定 200 条截断，界面上就会「认出 1105 本、只匹配 200 本」。
+    确实需要限制单次条数时由调用方传 limit，并把截断的条数告诉用户，不做静默丢弃。
+    """
     items, seen = [], set()
     for number, raw in enumerate((text or "").splitlines(), 1):
         line = raw.strip()
@@ -50,7 +54,7 @@ def parse_title_list(text: str) -> List[Dict[str, object]]:
             continue
         seen.add(key)
         items.append({"line": number, "text": raw.strip(), "title": title, "author": author})
-        if len(items) >= MAX_BATCH:
+        if limit is not None and len(items) >= int(limit):
             break
     return items
 

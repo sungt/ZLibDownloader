@@ -10,6 +10,15 @@ import os
 if not hasattr(os, "startfile"):
     os.startfile = lambda *args, **kwargs: None  # type: ignore[attr-defined]
 
+# 测试窗口不抢前台焦点（Windows）：GUI 用例会创建大量 Tk 窗口，默认让它们不激活；
+# 需要肉眼看界面时设 ZLIB_TEST_FOREGROUND=1。失败不影响测试本身，见 desktop.py。
+try:
+    from . import desktop as _desktop
+
+    _desktop.install()
+except Exception:  # noqa: BLE001 - 桌面优化不可用时照常跑测试
+    pass
+
 if os.name != "nt":
     from zlib_dl import secrets as _secrets
 
