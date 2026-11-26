@@ -16,11 +16,17 @@ a = Analysis(
     # 图片找书用 Pillow 读取/压缩/预览，ImageGrab + ImageTk 在 Windows 无独立 wheel 入口，
     # 显式列出避免 PyInstaller 漏掉动态导入的子模块。
     hiddenimports=['PIL._tkinter_finder', 'PIL.Image', 'PIL.ImageDraw', 'PIL.ImageOps',
-                   'PIL.ImageGrab', 'PIL.ImageTk', 'socks'],
+                   'PIL.ImageGrab', 'PIL.ImageTk', 'socks',
+                   'fitz', 'pymupdf', 'pypdf'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['numpy', 'setuptools'],
+    # 本机装了大量数据科学 / 深度学习包，但本工具从不 import 它们。PyInstaller 的
+    # hookedimports 会扫描整个 site-packages 里的所有 hook（torch / sklearn / cv2 等），
+    # 让一次打包从一分钟拖到十分钟以上；显式排除后只分析真正用到的模块。
+    excludes=['numpy', 'scipy', 'pandas', 'matplotlib', 'sklearn', 'torch', 'torchaudio',
+              'torchvision', 'transformers', 'datasets', 'cv2', 'sympy', 'llvmlite',
+              'numba', 'PIL.ImageQt', 'pytest', 'setuptools'],
     noarchive=False,
     optimize=0,
 )

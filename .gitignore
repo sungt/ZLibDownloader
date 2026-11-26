@@ -24,3 +24,11 @@ epubcheck*/
 # ZLibrary 构建产物
 zlib-build/
 zlib-dist/
+
+# 历史发布包（体积大，不随源码走；发布产物正常落在 zlib-dist/）
+ZLibraryDownloader*.rar
+ZLibraryDownloader*.zip
+
+# 本地构建 / 测试日志
+*.log
+*.exit

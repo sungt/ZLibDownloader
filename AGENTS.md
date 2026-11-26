@@ -68,3 +68,16 @@ python -m unittest discover -s tests/zlib -t .
 - 界面改动在浅色、深色两种主题以及 150% 缩放下都要截图核对。
 - 最小窗口 1024×640 是硬约束：侧栏（`gui/nav_panel.py`）会自动滚动，各列表默认可见列必须装得下（`tests/zlib/test_year.py::TableFitsMinimumWindowTest` 把关）。
 - 高频读（首页统计、历史分页）不要放在主线程同步查 SQLite：用 `ctx.library_stats()` 的版本号缓存，或 `run_async`。
+
+### 6. 调试运行不弹窗（Windows）
+
+- 跑测试优先用 `python run_tests.py [--parallel|--fast]`：子测试进程用 `CREATE_NO_WINDOW` 启动，
+  GUI 用例的 Tk 窗口带 `WS_EX_NOACTIVATE`，只会出现在屏幕上、不会抢走前台焦点。
+  直接 `python -m unittest ...` 也一样（`tests/zlib/__init__.py` 会装上这个行为）。
+- 完整输出同时写进 `zlib-build/dev-test.log`，结果汇总写进 `zlib-build/dev-test-summary.json`
+  （开始时间、耗时、用例数、失败 ID、退出码、Python 版本），跑完可再分析；
+  用 `--log 路径` 改位置、`--no-log` 关闭。
+- 需要肉眼看界面时加 `--foreground`（或设 `ZLIB_TEST_FOREGROUND=1`），窗口恢复成普通窗口。
+- 程序自己发起的静默子进程（下载后动作、豆沙浏览器）统一用 `zlib_dl/winproc.py` 的
+  `no_window_flags()`；用户主动打开的外部程序（Sigil、calibre、explorer、Send to Kindle）不要加，保持原样。
+- 不要用全局钩子隐藏/拦截窗口：上述样式只作用于测试进程自己创建的窗口，不影响其它程序。

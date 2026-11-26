@@ -36,9 +36,20 @@ jobs:
           python-version: "3.14"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements-zlib.txt
+      # 用 run_tests.py 串行跑：与本地命令等价，同时把完整输出写入
+      # zlib-build/dev-test.log、结果汇总写入 dev-test-summary.json，失败时可供下载分析。
       - name: 全量回归（xvfb 提供 Tk 图形环境）
         if: runner.os == 'Linux'
-        run: xvfb-run -a python -m unittest discover -s tests/zlib -t .
+        run: xvfb-run -a python run_tests.py
       - name: 全量回归
         if: runner.os == 'Windows'
-        run: python -m unittest discover -s tests/zlib -t .
+        run: python run_tests.py
+      - name: 上传测试日志与汇总
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zlib-test-log-${{ runner.os }}
+          path: |
+            zlib-build/dev-test.log
+            zlib-build/dev-test-summary.json
+          if-no-files-found: ignore
