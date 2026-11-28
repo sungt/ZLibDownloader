@@ -32,3 +32,8 @@ ZLibraryDownloader*.zip
 # 本地构建 / 测试日志
 *.log
 *.exit
+
+# 本机数据备份与拍照素材（含书单、下载记录与本地路径，绝不进版本库）
+ZLibrary数据备份.zip
+书架书籍.png
+手写书单.jpg
